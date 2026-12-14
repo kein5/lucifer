@@ -1,0 +1,325 @@
+# Lucifer first release design
+
+2026-12-15 · English is authoritative. This document defines the intended
+behavior. The repository currently contains a development scaffold. Section 8
+records the decisions that supersede the XFER proposal and Phase 0 hold.
+
+## 1. One file and one owner of publication
+
+Copy one immutable regular file over an unreliable link. On a retry the user
+should be able to keep good work, replace damaged ranges and find out whether
+the receiver already published the result. Only the receiver's commit routine
+can create the final name. Neither transport gets a destination path to open.
+
+The first targets are Linux local filesystems and Windows NTFS under a single
+user's exclusive control. Require a private parent, stable ancestors, an
+immutable source or read-only snapshot and sufficient space for the full logical
+length plus metadata. Exclude shared writers, live VM disks, network mounts,
+recursive copies, attribute restoration, overwrites, mirrors, persistent caches,
+multi-source retrieval, discovery, relays and background services.
+
+**Why build it.** In the 1 GiB Phase 0 screen, staged rsync repaired damage,
+but one interrupted push resent the full file. SFTP and mscp sometimes exited
+successfully with a damaged prefix. An external verification step prevented
+publication in those cases. It could not establish which ranges had survived.
+Lucifer owns that evidence and the final result across both transports.
+
+The independent 4 GiB trials measured elapsed time through command exit.
+The Neon series used three runs per cell, with Linux sending to Windows over
+direct Tailscale and Wi-Fi or to Linux loopback. Values are medians in MiB/s.
+
+| Path | qcp 0.9.2, QUIC | Neon direct TCP | Neon SSH stdio |
+| --- | ---: | ---: | ---: |
+| Wi-Fi | 43.38 | 24.79 (8 streams) | 12.90 |
+| Loopback | 1,605.6 | 3,311.1 (4 streams) | 916.7 |
+
+The order reversed. Direct TCP had no application encryption, Windows used
+pure Rust hashing, and qcp lacked the same final readback and publication
+steps. These observations motivate a route policy. They establish neither a
+universal transport ranking nor a Lucifer throughput target.
+
+In a separate series, Astra resumed a verified prefix after interruption.
+A prefix mismatch restarts at zero. Its damage test was local. Neon demonstrated
+selective repair on the real route. Of 246 recorded chunks, one was damaged,
+245 were reused and 779 of 1,024 were sent. A sender kill leaves the receiver
+running, so this observation alone cannot prove crash durability. Both
+prototypes inform the design. Neither implementation is imported.
+
+## 2. Invocation and authorization
+
+```sh
+xfer cp ./model.gguf lab:incoming/model.gguf
+xfer cp --transport quic lab:exports/model.gguf ./model.gguf
+xfer cp --transport ssh ./model.gguf lab:incoming/model.gguf
+xfer cp --dry-run ./model.gguf lab:incoming/model.gguf
+xfer status lab JOB_ID
+xfer status --local JOB_ID
+xfer verify ./model.gguf --hash blake3:HEX
+```
+
+- Exactly one operand is remote. Use an SSH alias and a root-relative UTF-8
+  file name. A local drive path or explicit `./` stays local. Reject ambiguous
+  hosts, leading option characters in aliases, empty components, dot traversal,
+  absolute remote paths, NUL, alternate data streams, reserved device names,
+  internal staging names and trailing separators. Never expand remote globs.
+- The operator installs a compatible binary in the noninteractive PATH at
+  each end and configures the remote account's private root and read/create
+  permissions. The local CLI invokes system OpenSSH with the fixed command
+  `xfer agent --stdio`. No path enters the command string. No daemon,
+  automatic deployment or SFTP-only mode. A push runs the receiver remotely.
+  A pull runs it locally. The local CLI always initiates the connection.
+- Require strict known-host or CA validation, noninteractive authentication,
+  no PTY, forwarding or connection reuse. Reject unexpected stdout, missing
+  agents and incompatible versions. Use binary pipes on Windows. Reserve
+  agent stdout for frames and stderr for sanitized diagnostics.
+- Open beneath trusted directory handles, refuse links, reparse points,
+  mount crossings and special files. Keep the parent handle through commit.
+  Check Windows case aliases and trailing dots/spaces. Fail closed where safe
+  lookup or no-replace publication is unavailable. Never delete the source.
+- `--dry-run` authenticates and inspects permissions, sizes and conflicts.
+  Create no transfer files, locks or journal entries. Report unknown reuse
+  until verified. Recheck at execution. Both `cp` and read-only `verify`
+  accept an independent expected BLAKE3 value (64 lowercase hex digits).
+  A peer's digest alone cannot establish publisher authenticity.
+
+Print the job ID before payload transfer. Use exit 0 for confirmed success,
+2 for usage, 3 for authentication or authorization, 4 for transport or unknown
+outcome, 5 for integrity, 6 for conflict, 7 for capacity, 8 for unsupported
+operation or version, 9 for I/O, 10 for source change and 130 for interruption.
+Preserve the first known cause. Always distinguish unpublished, published with
+uncertain durability, completed and unknown in diagnostics.
+
+## 3. SSH control and route selection
+
+SSH carries version negotiation, authorization, the manifest, range requests,
+checkpoint acknowledgments and the result throughout the job. The agent binds
+a temporary UDP listener only for a direct attempt. Select the route before
+sending file data and report the choice and reason.
+
+| Request or condition | Action |
+| --- | --- |
+| `--transport auto` (default), direct address available | Try one QUIC connection, including on Wi-Fi and direct VPN paths. |
+| Auto with proxy-only SSH, no approved direct address or UDP disabled by policy | Use SSH stdio immediately. |
+| Auto with no UDP response before any handshake response, two 3-second attempts | Close the listener, revoke the attempt and agree on SSH stdio over the live control channel. |
+| `--transport ssh` | Skip UDP entirely. Use for restricted networks or an operator-measured preference. |
+| `--transport quic` | Require direct reachability. Fail on timeout. |
+| Any authentication, certificate, protocol, integrity or ambiguous handshake error | Stop. Never switch on such an error. |
+
+Use the configured peer address only. A remote port announcement cannot
+redirect traffic to another host. Exchange fresh ephemeral certificate pins,
+nonces, roles, job, attempt, manifest ID and authorized operation over SSH.
+Require mutual TLS 1.3 with signature, validity and pin checks, ALPN
+`lucifer/1`, no early data or session resumption. Bind both channels by
+comparing a [TLS exporter](https://www.rfc-editor.org/rfc/rfc9001#section-4.5)
+over SSH with the agreed transcript as context. Accept one connection per
+attempt within 60 seconds. Discard ephemeral secrets on close. Never log keys,
+tokens, raw remote errors or sensitive paths.
+
+Use four bounded data streams on one QUIC connection, or one framed SSH byte
+stream with concurrent reads and writes. Pipeline requests without waiting
+for each disk sync. Reserve control capacity and limit outstanding payload to
+eight 4 MiB buffers per endpoint. Bound transport windows separately. File I/O
+and hashing run on bounded workers outside the async control loop.
+
+On loss of either active channel stop scheduling, drain and join all writers,
+then release the lock. A fresh invocation can change route after reauthentication
+and recovery. No live handoff, plaintext TCP or automatic speed inference from
+RTT. Revisit encrypted direct TCP only after an equal-guarantee LAN comparison.
+
+## 4. Manifest and transfer contract
+
+The sender opens the file once and computes independent BLAKE3-256 digests
+for the raw byte sequence and each fixed 4 MiB chunk in one planning pass.
+BLAKE3 gives both prototypes a common test oracle and supports streaming
+without mapping the whole file. The file digest is compatible with `b3sum`.
+Hashing the list of chunk hashes would produce a different value.
+
+The v1 canonical manifest is the following byte sequence. Integers are
+unsigned, big-endian. Digests occupy 32 bytes each.
+
+```text
+version:u16 (=1) | size:u64 | chunk_size:u32 (=4194304) | file_digest
+count:u32 | chunk_digest[0] ... chunk_digest[count-1]
+```
+
+Compute the manifest ID as BLAKE3 over ASCII `lucifer/manifest/v1`, one zero
+byte and the canonical bytes. Exclude paths and session data. Limit size to
+1 TiB, count to 262,144 and the encoded manifest to 9 MiB. Require exactly
+ceil(size / chunk_size) entries, zero for empty input. Derive offsets from
+indices with checked arithmetic. Only the last range may be short. Validate
+all bounds before allocation. Reject trailing data or a conflicting expectation.
+
+Negotiate v1 and required features before accepting a job. Send length-prefixed
+control frames of at most 64 KiB, splitting the manifest across ordered frames.
+After negotiation bind each frame to job, attempt and request number. The
+receiver requests only missing indices. Data records carry that identity,
+index, exact length and bytes. Reject unsolicited ranges, duplicate assignments,
+stale attempts, truncation and invalid state transitions. A sender serves each
+requested index at most once per attempt from the authorized handle.
+
+Recheck each outgoing chunk against the plan. Compare file identity, size and
+change metadata before and after planning and at completion, including a fresh
+path lookup. Require an authenticated source-stable confirmation before commit.
+Any detected change aborts the job. Metadata checks cannot provide a snapshot.
+
+## 5. Receiver state, restart and publication
+
+**Identity.** The initiator persists a random 128-bit job ID and request in a
+private local index before transfer. Repeating the same pending copy uses that
+ID. Bind the receiver record to both principals, direction, source, parent
+identity, final name, manifest ID, expected hash and no-replace policy. Route
+and fresh attempt nonce are deliberately separate. Reject ID reuse with a
+different binding. A new request cannot adopt a completed file by hash alone.
+
+**Staging.** Hold an interprocess lock on parent identity and normalized final
+name. Create a random, exclusive sibling partial file and a private per-job
+journal under a reserved namespace on the same volume. Use owner-only access
+(0600 files, 0700 directories or equivalent ACLs). Record the file identity,
+binding and generation. Sync initial metadata before acknowledging progress.
+Check logical capacity and quota up front and handle later exhaustion. Keep
+partial work private on failure. Never use file length as a progress counter.
+
+**Checkpoints.** A single coordinator owns the bitmap. Workers move a range
+from missing to in-flight, verify its bytes against the authenticated manifest,
+then write at the derived offset and report it as pending. A bad incoming
+digest stops the attempt. Every 64 MiB, one second or end of input, close the
+batch and wait for its writes. Sync the data first. Append a generation-numbered,
+length-bounded, checksummed journal record of completed indices and sync the
+journal. Only then acknowledge those indices. A sync failure prevents the ACK.
+At 50 GiB the bitmap holds 12,800 bits (1,600 bytes).
+
+**Restart.** Reauthenticate, reacquire the lock, validate ownership and file
+identity, and obtain the same manifest. Replay complete ordered records only.
+Ignore a torn tail, isolate inconsistent state and preserve unknown files.
+Rehash every recorded range from disk. Clear short or damaged ranges before
+requesting them again. Unrecorded writes can be resent. Never count them as
+acknowledged. Persist the corrected generation before issuing a new plan.
+No automatic cleanup of unresolved commits.
+
+**Commit.** Only the coordinator can advance from receiving to published.
+
+1. Require every bit and source confirmation. Stop and join all workers,
+   close extra handles, flush the partial file and reread it in order.
+   Check exact size, whole-file BLAKE3 and any independent expectation.
+   A mismatch leaves the final name untouched.
+2. Persist and sync commit intent with the staged file identity and digest.
+   Publish with one same-directory no-replace operation. On Linux use
+   [renameat2 with RENAME_NOREPLACE](https://man7.org/linux/man-pages/man2/rename.2.html).
+   On NTFS use a [handle-based rename with replacement disabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
+   Existing names are conflicts. Never emulate exclusivity by checking
+   existence followed by an overwriting rename.
+3. On Linux sync the parent directory and propagate errors. On Windows flush
+   file and journal handles and report the process-interruption guarantee only.
+   Validate each filesystem separately before enabling it. Atomic visibility
+   gives no general power-loss guarantee. Sync the completion record before
+   returning the result. Retain completed receipts for seven days.
+
+| Observation after interruption | Recovery under the same lock and identity |
+| --- | --- |
+| Intent, matching stage, final absent | Repeat verification and the no-replace commit. |
+| Intent, stage absent, matching final identity and digest | Finish outstanding sync and receipt work without publishing again. |
+| Rename succeeded but required sync failed | Report published with uncertain durability. Preserve evidence for recovery. |
+| Reply lost | Caller reports unknown. Query the receiver by job ID over authenticated SSH for push, locally for pull. Revalidate identity and digest before confirming completion. |
+| Both names present, missing evidence, expired receipt or changed identity | Preserve all files and report conflict or unknown. Never infer success or retry replacement. |
+
+## 6. Boundaries and dependency review
+
+Lucifer runs independently of Decarabia. It assumes no shared catalog, cache,
+runtime or future integration. Choose [qcp](https://github.com/crazyscot/qcp)
+for a fast one-off QUIC copy when restarting from scratch is acceptable.
+The measured 0.9.2 configuration left a partial final name on interruption.
+Choose [rsync](https://download.samba.org/pub/rsync/rsync.1) for tree
+synchronization or delta reuse against an existing basis. Choose
+[aria2c](https://aria2.github.io/manual/en/html/aria2c.html) for segmented
+downloads from URLs or mirrors. Use Lucifer when selective recovery and
+protected publication must work together on a single push or pull.
+
+### Rust transport survey
+
+At 2026-12-14 20:22 UTC (December 15 JST), the inclusive 14-day cutoff was
+November 30 20:22 UTC. The table uses non-yanked stable crates.io releases.
+Dates are UTC in 2026. Eligibility measures age only. The scaffold has zero
+third-party Cargo dependencies.
+
+| Implementation | Age-eligible version and publication | Decision |
+| --- | --- | --- |
+| [Quinn](https://github.com/quinn-rs/quinn) | [0.11.12](https://crates.io/api/v1/crates/quinn/0.11.12), Sep 14, Rust 1.85 | Select the Tokio stream API and explicit rustls configuration. The application can focus on the SSH binding and receiver contract. |
+| [quiche](https://github.com/cloudflare/quiche) | [0.30.1](https://crates.io/api/v1/crates/quiche/0.30.1), Nov 10, Rust 1.88 | Its low-level API gives control over pacing but requires socket and timer integration. |
+| [s2n-quic](https://github.com/aws/s2n-quic) | [1.92.0](https://crates.io/api/v1/crates/s2n-quic/1.92.0), Nov 10, Rust 1.95 | Viable provider model. Different default TLS providers on Linux and Windows MSVC add validation work. 1.93.0 appeared Dec 11. |
+
+Quinn's compatible [protocol](https://crates.io/api/v1/crates/quinn-proto/0.11.19)
+0.11.19 and [UDP](https://crates.io/api/v1/crates/quinn-udp/0.5.16) 0.5.16
+were published Sep 30. The UDP 0.6 line falls outside Quinn 0.11.12's 0.5
+requirement. [Tokio](https://crates.io/api/v1/crates/tokio) 1.54.1 (Oct 21)
+meets the cutoff. Review the Dec 11 patch before locking the runtime.
+
+- [rustls](https://crates.io/api/v1/crates/rustls) 0.23.46 (Oct 14) passes
+  the age check. Hold integration for the [early-data and QUIC ticket fixes](https://github.com/rustls/rustls/releases/tag/v/0.23.47).
+  Reassess 0.23.47 after Dec 16 12:01:13 UTC and 0.23.49 after Dec 25
+  17:41:48 UTC, including provider changes and subsequent advisories.
+- [blake3](https://crates.io/api/v1/crates/blake3) 1.8.8 (Nov 26) meets the
+  cutoff but predates the [SIMD overread fix](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.9).
+  Reassess 1.8.9 after Dec 15 00:24:01 UTC. Keep the algorithm decision
+  independent of the implementation version.
+
+Recheck publication timestamps, yanks, advisories, features, licenses and
+both target builds for the entire resolved graph before adding dependencies.
+Dependabot cooldown alone cannot certify the lockfile.
+
+### Distribution
+
+Adopt [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) for original
+work, including its express patent grant. Quinn, rustls and blake3 offer
+Apache-2.0 options. Tokio uses MIT. Retain third-party texts, applicable
+notices and change attribution. Review native crypto and bundled code before
+shipping. Keep the pstack MIT notice in `docs/pstack-LICENSE`. No code from
+qcp, rsync, aria2 or atp is incorporated. Keep atp outside execution and reuse
+pending permission review. The existing [xfer](https://crates.io/crates/xfer)
+binary and [lucifer](https://crates.io/crates/lucifer) crate are unrelated.
+Use an unpublished package named `lucifer-xfer` and check PATH collisions
+before installation.
+
+## 7. Implementation order and acceptance
+
+1. Prove the receiver and journal locally with deterministic vectors for empty,
+   one byte, 4 MiB ± 1 byte, exact multiples, repeated chunks and malformed
+   lengths. Test source changes, conflicting names, links, two writers,
+   quota exhaustion, torn records and failed syncs. Observe the final name
+   throughout. Require zero unverified publications and zero replacements.
+2. Exercise push and pull over SSH first, then QUIC with the same fixtures.
+   Test missing agents, wrong host keys, bad pins, expired attempts, replay,
+   UDP silence and interrupted control. Only unreachable UDP in auto mode
+   may trigger fallback. Verify dry-run leaves transfer state unchanged.
+3. On each supported filesystem kill either endpoint before and after each
+   checkpoint, intent, rename, directory sync and receipt. Drop the last
+   reply. Repeat status queries and require at most one publication.
+   Test VM power loss separately before claiming any crash durability.
+4. Use a nonrepeating 50 GiB file and an independent expected digest. Run five
+   clean trials and five per interruption point, direction and route. Cut at
+   10%, 50% and 90% receiver-confirmed progress (within one percentage point
+   above target). Include QUIC-to-SSH restart and single-byte damage.
+   Record nonempty durable ranges D, revalidated subset G and every resumed
+   payload interval P. Require G = D without damage and a sum of zero bytes
+   over intersections of each P with G. With damage require repair of the
+   failed ranges. Missing interval evidence leaves the result unverified.
+5. Report time from startup through receipt, payload rate, CPU, peak RSS per
+   side including SSH, disk traffic and retry bytes separately for loopback,
+   wired LAN and lossy Wi-Fi. Record encryption, hash implementation and cache
+   state. Treat 256 MiB per endpoint as a measurement target. CI smoke tests
+   cannot establish network or storage guarantees.
+
+## 8. First release decisions
+
+Decisions of 2026-12-15. Changes to these choices require recording the
+evidence and consequences here.
+
+| Question | Adopted and cost | Deferred alternative and trade-off |
+| --- | --- | --- |
+| Product | Standalone Lucifer, command `xfer`. Check for an existing binary. | Decarabia coupling could share configuration but would add a prerequisite. |
+| Runtime | Rust and one binary on both hosts. Requires prior installation. | An SFTP-only wrapper reduces setup but cannot own remote checkpoints. |
+| Direct route | Quinn over UDP with SSH-bound mutual TLS. Requires reachable UDP. | Direct TCP won loopback but needs a secure equivalent and real-path evidence. |
+| Fallback | SSH stdio, also the first implementation milestone. Lower observed throughput. | Live switching adds overlapping writer and authorization risks. |
+| Integrity | Fixed 4 MiB BLAKE3 chunks and independent whole-file readback. Costs extra reads. | Prefix-only resume has smaller state but discards valid work after damage. |
+| Recovery | Receiver-owned bitmap, synced journal and queryable receipts. Requires private storage. | A length or success code cannot prove range integrity or resolve a lost reply. |
+| Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
+| License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
