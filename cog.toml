@@ -1,0 +1,8 @@
+# Cocogitto 7.0.0 already provides exactly these types:
+# feat, fix, docs, test, refactor, perf, build, ci, chore, style, revert.
+[commit_types]
+
+[git_hooks.commit-msg]
+script = '''#!/bin/sh
+exec cog verify --ignore-merge-commits --file "$1"
+'''
