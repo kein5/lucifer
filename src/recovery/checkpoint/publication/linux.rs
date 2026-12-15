@@ -3302,7 +3302,38 @@ mod tests {
             if second_conflict {
                 assert!(matches!(result, Err(Error::Conflict(_))));
                 assert!(receiver.store.journal.intent);
-                assert_eq!(fs::read(moved.join("final"))?, b"old");
+                assert!(!receiver.store.journal.receipt);
+                assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+                assert_eq!(fs::read(&partial)?, b"partmore");
+                assert!(fs::read_dir(&path)?.next().is_none());
+                let acknowledged = receiver.store.journal.appended.unwrap();
+                drop(receiver);
+
+                let destination = moved.join("final");
+                let second = moved.join("preserved-second");
+                let second_id = StageIdentity::from(&fs::metadata(&destination)?);
+                assert_eq!(fs::read(&destination)?, b"old");
+                fs::rename(&destination, &second)?;
+                let retry = confirm(12);
+                receiver = recover_parent_fixture(
+                    &moved,
+                    &manifest,
+                    retry.attempt.nonce,
+                    acknowledged,
+                    &[0],
+                )
+                .unwrap();
+                assert!(receiver.bitmap().missing().next().is_none());
+                assert!(matches!(
+                    receiver.commit(&manifest, Some(current), None),
+                    Err(Error::Verification(readback::Error::Unconfirmed))
+                ));
+                assert!(!receiver.store.journal.intent);
+                assert!(!receiver.store.journal.receipt);
+                assert!(!destination.try_exists()?);
+                receiver.commit(&manifest, Some(retry), None).unwrap();
+                assert!(StageIdentity::from(&fs::metadata(&second)?) == second_id);
+                assert_eq!(fs::read(second)?, b"old");
             } else {
                 result.unwrap();
             }
@@ -3314,15 +3345,11 @@ mod tests {
         };
         assert_eq!(
             receiver.store.journal.appended.is_some(),
-            damaged && !reusable
+            damaged && !reusable && !second_conflict
         );
-        assert_eq!(receiver.store.journal.receipt, !second_conflict);
-        let verified = if second_conflict {
-            partial
-        } else {
-            assert!(!partial.try_exists()?);
-            moved.join("final")
-        };
+        assert!(receiver.store.journal.receipt);
+        assert!(!partial.try_exists()?);
+        let verified = moved.join("final");
         assert!(StageIdentity::from(&fs::metadata(&verified)?) == identity);
         assert_eq!(fs::read(verified)?, b"partmore");
         assert!(StageIdentity::from(&fs::metadata(&unrelated)?) == unrelated_id);
