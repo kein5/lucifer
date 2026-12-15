@@ -1,4 +1,4 @@
-//! Borrowed view of an untrusted v1 manifest. Parsing checks structure only.
+//! Canonical v1 manifest encoding and structural validation.
 
 use crate::layout::{CHUNK_SIZE, Layout};
 
@@ -12,6 +12,28 @@ pub enum Error {
     UnsupportedVersion,
     InvalidLayout,
     ExpectationMismatch,
+}
+
+/// Encode the canonical v1 bytes from previously computed digests.
+pub fn encode(layout: Layout, file: &Digest, chunks: &[Digest]) -> Result<Vec<u8>, Error> {
+    let count = layout.count();
+    if chunks.len() != count as usize {
+        return Err(Error::InvalidLayout);
+    }
+    // Layout caps the flattened digest list at 262,144 entries (8 MiB).
+    let body = chunks.as_flattened();
+    let len = HEADER + body.len();
+    if len > MAX_ENCODED {
+        return Err(Error::InvalidLength);
+    }
+    let mut bytes = Vec::with_capacity(len);
+    bytes.extend_from_slice(&1u16.to_be_bytes());
+    bytes.extend_from_slice(&layout.size().to_be_bytes());
+    bytes.extend_from_slice(&CHUNK_SIZE.to_be_bytes());
+    bytes.extend_from_slice(file);
+    bytes.extend_from_slice(&count.to_be_bytes());
+    bytes.extend_from_slice(body);
+    Ok(bytes)
 }
 
 #[derive(Debug)]
@@ -77,6 +99,39 @@ mod tests {
         bytes.extend([8; 32]);
         bytes.extend([9; 32]);
         bytes
+    }
+
+    #[test]
+    fn encode_matches_independent_vector() {
+        let layout = Layout::new(4_194_305).unwrap();
+        assert_eq!(
+            encode(layout, &[7; 32], &[[8; 32], [9; 32]]).unwrap(),
+            fixture()
+        );
+    }
+
+    #[test]
+    fn round_trip_repeated_digests_at_boundaries() {
+        for size in [0, 1, 4_194_303, 4_194_304, 8_388_608, 1 << 40] {
+            let layout = Layout::new(size).unwrap();
+            let chunks = vec![[42; 32]; layout.count() as usize];
+            let bytes = encode(layout, &[1; 32], &chunks).unwrap();
+            assert_eq!(bytes.len(), 50 + 32 * chunks.len());
+            let parsed = Manifest::parse(&bytes, Some(&[1; 32])).unwrap();
+            assert_eq!(parsed.layout(), layout);
+            assert_eq!(parsed.chunks, chunks);
+        }
+    }
+
+    #[test]
+    fn encode_rejects_missing_and_extra_digests() {
+        for (size, count) in [(0, 1), (1, 0), (4_194_304, 2), (4_194_305, 1)] {
+            let layout = Layout::new(size).unwrap();
+            assert_eq!(
+                encode(layout, &[1; 32], &vec![[2; 32]; count]),
+                Err(Error::InvalidLayout)
+            );
+        }
     }
 
     #[test]
