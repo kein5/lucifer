@@ -1425,11 +1425,11 @@ mod tests {
         (receiver, attempt)
     }
 
-    #[test]
-    fn zero_byte_recovery_publishes_after_confirmation_without_retransmission() -> io::Result<()> {
-        use crate::recovery::{checkpoint::SourceConfirmation, readback};
-
-        let dir = std::env::temp_dir().join(format!("lucifer-zero-byte-{}", std::process::id()));
+    fn zero_byte_fixture(
+        case: &str,
+    ) -> io::Result<(std::path::PathBuf, std::path::PathBuf, StageIdentity)> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-zero-byte-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let store = create_fixture(
             File::open(&dir)?,
@@ -1446,6 +1446,43 @@ mod tests {
         let identity = store.journal.stage_identity()?;
         drop(store);
 
+        Ok((dir, partial, identity))
+    }
+
+    #[test]
+    fn growth_after_zero_byte_recovery_blocks_publication() -> io::Result<()> {
+        use crate::recovery::{checkpoint::SourceConfirmation, readback};
+
+        let (dir, partial, identity) = zero_byte_fixture("growth")?;
+        let encoded = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let (mut receiver, attempt) = recover_empty_replay(&dir, &manifest);
+        File::options()
+            .append(true)
+            .open(&partial)?
+            .write_all(b"X")?;
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        assert!(matches!(
+            receiver.commit(&manifest, Some(confirmed), None),
+            Err(Error::Verification(readback::Error::Size))
+        ));
+        assert!(!receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        drop(receiver);
+        assert!(!dir.join("final").try_exists()?);
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+        assert_eq!(fs::read(partial)?, b"X");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn zero_byte_recovery_publishes_after_confirmation_without_retransmission() -> io::Result<()> {
+        use crate::recovery::{checkpoint::SourceConfirmation, readback};
+
+        let (dir, partial, identity) = zero_byte_fixture("publish")?;
         let encoded = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let (mut receiver, attempt) = recover_empty_replay(&dir, &manifest);
