@@ -3908,7 +3908,7 @@ mod tests {
         let original = target.with_extension("original");
         let result = store.sync_receipt();
 
-        assert!(!partial.try_exists()?);
+        assert_entry_absent(&partial);
         assert_ne!(fs::metadata(target)?.ino(), fs::metadata(&original)?.ino());
         if case == "destination" {
             assert!(StageIdentity::from(&fs::metadata(&original)?) == identity);
@@ -3994,7 +3994,7 @@ mod tests {
             let mut receiver = Coordinator::new(store, map, 1, 9);
             let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
             assert!(receiver.store.journal.receipt);
-            assert!(!partial.try_exists()?);
+            assert_entry_absent(&partial);
             assert_ne!(fs::metadata(&target)?.ino(), fs::metadata(&original)?.ino());
             assert_eq!(fs::read(&original)?, fs::read(target)?);
             assert_eq!(fs::read(&entry)?, record);
