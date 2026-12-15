@@ -3037,22 +3037,36 @@ mod tests {
 
     #[test]
     fn publication_uses_the_held_parent_after_path_reuse() -> io::Result<()> {
-        check_publication_after_parent_reuse(false)
+        check_publication_after_parent_reuse(ParentReuse::Available)
     }
 
     #[test]
     fn conflict_in_held_parent_never_redirects_publication_to_reused_path() -> io::Result<()> {
-        check_publication_after_parent_reuse(true)
+        check_publication_after_parent_reuse(ParentReuse::Conflict)
     }
 
-    fn check_publication_after_parent_reuse(conflict: bool) -> io::Result<()> {
+    #[test]
+    fn conflict_retry_requires_repair_of_a_damaged_stage_in_the_held_parent() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::ConflictWithDamage)
+    }
+
+    #[derive(Debug)]
+    enum ParentReuse {
+        Available,
+        Conflict,
+        ConflictWithDamage,
+    }
+
+    fn check_publication_after_parent_reuse(case: ParentReuse) -> io::Result<()> {
         use crate::recovery::{
             checkpoint::{SourceConfirmation, batch::Attempt},
             readback,
         };
 
+        let conflict = !matches!(case, ParentReuse::Available);
+        let damaged = matches!(case, ParentReuse::ConflictWithDamage);
         let dir = std::env::temp_dir().join(format!(
-            "lucifer-publish-parent-{conflict}-{}",
+            "lucifer-publish-parent-{case:?}-{}",
             std::process::id()
         ));
         let path = dir.join("current");
@@ -3104,7 +3118,29 @@ mod tests {
 
             let preserved = moved.join("preserved");
             fs::rename(&unrelated, &preserved)?;
+            if damaged {
+                fs::write(&partial, b"partMORE")?;
+            }
             receiver = recover(&moved, 10, generation).unwrap();
+            if damaged {
+                assert!(receiver.bitmap().missing().eq([0]));
+                assert!(matches!(
+                    receiver.commit(&manifest, Some(confirm(10)), None),
+                    Err(Error::Verification(readback::Error::Incomplete))
+                ));
+                assert!(!receiver.store.journal.intent);
+                assert!(!receiver.store.journal.receipt);
+                assert!(!moved.join("final").try_exists()?);
+                assert!(fs::read_dir(&path)?.next().is_none());
+                assert_eq!(fs::read(&partial)?, b"partMORE");
+
+                let mut batch = receiver.batch(&manifest).unwrap();
+                let request = batch.request(confirm(10).attempt, 0).unwrap();
+                batch.receive(request, b"partmore").unwrap();
+                let ack = batch.finish()?;
+                assert!(ack.requests().eq([request]));
+                assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+            }
             assert!(receiver.bitmap().missing().next().is_none());
             // The conflict was resolved, but the first attempt's confirmation is stale.
             assert!(matches!(
@@ -3125,7 +3161,7 @@ mod tests {
             result.unwrap();
             unrelated
         };
-        assert!(receiver.store.journal.appended.is_none());
+        assert_eq!(receiver.store.journal.appended.is_some(), damaged);
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
         let published = moved.join("final");
