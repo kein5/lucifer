@@ -1863,6 +1863,40 @@ mod tests {
     }
 
     #[test]
+    fn stage_replaced_during_intent_blocks_publication() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-intent-stage-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        let original = partial.with_extension("original");
+        let identity = store.journal.stage_identity()?;
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        store.journal.replace_on_intent = Some(partial.clone());
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
+        let mut receiver = Coordinator::new(store, map, 1, 9);
+
+        let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
+        assert!(matches!(
+            result,
+            Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        assert!(!dir.join("final").try_exists()?);
+        assert!(StageIdentity::from(&fs::metadata(&original)?) == identity);
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) != identity);
+        assert_eq!(fs::read(original)?, b"partmore");
+        assert_eq!(fs::read(partial)?, b"partmore");
+        assert_eq!(fs::read(entry)?, record);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn journal_replaced_before_intent_blocks_publication() -> io::Result<()> {
         commit_with_replaced_journal(false)
     }
