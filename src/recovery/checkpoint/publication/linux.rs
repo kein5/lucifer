@@ -9,8 +9,26 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
 };
 
+/// Identity captured when the private stage is created.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StageIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl From<&std::fs::Metadata> for StageIdentity {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        }
+    }
+}
+
 /// Durable journal for one locked job. Intent includes the open stage identity.
 pub trait Journal {
+    /// Return the identity recorded at initialization, independent of the live path.
+    fn stage_identity(&self) -> io::Result<StageIdentity>;
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
     fn sync_intent(&mut self, stage: &File, digest: Digest) -> io::Result<()>;
@@ -36,15 +54,17 @@ fn component(name: &str) -> io::Result<CString> {
 
 impl<J> LinuxStore<J> {
     /// Requires a validated local filesystem and exclusive control of the
-    /// private parent through receipt sync. The caller must also match the
-    /// stage identity to the authenticated job's journal before recovery.
+    /// private parent through receipt sync. Supply the authenticated job's journal.
     pub fn new(
         parent: File,
         stage: File,
         partial: &str,
         destination: &str,
         journal: J,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Self>
+    where
+        J: Journal,
+    {
         if partial == destination || !parent.metadata()?.is_dir() || !stage.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -60,18 +80,30 @@ impl<J> LinuxStore<J> {
             journal,
             _lock: lock,
         };
-        store.check_stage()?;
+        store.check_recorded_stage()?;
         Ok(store)
     }
 
-    fn check_stage(&self) -> io::Result<()> {
-        let named = lookup(&self.parent, &self.partial, libc::O_PATH)?.metadata()?;
-        let verified = self.stage.metadata()?;
-        stage::validate_private(&verified)?;
-        if named.dev() != verified.dev() || named.ino() != verified.ino() {
+    fn check_recorded_stage(&self) -> io::Result<()>
+    where
+        J: Journal,
+    {
+        let recorded = self.journal.stage_identity()?;
+        if self.check_stage()? != recorded {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
+    }
+
+    fn check_stage(&self) -> io::Result<StageIdentity> {
+        let named = lookup(&self.parent, &self.partial, libc::O_PATH)?.metadata()?;
+        let verified = self.stage.metadata()?;
+        stage::validate_private(&verified)?;
+        let identity = StageIdentity::from(&verified);
+        if StageIdentity::from(&named) != identity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(identity)
     }
 }
 
@@ -102,7 +134,8 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
         self.journal.sync_intent(&self.stage, digest)
     }
     fn rename_noreplace(&mut self, _: super::RenamePermit) -> Result<(), RenameError> {
-        self.check_stage().map_err(RenameError::Unpublished)?;
+        self.check_recorded_stage()
+            .map_err(RenameError::Unpublished)?;
         let parent = self.parent.as_raw_fd();
         // SAFETY: both C strings and the shared directory handle are live.
         let result = unsafe {
@@ -153,8 +186,12 @@ mod tests {
     #[derive(Default)]
     struct Log {
         receipt: bool,
+        identity: Option<StageIdentity>,
     }
     impl Journal for Log {
+        fn stage_identity(&self) -> io::Result<StageIdentity> {
+            self.identity.ok_or(io::ErrorKind::UnexpectedEof.into())
+        }
         fn append(&mut self, _: u64, _: &[u32]) -> io::Result<()> {
             unreachable!()
         }
@@ -188,6 +225,57 @@ mod tests {
     const PARTIAL: &str = ".lucifer-partial-0123456789abcdef0123456789abcdef";
 
     #[test]
+    fn resume_requires_the_recorded_identity_even_when_the_open_name_matches() {
+        let dir = std::env::temp_dir().join(format!("lucifer-recorded-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join(PARTIAL);
+        let original = dir.join("original");
+        let create = || {
+            let mut file = File::create_new(&path).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
+            file.write_all(b"same").unwrap();
+            StageIdentity::from(&file.metadata().unwrap())
+        };
+        let saved = create();
+        fs::rename(&path, &original).unwrap();
+        let current = create();
+        let resume = |identity| {
+            let stage = File::options().read(true).write(true).open(&path).unwrap();
+            LinuxStore::new(
+                File::open(&dir).unwrap(),
+                stage,
+                PARTIAL,
+                "final",
+                Log {
+                    identity,
+                    ..Log::default()
+                },
+            )
+            .err()
+            .map(|e| e.kind())
+        };
+        let replaced = resume(Some(saved));
+        let other_device = resume(Some(StageIdentity {
+            device: current.device ^ 1,
+            ..current
+        }));
+        let missing = resume(None);
+        assert_eq!(fs::read(&path).unwrap(), b"same");
+        assert!(StageIdentity::from(&fs::metadata(&path).unwrap()) == current);
+        fs::rename(&path, dir.join("replacement")).unwrap();
+        fs::rename(&original, &path).unwrap();
+        let restored = resume(Some(saved));
+        assert_eq!(fs::read(&path).unwrap(), b"same");
+        assert!(!dir.join("final").exists());
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(replaced, Some(io::ErrorKind::InvalidData));
+        assert_eq!(other_device, Some(io::ErrorKind::InvalidData));
+        assert_eq!(missing, Some(io::ErrorKind::UnexpectedEof));
+        assert_eq!(restored, None);
+    }
+
+    #[test]
     fn resume_rejects_unsafe_or_substituted_stages_without_repairs() {
         let dir = std::env::temp_dir().join(format!("lucifer-resume-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -195,13 +283,17 @@ mod tests {
         let other = dir.join("other");
         let mut file = File::create_new(&path).unwrap();
         file.write_all(b"keep").unwrap();
+        let identity = Some(StageIdentity::from(&file.metadata().unwrap()));
         let resume = |name| {
             LinuxStore::new(
                 File::open(&dir).unwrap(),
                 file.try_clone().unwrap(),
                 name,
                 "final",
-                (),
+                Log {
+                    identity,
+                    ..Log::default()
+                },
             )
         };
         file.set_permissions(fs::Permissions::from_mode(0o640))
@@ -243,16 +335,32 @@ mod tests {
         let dest = dir.join("final");
         let encoded = plan(&mut &b"new"[..], Layout::new(3).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        for case in ["existing", "link", "swapped", "sync_error", "absent"] {
+        for case in [
+            "existing",
+            "link",
+            "swapped",
+            "lost_record",
+            "sync_error",
+            "absent",
+        ] {
             let mut file = File::create_new(&stage).unwrap();
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .unwrap();
             file.write_all(b"new").unwrap();
-            let inode = file.metadata().unwrap().ino();
+            let identity = StageIdentity::from(&file.metadata().unwrap());
             let map = revalidate(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
             let parent = File::open(&dir).unwrap();
-            let mut store =
-                LinuxStore::new(parent, file, PARTIAL, "final", Log::default()).unwrap();
+            let mut store = LinuxStore::new(
+                parent,
+                file,
+                PARTIAL,
+                "final",
+                Log {
+                    identity: Some(identity),
+                    ..Log::default()
+                },
+            )
+            .unwrap();
             if case == "sync_error" {
                 // Inject the sync failure after namespace setup. O_PATH permits rename.
                 use std::os::unix::fs::OpenOptionsExt;
@@ -263,6 +371,7 @@ mod tests {
                     .unwrap();
             }
             match case {
+                "lost_record" => store.journal.identity = None,
                 "existing" => fs::write(&dest, b"old").unwrap(),
                 "link" => symlink("missing", &dest).unwrap(),
                 "swapped" => {
@@ -282,8 +391,15 @@ mod tests {
                         result.unwrap();
                     }
                     assert!(!stage.exists());
-                    assert_eq!(fs::metadata(&dest).unwrap().ino(), inode);
+                    assert_eq!(fs::metadata(&dest).unwrap().ino(), identity.inode);
                     assert_eq!(fs::read(&dest).unwrap(), b"new");
+                }
+                "lost_record" => {
+                    assert!(
+                        matches!(result, Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+                    );
+                    assert!(!dest.exists());
+                    assert_eq!(fs::read(&stage).unwrap(), b"new");
                 }
                 "swapped" => {
                     assert!(result.is_err());
@@ -307,7 +423,7 @@ mod tests {
             if !matches!(case, "absent" | "sync_error") {
                 fs::remove_file(&stage).unwrap();
             }
-            if case != "swapped" {
+            if !matches!(case, "swapped" | "lost_record") {
                 fs::remove_file(&dest).unwrap();
             }
         }
