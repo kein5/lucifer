@@ -3073,16 +3073,24 @@ mod tests {
 
     #[test]
     fn conflict_retry_preserves_both_conflicts_and_the_repaired_stage() -> io::Result<()> {
-        check_publication_after_parent_reuse(ParentReuse::SecondConflict {
-            damage_after_block: false,
-        })
+        check_publication_after_parent_reuse(ParentReuse::SecondConflict(BlockedStage::Intact))
     }
 
     #[test]
     fn blocked_retry_rehashes_and_resends_a_damaged_repair() -> io::Result<()> {
-        check_publication_after_parent_reuse(ParentReuse::SecondConflict {
-            damage_after_block: true,
-        })
+        check_publication_after_parent_reuse(ParentReuse::SecondConflict(BlockedStage::Damaged))
+    }
+
+    #[test]
+    fn blocked_retry_rejects_an_identical_copy_before_correction() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::SecondConflict(BlockedStage::Copied))
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum BlockedStage {
+        Intact,
+        Damaged,
+        Copied,
     }
 
     #[derive(Debug)]
@@ -3090,7 +3098,7 @@ mod tests {
         Available,
         Conflict,
         ConflictWithDamage,
-        SecondConflict { damage_after_block: bool },
+        SecondConflict(BlockedStage),
         CorruptRepair,
         RepairSyncFailure,
         SurvivingRepair,
@@ -3228,7 +3236,7 @@ mod tests {
         path: &std::path::Path,
         identity: StageIdentity,
         [current, retry]: [crate::recovery::checkpoint::SourceConfirmation; 2],
-        damage_after_block: bool,
+        stage: BlockedStage,
     ) -> io::Result<Coordinator<LinuxStore<Log>>> {
         use crate::recovery::readback;
 
@@ -3256,31 +3264,46 @@ mod tests {
         let second_id = StageIdentity::from(&fs::metadata(&destination)?);
         assert_eq!(fs::read(&destination)?, b"old");
 
-        // A retry while the second conflict remains must not advance the journal.
-        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
-        let blocked = LinuxStore::recover(File::open(moved)?, &saved, manifest, 11, |file| {
-            let mut journal = replay_parent_log(file, saved, acknowledged, &[0])?;
-            journal.corrected = correction.clone();
-            Ok(journal)
-        });
-        assert!(matches!(
-            blocked,
-            Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
-        ));
-        assert!(correction.get().is_none());
+        let assert_blocked = |nonce, expected| -> io::Result<()> {
+            let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+            let blocked =
+                LinuxStore::recover(File::open(moved)?, &saved, manifest, nonce, |file| {
+                    let mut journal = replay_parent_log(file, saved, acknowledged, &[0])?;
+                    journal.corrected = correction.clone();
+                    Ok(journal)
+                });
+            assert!(matches!(blocked, Err(RecoveryError::Io(e)) if e.kind() == expected));
+            assert!(correction.get().is_none());
+            Ok(())
+        };
+        assert_blocked(11, io::ErrorKind::AlreadyExists)?;
         check_stage()?;
         assert!(StageIdentity::from(&fs::metadata(&destination)?) == second_id);
         assert_eq!(fs::read(&destination)?, b"old");
 
-        if damage_after_block {
-            fs::write(&partial, b"PARTmore")?;
+        match stage {
+            BlockedStage::Intact => {}
+            BlockedStage::Damaged => fs::write(&partial, b"PARTmore")?,
+            BlockedStage::Copied => replace_with_copy(&partial)?,
         }
         fs::rename(&destination, &second)?;
+
+        if matches!(stage, BlockedStage::Copied) {
+            let copy_id = StageIdentity::from(&fs::metadata(&partial)?);
+            assert!(copy_id != identity);
+            assert_blocked(12, io::ErrorKind::InvalidData)?;
+            assert!(!destination.try_exists()?);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == copy_id);
+            assert_eq!(fs::read(&partial)?, b"partmore");
+            fs::rename(&partial, moved.join("preserved-copy"))?;
+            fs::rename(partial.with_extension("original"), &partial)?;
+            check_stage()?;
+        }
 
         receiver = recover_parent_fixture(moved, manifest, retry.attempt.nonce, acknowledged, &[0])
             .unwrap();
         let retained = receiver.store.journal.corrected.get().unwrap();
-        if damage_after_block {
+        if matches!(stage, BlockedStage::Damaged) {
             assert!(retained.is_empty());
             assert!(matches!(
                 receiver.commit(manifest, Some(retry), None),
@@ -3384,7 +3407,7 @@ mod tests {
 
                 if !matches!(
                     case,
-                    ParentReuse::ConflictWithDamage | ParentReuse::SecondConflict { .. }
+                    ParentReuse::ConflictWithDamage | ParentReuse::SecondConflict(_)
                 ) {
                     let retry = confirm(11);
                     receiver = recover_after_failed_repair(
@@ -3409,15 +3432,15 @@ mod tests {
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, b"partmore");
 
-            if let ParentReuse::SecondConflict { damage_after_block } = case {
+            if let ParentReuse::SecondConflict(stage) = case {
                 receiver = retry_second_conflict(
                     receiver,
                     &manifest,
                     &moved,
                     &path,
                     identity,
-                    [current, confirm(12)],
-                    damage_after_block,
+                    [current, confirm(13)],
+                    stage,
                 )?;
             } else {
                 receiver.commit(&manifest, Some(current), None).unwrap();
@@ -3431,7 +3454,7 @@ mod tests {
         assert_eq!(
             receiver.store.journal.appended.is_some(),
             match case {
-                ParentReuse::SecondConflict { damage_after_block } => damage_after_block,
+                ParentReuse::SecondConflict(stage) => matches!(stage, BlockedStage::Damaged),
                 _ => damaged && !reusable,
             }
         );
