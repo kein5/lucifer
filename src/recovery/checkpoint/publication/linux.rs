@@ -1113,14 +1113,33 @@ mod tests {
 
     #[test]
     fn damage_after_revalidation_blocks_publication_without_retransmission() -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        check_recovered_stage_change("damage", b"partmorX", |file| file.write_all_at(b"X", 7))
+    }
+
+    #[test]
+    fn growth_after_revalidation_blocks_publication() -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        check_recovered_stage_change("growth", b"partmoreX", |file| file.write_all_at(b"X", 8))
+    }
+
+    #[test]
+    fn truncation_after_revalidation_blocks_publication() -> io::Result<()> {
+        check_recovered_stage_change("truncation", b"partmor", |file| file.set_len(7))
+    }
+
+    fn check_recovered_stage_change(
+        case: &str,
+        changed: &[u8],
+        change: impl FnOnce(File) -> io::Result<()>,
+    ) -> io::Result<()> {
         use crate::recovery::{
             checkpoint::{SourceConfirmation, batch::Attempt},
             readback,
         };
-        use std::os::unix::fs::FileExt;
 
         let dir = std::env::temp_dir().join(format!(
-            "lucifer-post-recovery-damage-{}",
+            "lucifer-post-recovery-{case}-{}",
             std::process::id()
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -1140,26 +1159,30 @@ mod tests {
         let mut receiver = recover_at_last_generation(&dir, &manifest, attempt.nonce)?;
         assert!(receiver.bitmap().missing().next().is_none());
 
-        // Change only the last byte after recovery accepted every recorded range.
-        File::options()
-            .write(true)
-            .open(&partial)?
-            .write_all_at(b"X", 7)?;
+        change(File::options().write(true).open(&partial)?)?;
         let confirmed = SourceConfirmation {
             attempt,
             manifest_id: manifest.id(),
         };
-        assert!(matches!(
-            receiver.commit(&manifest, Some(confirmed), None),
-            Err(Error::Verification(readback::Error::Digest))
-        ));
+        let result = receiver.commit(&manifest, Some(confirmed), None);
+        if changed.len() as u64 == manifest.layout().size() {
+            assert!(matches!(
+                result,
+                Err(Error::Verification(readback::Error::Digest))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Verification(readback::Error::Size))
+            ));
+        }
         assert!(!receiver.store.journal.intent);
         assert!(!receiver.store.journal.receipt);
         assert!(receiver.store.journal.appended.is_none());
         drop(receiver);
         assert!(!dir.join("final").try_exists()?);
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
-        assert_eq!(fs::read(partial)?, b"partmorX");
+        assert_eq!(fs::read(partial)?, changed);
         fs::remove_dir_all(dir)
     }
 
