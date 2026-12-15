@@ -1391,23 +1391,18 @@ mod tests {
         fs::remove_dir_all(dir)
     }
 
-    #[test]
-    fn empty_replay_requires_resending_even_a_complete_stage() -> io::Result<()> {
+    fn recover_empty_replay(
+        dir: &std::path::Path,
+        manifest: &Manifest<'_>,
+    ) -> (
+        Coordinator<LinuxStore<Log>>,
+        crate::recovery::checkpoint::batch::Attempt,
+    ) {
         use crate::recovery::checkpoint::batch::Attempt;
 
-        let dir = std::env::temp_dir().join(format!("lucifer-empty-replay-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let mut store = synced_fixture(&dir)?;
-        store.stage().write_all(b"more")?;
-        store.sync_data()?;
-        let partial = dir.join(store.journal.stage_name());
-        drop(store);
-
-        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
-        let manifest = Manifest::parse(&encoded, None).unwrap();
-        let saved = fixture_binding(&manifest);
+        let saved = fixture_binding(manifest);
         let recover = |nonce, fail_sync| {
-            LinuxStore::recover(File::open(&dir)?, &saved, &manifest, nonce, |file| {
+            LinuxStore::recover(File::open(dir)?, &saved, manifest, nonce, |file| {
                 let mut log = load_fixture(file)?;
                 log.saved = Some(saved);
                 log.recorded = Some(&[]);
@@ -1425,8 +1420,78 @@ mod tests {
             job: saved.job,
             nonce: 92,
         };
-        let mut receiver = recover(attempt.nonce, false).unwrap();
+        let receiver = recover(attempt.nonce, false).unwrap();
         assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+        (receiver, attempt)
+    }
+
+    #[test]
+    fn zero_byte_recovery_publishes_after_confirmation_without_retransmission() -> io::Result<()> {
+        use crate::recovery::{checkpoint::SourceConfirmation, readback};
+
+        let dir = std::env::temp_dir().join(format!("lucifer-zero-byte-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let store = create_fixture(
+            File::open(&dir)?,
+            "final",
+            7,
+            b"",
+            4096,
+            |mut file, name, stage| {
+                write_fixture(&mut file, name, stage)?;
+                Log::recorded(stage)
+            },
+        )?;
+        let partial = dir.join(store.journal.stage_name());
+        let identity = store.journal.stage_identity()?;
+        drop(store);
+
+        let encoded = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let (mut receiver, attempt) = recover_empty_replay(&dir, &manifest);
+        assert!(receiver.bitmap().missing().next().is_none());
+        assert!(matches!(
+            receiver.commit(&manifest, None, None),
+            Err(Error::Verification(readback::Error::Unconfirmed))
+        ));
+        assert!(!receiver.store.journal.intent);
+        let destination = dir.join("final");
+        assert!(!destination.try_exists()?);
+
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        receiver
+            .commit(
+                &manifest,
+                Some(confirmed),
+                Some(blake3::hash(b"").as_bytes()),
+            )
+            .unwrap();
+        assert!(receiver.store.journal.appended.is_none());
+        assert!(receiver.store.journal.intent);
+        assert!(receiver.store.journal.receipt);
+        assert!(!partial.try_exists()?);
+        let published = fs::metadata(destination)?;
+        assert!(StageIdentity::from(&published) == identity);
+        assert_eq!(published.len(), 0);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn empty_replay_requires_resending_even_a_complete_stage() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-empty-replay-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        drop(store);
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let (mut receiver, attempt) = recover_empty_replay(&dir, &manifest);
         assert!(receiver.bitmap().missing().eq([0]));
         assert!(receiver.store.journal.appended.is_none());
         assert_eq!(fs::read(partial)?, b"partmore");
