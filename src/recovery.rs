@@ -1,3 +1,5 @@
+pub mod checkpoint;
+
 use crate::{layout::CHUNK_SIZE, manifest::Manifest};
 use std::io::{self, Read, Seek, SeekFrom};
 
