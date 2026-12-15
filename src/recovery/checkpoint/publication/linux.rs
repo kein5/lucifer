@@ -2451,7 +2451,7 @@ mod tests {
             status.code(),
             Some(if acknowledged { ACKED } else { WRITTEN })
         );
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert_eq!(fs::read(&partial)?, bytes);
 
         if damaged_first {
@@ -2526,7 +2526,7 @@ mod tests {
                 blocked,
                 Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
             ));
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             assert_eq!(fs::read(&entry)?, record);
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == stage_id);
             assert_eq!(fs::read(&partial)?, bytes);
@@ -2585,11 +2585,11 @@ mod tests {
                     recover(attempt, 4, &[0, 1]),
                     Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound
                 ));
-                assert!(!entry.try_exists()?);
+                assert_entry_absent(&entry);
                 assert_eq!(fs::read(&backup)?, record);
                 fs::rename(backup, entry)?;
             }
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == stage_id);
             assert_eq!(fs::read(&partial)?, bytes);
             attempt.nonce = 94;
@@ -2601,7 +2601,7 @@ mod tests {
                 recover(attempt, 4, &[0, 1]),
                 Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
             ));
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             let meta = fs::symlink_metadata(&partial)?;
             assert!(StageIdentity::from(&meta) == stage_id);
             assert_eq!(meta.mode() & 0o7777, 0o644);
@@ -2617,7 +2617,7 @@ mod tests {
                 recover(attempt, 4, &[0, 1]),
                 Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
             ));
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             for path in [&partial, &alias] {
                 let meta = fs::symlink_metadata(path)?;
                 assert!(StageIdentity::from(&meta) == stage_id);
@@ -2637,7 +2637,7 @@ mod tests {
                 recover(attempt, 4, &[0, 1]),
                 Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
             ));
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == copy_id);
             assert_eq!(fs::read(&partial)?, bytes);
             assert!(StageIdentity::from(&fs::metadata(&original)?) == stage_id);
@@ -2707,12 +2707,12 @@ mod tests {
             (!missing.is_empty()).then_some(next_checkpoint)
         );
         assert!(receiver.store.journal.receipt);
-        assert!(!partial.try_exists()?);
+        assert_entry_absent(&partial);
         assert_eq!(fs::read(dir.join("final"))?, bytes);
         if let Some((parent, name, holder)) = independent {
             let resume = || LinuxStore::resume(File::open(parent)?, name, other_job, load_fixture);
             assert!(matches!(resume(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-            assert!(!parent.join(name).try_exists()?);
+            assert_entry_absent(&parent.join(name));
             drop(holder);
             resume()?;
         }
