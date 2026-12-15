@@ -3272,7 +3272,17 @@ mod tests {
                     journal.corrected = correction.clone();
                     Ok(journal)
                 });
-            assert!(matches!(blocked, Err(RecoveryError::Io(e)) if e.kind() == expected));
+            match blocked {
+                Err(RecoveryError::Io(e)) => {
+                    assert_eq!(
+                        e.kind(),
+                        expected,
+                        "retry {nonce} expected {expected:?}, got {e:?}"
+                    );
+                }
+                Err(e) => panic!("retry {nonce} expected {expected:?}, got {e:?}"),
+                Ok(_) => panic!("retry {nonce} expected {expected:?}, but recovery succeeded"),
+            }
             assert!(correction.get().is_none());
             Ok(())
         };
