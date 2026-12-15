@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 use crate::manifest::Manifest;
 use crate::recovery::checkpoint::batch::{Attempt, Request};
 use std::io::{self, Read, Seek, SeekFrom};
