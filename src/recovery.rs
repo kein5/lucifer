@@ -213,6 +213,36 @@ mod tests {
         }
     }
 
+    fn two_chunk_fixture() -> Vec<u8> {
+        let layout = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
+        crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 2]).unwrap()
+    }
+
+    #[test]
+    fn failed_seek_preserves_the_error_without_reading_or_persisting() {
+        struct FailingStage;
+
+        impl Seek for FailingStage {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                assert_eq!(pos, SeekFrom::Start(u64::from(CHUNK_SIZE)));
+                Err(io::Error::from_raw_os_error(1234))
+            }
+        }
+
+        impl Read for FailingStage {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("read after failed seek")
+            }
+        }
+
+        let encoded = two_chunk_fixture();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let result = revalidate(&manifest, &mut FailingStage, &[1], |_| {
+            panic!("must not persist after a seek error")
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(1234));
+    }
+
     struct NoStageIo;
 
     impl Read for NoStageIo {
@@ -243,9 +273,7 @@ mod tests {
 
     #[test]
     fn invalid_evidence_is_rejected_before_stage_io_or_persistence() {
-        let encoded =
-            crate::manifest::encode(Layout::new(4_194_305).unwrap(), &[0; 32], &[[0; 32]; 2])
-                .unwrap();
+        let encoded = two_chunk_fixture();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         for indices in [
             &[0, 0][..],
