@@ -2244,7 +2244,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_rejects_a_byte_identical_stage_copy() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_rejects_a_byte_identical_stage_copy",
+            TailRestart::StageCopy,
+        )
+    }
+
     enum TailRestart {
+        StageCopy,
         OccupiedDestination,
         Acknowledged,
         AcknowledgedWithDamagedFirst,
@@ -2267,6 +2276,7 @@ mod tests {
             TailRestart::Acknowledged
                 | TailRestart::AcknowledgedWithDamagedFirst
                 | TailRestart::OccupiedDestination
+                | TailRestart::StageCopy
         );
         let damaged_first = matches!(
             state,
@@ -2369,6 +2379,26 @@ mod tests {
             fs::rename(destination, dir.join("other"))?;
             attempt.nonce = 94;
         }
+        if matches!(state, TailRestart::StageCopy) {
+            let original = partial.with_extension("original");
+            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
+            replace_with_copy(&partial)?;
+            let copy_id = StageIdentity::from(&fs::metadata(&partial)?);
+            assert!(copy_id != stage_id);
+            assert!(matches!(
+                recover(attempt, 4, &[0, 1]),
+                Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(!dir.join("final").try_exists()?);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == copy_id);
+            assert_eq!(fs::read(&partial)?, bytes);
+            assert!(StageIdentity::from(&fs::metadata(&original)?) == stage_id);
+            assert_eq!(fs::read(&original)?, bytes);
+
+            fs::rename(&partial, dir.join("copy"))?;
+            fs::rename(original, &partial)?;
+            attempt.nonce = 94;
+        }
         // Generation 3 corrected the damaged tail. Only generation 4 records its repair.
         let mut receiver = if acknowledged {
             recover(attempt, 4, &[0, 1]).unwrap()
@@ -2376,7 +2406,9 @@ mod tests {
             recover(attempt, 3, &[0]).unwrap()
         };
         let (retained, missing): (&[u32], &'static [u32]) = match state {
-            TailRestart::Acknowledged | TailRestart::OccupiedDestination => (&[0, 1], &[]),
+            TailRestart::Acknowledged
+            | TailRestart::OccupiedDestination
+            | TailRestart::StageCopy => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
             TailRestart::Pending => (&[0], &[1]),
             TailRestart::PendingWithDamagedFirst => (&[], &[0, 1]),
