@@ -2325,7 +2325,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_isolates_same_name_locks_by_parent() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_isolates_same_name_locks_by_parent",
+            TailRestart::IndependentParent,
+        )
+    }
+
     enum TailRestart {
+        IndependentParent,
         CaseAlias,
         IndependentDestination,
         OtherJob,
@@ -2357,6 +2366,7 @@ mod tests {
             state,
             TailRestart::Acknowledged
                 | TailRestart::AcknowledgedWithDamagedFirst
+                | TailRestart::IndependentParent
                 | TailRestart::IndependentDestination
                 | TailRestart::CaseAlias
                 | TailRestart::OtherJob
@@ -2454,9 +2464,9 @@ mod tests {
         let mut attempt = Attempt { nonce: 93, ..retry };
         let mut other_files = None;
         let other_job = saved.job + 1;
-        let mut create_other = |destination| -> io::Result<_> {
+        let mut create_other = |parent: &std::path::Path, destination| -> io::Result<_> {
             let mut other = create_fixture(
-                File::open(&dir)?,
+                File::open(parent)?,
                 destination,
                 other_job,
                 b"other",
@@ -2467,19 +2477,28 @@ mod tests {
                 },
             )?;
             other.stage().write_all(b"other")?;
-            let journal = dir.join(".lucifer").join(format!("job-{other_job:032x}"));
+            let journal = parent
+                .join(".lucifer")
+                .join(format!("job-{other_job:032x}"));
             other_files = Some((
-                dir.join(other.journal.stage_name()),
+                parent.join(other.journal.stage_name()),
                 fs::read(&journal)?,
                 journal,
             ));
             Ok(other)
         };
-        let independent = if matches!(state, TailRestart::IndependentDestination) {
-            Some(create_other("sibling")?)
-        } else {
-            None
+        let other_parent = dir.join("other-parent");
+        let independent = match state {
+            TailRestart::IndependentDestination => Some((&dir, "sibling")),
+            TailRestart::IndependentParent => {
+                fs::DirBuilder::new().mode(0o700).create(&other_parent)?;
+                Some((&other_parent, saved.final_name))
+            }
+            _ => None,
         };
+        let independent = independent
+            .map(|(parent, name)| create_other(parent, name).map(|holder| (parent, name, holder)))
+            .transpose()?;
         if matches!(
             state,
             TailRestart::BusyDestination | TailRestart::CaseAlias | TailRestart::OtherJob
@@ -2490,9 +2509,9 @@ mod tests {
             let record = fs::read(&entry)?;
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             let holder = if matches!(state, TailRestart::CaseAlias) {
-                create_other("FiNaL")?
+                create_other(&dir, "FiNaL")?
             } else if matches!(state, TailRestart::OtherJob) {
-                create_other(saved.final_name)?
+                create_other(&dir, saved.final_name)?
             } else {
                 LinuxStore::resume(File::open(&dir)?, "final", saved.job, load_fixture)?
             };
@@ -2636,6 +2655,7 @@ mod tests {
         };
         let (retained, missing): (&[u32], &'static [u32]) = match state {
             TailRestart::Acknowledged
+            | TailRestart::IndependentParent
             | TailRestart::IndependentDestination
             | TailRestart::CaseAlias
             | TailRestart::OtherJob
@@ -2689,11 +2709,10 @@ mod tests {
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
         assert_eq!(fs::read(dir.join("final"))?, bytes);
-        if let Some(holder) = independent {
-            let resume =
-                || LinuxStore::resume(File::open(&dir)?, "sibling", other_job, load_fixture);
+        if let Some((parent, name, holder)) = independent {
+            let resume = || LinuxStore::resume(File::open(parent)?, name, other_job, load_fixture);
             assert!(matches!(resume(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-            assert!(!dir.join("sibling").try_exists()?);
+            assert!(!parent.join(name).try_exists()?);
             drop(holder);
             resume()?;
         }
