@@ -3046,6 +3046,8 @@ mod tests {
     }
 
     fn check_publication_after_parent_reuse(conflict: bool) -> io::Result<()> {
+        use crate::recovery::checkpoint::{SourceConfirmation, batch::Attempt};
+
         let dir = std::env::temp_dir().join(format!(
             "lucifer-publish-parent-{conflict}-{}",
             std::process::id()
@@ -3060,30 +3062,59 @@ mod tests {
         let identity = store.journal.stage_identity()?;
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
+        drop(store);
+        let saved = fixture_binding(&manifest);
+        let recover = |parent: &std::path::Path, nonce, generation| {
+            LinuxStore::recover(File::open(parent)?, &saved, &manifest, nonce, |file| {
+                let mut journal = load_fixture(file)?;
+                journal.saved = Some(saved);
+                journal.replayed = generation;
+                Ok(journal)
+            })
+        };
+        let confirm = |nonce| SourceConfirmation {
+            attempt: Attempt {
+                job: saved.job,
+                nonce,
+            },
+            manifest_id: manifest.id(),
+        };
+        let mut receiver = recover(&path, 9, 1).unwrap();
 
         fs::rename(&path, &moved)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let unrelated = if conflict { &moved } else { &path }.join("final");
         File::create_new(&unrelated)?.write_all(b"unrelated")?;
         let unrelated_id = StageIdentity::from(&fs::metadata(&unrelated)?);
-        let partial = moved.join(store.journal.stage_name());
-        let mut receiver = Coordinator::new(store, map, 1, 9);
-        let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
-        let verified = if conflict {
+        let partial = moved.join(receiver.store.journal.stage_name());
+        let generation = receiver.generation.unwrap();
+        let result = receiver.commit(&manifest, Some(confirm(9)), None);
+        let unrelated = if conflict {
             assert!(matches!(result, Err(Error::Conflict(_))));
             assert!(receiver.store.journal.intent);
             assert!(!receiver.store.journal.receipt);
             assert!(fs::read_dir(&path)?.next().is_none());
-            partial
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+            assert_eq!(fs::read(&partial)?, b"partmore");
+            drop(receiver);
+
+            let preserved = moved.join("preserved");
+            fs::rename(&unrelated, &preserved)?;
+            receiver = recover(&moved, 10, generation).unwrap();
+            assert!(receiver.bitmap().missing().next().is_none());
+            receiver.commit(&manifest, Some(confirm(10)), None).unwrap();
+            assert!(fs::read_dir(&path)?.next().is_none());
+            preserved
         } else {
             result.unwrap();
-            assert!(receiver.store.journal.receipt);
-            assert!(!partial.try_exists()?);
-            moved.join("final")
+            unrelated
         };
-        assert!(StageIdentity::from(&fs::metadata(&verified)?) == identity);
-        assert_eq!(fs::read(verified)?, b"partmore");
+        assert!(receiver.store.journal.appended.is_none());
+        assert!(receiver.store.journal.receipt);
+        assert!(!partial.try_exists()?);
+        let published = moved.join("final");
+        assert!(StageIdentity::from(&fs::metadata(&published)?) == identity);
+        assert_eq!(fs::read(published)?, b"partmore");
         assert!(StageIdentity::from(&fs::metadata(&unrelated)?) == unrelated_id);
         assert_eq!(fs::read(unrelated)?, b"unrelated");
         fs::remove_dir_all(dir)
