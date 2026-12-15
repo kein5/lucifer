@@ -1393,7 +1393,28 @@ mod tests {
 
     #[test]
     fn out_of_range_replay_indices_block_recovery_before_correction() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("lucifer-replay-index-{}", std::process::id()));
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        assert_eq!(manifest.layout().count(), 1);
+        check_invalid_replay_indices("range", &manifest, &[&[1], &[u32::MAX]])
+    }
+
+    #[test]
+    fn duplicate_replay_indices_block_recovery_before_correction() -> io::Result<()> {
+        let layout = Layout::new(2 * u64::from(crate::layout::CHUNK_SIZE) + 1).unwrap();
+        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 3]).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        // Both lists fit the layout. The repeated index need not be adjacent.
+        check_invalid_replay_indices("duplicate", &manifest, &[&[0, 0], &[2, 0, 2]])
+    }
+
+    fn check_invalid_replay_indices(
+        case: &str,
+        manifest: &Manifest<'_>,
+        records: &[&'static [u32]],
+    ) -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-replay-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let store = synced_fixture(&dir)?;
         let partial = dir.join(store.journal.stage_name());
@@ -1402,15 +1423,12 @@ mod tests {
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
 
-        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
-        let manifest = Manifest::parse(&encoded, None).unwrap();
-        let binding = fixture_binding(&manifest);
-        // Keep the record count valid so only the index is out of range.
-        assert_eq!(manifest.layout().count(), 1);
-        for (nonce, indices) in [(91, &[1]), (92, &[u32::MAX])] {
+        let binding = fixture_binding(manifest);
+        for (nonce, &indices) in (91u128..).zip(records) {
+            assert!(indices.len() <= manifest.layout().count() as usize);
             let correction = std::rc::Rc::new(std::cell::OnceCell::new());
             let result =
-                LinuxStore::recover(File::open(&dir)?, &binding, &manifest, nonce, |file| {
+                LinuxStore::recover(File::open(&dir)?, &binding, manifest, nonce, |file| {
                     let mut journal = load_fixture(file)?;
                     journal.saved = Some(binding);
                     journal.recorded = Some(indices);
