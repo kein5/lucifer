@@ -26,7 +26,12 @@ pub(super) fn open(parent: &File) -> io::Result<File> {
             return Err(error);
         }
     }
-    let directory = lookup(parent, name, libc::O_DIRECTORY | libc::O_RDONLY)?;
+    existing(parent)
+}
+
+pub(super) fn existing(parent: &File) -> io::Result<File> {
+    validate(parent)?;
+    let directory = lookup(parent, c".lucifer", libc::O_DIRECTORY | libc::O_RDONLY)?;
     validate(&directory)?;
     // A prior attempt may have created the directory but failed to sync it.
     directory.sync_all()?;
