@@ -1332,12 +1332,26 @@ mod tests {
 
     #[test]
     fn matching_bindings_with_a_wrong_digest_block_recovery_before_correction() -> io::Result<()> {
-        use crate::recovery::reconcile::BindingError;
+        check_invalid_recovery_binding("expectation", |binding| {
+            binding.expected = Some(*blake3::hash(b"partMORE").as_bytes());
+            crate::recovery::reconcile::BindingError::Expectation
+        })
+    }
 
-        let dir = std::env::temp_dir().join(format!(
-            "lucifer-binding-expectation-{}",
-            std::process::id()
-        ));
+    #[test]
+    fn matching_bindings_cannot_allow_overwrites_during_recovery() -> io::Result<()> {
+        check_invalid_recovery_binding("overwrite", |binding| {
+            binding.no_replace = false;
+            crate::recovery::reconcile::BindingError::Conflict
+        })
+    }
+
+    fn check_invalid_recovery_binding(
+        case: &str,
+        invalidate: impl FnOnce(&mut Binding<'static>) -> crate::recovery::reconcile::BindingError,
+    ) -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-binding-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let store = synced_fixture(&dir)?;
         let partial = dir.join(store.journal.stage_name());
@@ -1348,10 +1362,8 @@ mod tests {
 
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        let binding = Binding {
-            expected: Some(*blake3::hash(b"partMORE").as_bytes()),
-            ..fixture_binding(&manifest)
-        };
+        let mut binding = fixture_binding(&manifest);
+        let expected_error = invalidate(&mut binding);
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let result = LinuxStore::recover(File::open(&dir)?, &binding, &manifest, 91, |file| {
             let mut journal = load_fixture(file)?;
@@ -1361,7 +1373,7 @@ mod tests {
         });
         assert!(matches!(
             result,
-            Err(RecoveryError::Binding(BindingError::Expectation))
+            Err(RecoveryError::Binding(error)) if error == expected_error
         ));
         assert!(correction.get().is_none());
         assert!(!dir.join("final").try_exists()?);
