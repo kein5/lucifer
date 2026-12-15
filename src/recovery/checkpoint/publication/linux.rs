@@ -913,7 +913,7 @@ mod tests {
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
-        for case in ["journal", "stage"] {
+        for case in ["journal", "stage", "lock"] {
             let dir = std::env::temp_dir().join(format!(
                 "lucifer-correction-swap-{case}-{}",
                 std::process::id()
@@ -924,16 +924,24 @@ mod tests {
             drop(store);
             let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
             let record = fs::read(&entry)?;
-            let target = if case == "journal" { &entry } else { &partial };
+            let target = match case {
+                "journal" => entry.clone(),
+                "stage" => partial.clone(),
+                "lock" => fixture_lock_path(&dir.join(".lucifer"))?,
+                _ => unreachable!(),
+            };
             let original = target.with_extension("original");
-            let before = fs::read(target)?;
+            let before = fs::read(&target)?;
+            let inode = fs::metadata(&target)?.ino();
             let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
                 let mut journal = load_fixture(file)?;
                 journal.saved = Some(saved);
                 journal.replace_on_sync = Some(target.clone());
                 Ok(journal)
             });
-            assert_ne!(fs::metadata(&original)?.ino(), fs::metadata(target)?.ino());
+            assert_eq!(fs::metadata(&original)?.ino(), inode);
+            assert_ne!(fs::metadata(&target)?.ino(), inode);
+            assert_eq!(fs::read(&target)?, before);
             assert_eq!(fs::read(&original)?, before);
             assert_eq!(fs::read(&entry)?, record);
             assert_eq!(fs::read(&partial)?, b"part");
