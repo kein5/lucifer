@@ -105,11 +105,17 @@ impl<J: ReplayJournal> LinuxStore<J> {
         attempt_nonce: u128,
         load: impl FnOnce(File) -> io::Result<(String, J)>,
     ) -> Result<Coordinator<Self>, RecoveryError> {
-        let mut store = Self::resume(parent, request.final_name, request.job, load)
-            .map_err(RecoveryError::Io)?;
+        let mut store = Self::resume(parent, request.final_name, request.job, |file| {
+            let (name, journal) = load(file)?;
+            journal
+                .binding()
+                .validate_request(request, manifest)
+                .map_err(RecoveryError::Binding)?;
+            Ok::<_, RecoveryError>((name, journal))
+        })?;
         // Rewriting missing chunks cannot remove a suffix outside the layout.
         // Preserve the entire file for reconciliation instead of trimming it.
-        if store.stage.metadata().map_err(RecoveryError::Io)?.len() > manifest.layout().size() {
+        if store.stage.metadata()?.len() > manifest.layout().size() {
             return Err(RecoveryError::Io(io::ErrorKind::InvalidData.into()));
         }
         let journal = &store.journal;
@@ -117,10 +123,10 @@ impl<J: ReplayJournal> LinuxStore<J> {
             .last_generation()
             .checked_add(1)
             .ok_or_else(|| RecoveryError::Io(io::ErrorKind::InvalidInput.into()))?;
-        let map = recovery::recover(
-            &journal.binding(),
-            request,
+        let map = recovery::revalidate_ranges(
             manifest,
+            request.job,
+            request.manifest_id,
             &mut store.stage,
             journal.recorded_indices(),
             |good| {
@@ -137,12 +143,12 @@ impl<J: Journal> LinuxStore<J> {
     /// The loader must authenticate the binding and return the recorded stage
     /// name without modifying the journal. Keep exclusive control of the private
     /// parent through receipt sync, as for creation.
-    fn resume(
+    fn resume<E: From<io::Error>>(
         parent: File,
         destination: &str,
         job: u128,
-        load: impl FnOnce(File) -> io::Result<(String, J)>,
-    ) -> io::Result<Self> {
+        load: impl FnOnce(File) -> Result<(String, J), E>,
+    ) -> Result<Self, E> {
         let destination = stage::destination_name(destination)?;
         let namespace = namespace::existing(&parent)?;
         let lock = namespace::lock(&namespace, &destination)?;
@@ -150,7 +156,7 @@ impl<J: Journal> LinuxStore<J> {
         let (name, journal) = load(file)?;
         let partial = stage::partial_name(&name)?;
         let stage = reopen_private(&parent, &partial)?;
-        Self::from_locked_stage(parent, stage, partial, destination, journal, lock)
+        Self::from_locked_stage(parent, stage, partial, destination, journal, lock).map_err(E::from)
     }
 
     // Inject independent handles for substitution and publication tests.
@@ -671,6 +677,53 @@ mod tests {
     }
 
     #[test]
+    fn binding_conflict_precedes_stage_lookup_size_and_generation_checks() -> io::Result<()> {
+        use crate::recovery::reconcile::BindingError;
+        let dir = std::env::temp_dir().join(format!("lucifer-binding-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let wrong = Binding {
+            source: b"other",
+            ..saved
+        };
+        let recover = |request, generation| {
+            LinuxStore::recover(File::open(&dir).unwrap(), request, &manifest, 91, |file| {
+                let (name, mut journal) = load_fixture(file)?;
+                journal.saved = Some(saved);
+                journal.replayed = generation;
+                Ok((name, journal))
+            })
+            .err()
+        };
+        let exhausted = recover(&wrong, u64::MAX);
+        fs::write(&path, b"partmore!")?;
+        let oversized = recover(&wrong, 0);
+        let moved = dir.join("moved");
+        fs::rename(&path, &moved)?;
+        let missing = recover(&wrong, 0);
+        let matched = recover(&saved, 0);
+        assert_eq!(fs::read(&moved)?, b"partmore!");
+        assert_eq!(fs::read(&entry)?, record);
+        fs::remove_dir_all(dir)?;
+        assert!(
+            matches!(matched, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound)
+        );
+        for error in [missing, oversized, exhausted] {
+            assert!(
+                matches!(error, Some(RecoveryError::Binding(BindingError::Conflict))),
+                "{error:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn oversized_stage_preserves_the_suffix_without_recording_progress() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lucifer-oversize-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -822,7 +875,7 @@ mod tests {
         let path = dir.join(load_fixture(File::open(&entry)?)?.0);
         let saved = dir.join("saved");
         let other = dir.join("other");
-        let failed = LinuxStore::<Log>::resume(File::open(&dir)?, "final", 7, |_| {
+        let failed = LinuxStore::<Log>::resume::<io::Error>(File::open(&dir)?, "final", 7, |_| {
             Err(io::ErrorKind::UnexpectedEof.into())
         });
         assert!(matches!(failed, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
@@ -864,7 +917,7 @@ mod tests {
         let other = dir.join("other");
         let loads = std::cell::Cell::new(0);
         let resume = || {
-            LinuxStore::resume(File::open(&dir).unwrap(), "final", 7, |mut file| {
+            LinuxStore::resume::<io::Error>(File::open(&dir).unwrap(), "final", 7, |mut file| {
                 use std::io::Read;
                 loads.set(loads.get() + 1);
                 let mut bytes = Vec::new();
