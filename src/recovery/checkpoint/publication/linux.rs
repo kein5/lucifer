@@ -385,6 +385,7 @@ mod tests {
         create_on_sync: Option<std::path::PathBuf>,
         replayed: u64,
         recorded: Option<&'static [u32]>,
+        expected_append_index: u32,
         appended: Option<u64>,
         identity: Option<StageIdentity>,
     }
@@ -408,7 +409,7 @@ mod tests {
             self.identity.ok_or(io::ErrorKind::UnexpectedEof.into())
         }
         fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
-            assert_eq!(indices, &[0]);
+            assert_eq!(indices, &[self.expected_append_index]);
             self.appended = Some(generation);
             Ok(())
         }
@@ -1989,10 +1990,26 @@ mod tests {
 
     #[test]
     fn recovery_reuses_only_the_recorded_tail_of_an_intact_stage() -> io::Result<()> {
-        use crate::recovery::checkpoint::batch::{Attempt, Error as BatchError};
+        check_two_chunk_recovery("recorded-tail", &[1], 42, 0)
+    }
 
-        let dir =
-            std::env::temp_dir().join(format!("lucifer-recorded-tail-{}", std::process::id()));
+    #[test]
+    fn recovery_resends_only_the_damaged_tail_before_publication() -> io::Result<()> {
+        check_two_chunk_recovery("damaged-tail", &[0, 1], 43, 1)
+    }
+
+    fn check_two_chunk_recovery(
+        case: &str,
+        recorded: &'static [u32],
+        staged_tail: u8,
+        missing: u32,
+    ) -> io::Result<()> {
+        use crate::recovery::checkpoint::{
+            SourceConfirmation,
+            batch::{Attempt, Error as BatchError},
+        };
+
+        let dir = std::env::temp_dir().join(format!("lucifer-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let split = crate::layout::CHUNK_SIZE as usize;
         let mut bytes = vec![7; split];
@@ -2008,7 +2025,8 @@ mod tests {
                 Log::recorded(stage)
             },
         )?;
-        store.stage().write_all(&bytes)?;
+        store.stage().write_all(&bytes[..split])?;
+        store.stage().write_all(&[staged_tail])?;
         store.sync_data()?;
         let partial = dir.join(store.journal.stage_name());
         drop(store);
@@ -2033,26 +2051,39 @@ mod tests {
             |file| {
                 let mut log = load_fixture(file)?;
                 log.saved = Some(saved);
-                log.recorded = Some(&[1]);
+                log.recorded = Some(recorded);
+                log.expected_append_index = missing;
                 Ok(log)
             },
         )
         .unwrap();
-        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[1]);
-        assert!(receiver.bitmap().missing().eq([0]));
+        let reused = 1 - missing;
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[reused]);
+        assert!(receiver.bitmap().missing().eq([missing]));
 
         let mut batch = receiver.batch(&manifest).unwrap();
         assert!(matches!(
-            batch.request(attempt, 1),
+            batch.request(attempt, reused),
             Err(BatchError::Duplicate)
         ));
-        let request = batch.request(attempt, 0).unwrap();
-        batch.receive(request, &bytes[..split]).unwrap();
+        let request = batch.request(attempt, missing).unwrap();
+        let range = manifest.layout().range(missing).unwrap();
+        batch
+            .receive(request, &bytes[range.start as usize..range.end as usize])
+            .unwrap();
         let ack = batch.finish()?;
         assert!(ack.requests().eq([request]));
         assert!(receiver.bitmap().missing().next().is_none());
-        drop(receiver);
-        assert_eq!(fs::read(partial)?, bytes);
+        assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+        assert_eq!(fs::read(&partial)?, bytes);
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        receiver.commit(&manifest, Some(confirmed), None).unwrap();
+        assert!(receiver.store.journal.receipt);
+        assert!(!partial.try_exists()?);
+        assert_eq!(fs::read(dir.join("final"))?, bytes);
         fs::remove_dir_all(dir)
     }
 
