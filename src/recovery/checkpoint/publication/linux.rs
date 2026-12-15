@@ -3036,6 +3036,46 @@ mod tests {
     }
 
     #[test]
+    fn publication_uses_the_held_parent_after_path_reuse() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-publish-parent-{}", std::process::id()));
+        let path = dir.join("current");
+        let moved = dir.join("moved");
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let mut store = synced_fixture(&path)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let identity = store.journal.stage_identity()?;
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
+
+        fs::rename(&path, &moved)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let unrelated = path.join("final");
+        File::create_new(&unrelated)?.write_all(b"unrelated")?;
+        let unrelated_id = StageIdentity::from(&fs::metadata(&unrelated)?);
+
+        let mut receiver = Coordinator::new(store, map, 1, 9);
+        receiver
+            .commit(&manifest, Some(confirmation(manifest.id())), None)
+            .unwrap();
+        assert!(receiver.store.journal.receipt);
+        assert!(
+            !moved
+                .join(receiver.store.journal.stage_name())
+                .try_exists()?
+        );
+        let published = moved.join("final");
+        assert!(StageIdentity::from(&fs::metadata(&published)?) == identity);
+        assert_eq!(fs::read(published)?, b"partmore");
+        assert!(StageIdentity::from(&fs::metadata(&unrelated)?) == unrelated_id);
+        assert_eq!(fs::read(unrelated)?, b"unrelated");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn restart_rehashes_the_locked_stage_before_returning_progress() -> io::Result<()> {
         use crate::recovery::reconcile::BindingError;
         let dir = std::env::temp_dir().join(format!("lucifer-rehash-{}", std::process::id()));
