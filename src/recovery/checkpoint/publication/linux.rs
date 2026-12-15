@@ -1373,12 +1373,23 @@ mod tests {
 
     #[test]
     fn omitting_the_saved_digest_blocks_recovery_but_allows_a_correct_retry() -> io::Result<()> {
+        check_digest_change_on_retry("omitted", Some(*blake3::hash(b"partmore").as_bytes()), None)
+    }
+
+    #[test]
+    fn adding_a_valid_digest_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
+        check_digest_change_on_retry("added", None, Some(*blake3::hash(b"partmore").as_bytes()))
+    }
+
+    fn check_digest_change_on_retry(
+        case: &str,
+        original: Option<Digest>,
+        changed: Option<Digest>,
+    ) -> io::Result<()> {
         use crate::recovery::reconcile::BindingError;
 
-        let dir = std::env::temp_dir().join(format!(
-            "lucifer-omitted-expectation-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-{case}-expectation-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let mut store = synced_fixture(&dir)?;
         store.stage().write_all(b"more")?;
@@ -1388,10 +1399,13 @@ mod tests {
 
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        let omitted = fixture_binding(&manifest);
         let saved = Binding {
-            expected: Some(*blake3::hash(b"partmore").as_bytes()),
-            ..omitted
+            expected: original,
+            ..fixture_binding(&manifest)
+        };
+        let retry = Binding {
+            expected: changed,
+            ..saved
         };
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let recover = |request, nonce| {
@@ -1403,7 +1417,7 @@ mod tests {
             })
         };
         assert!(matches!(
-            recover(&omitted, 91),
+            recover(&retry, 91),
             Err(RecoveryError::Binding(BindingError::Conflict))
         ));
         assert!(correction.get().is_none());
