@@ -1331,6 +1331,47 @@ mod tests {
     }
 
     #[test]
+    fn matching_bindings_with_a_wrong_digest_block_recovery_before_correction() -> io::Result<()> {
+        use crate::recovery::reconcile::BindingError;
+
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-binding-expectation-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let store = synced_fixture(&dir)?;
+        let partial = dir.join(store.journal.stage_name());
+        let identity = store.journal.stage_identity()?;
+        drop(store);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let binding = Binding {
+            expected: Some(*blake3::hash(b"partMORE").as_bytes()),
+            ..fixture_binding(&manifest)
+        };
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+        let result = LinuxStore::recover(File::open(&dir)?, &binding, &manifest, 91, |file| {
+            let mut journal = load_fixture(file)?;
+            journal.saved = Some(binding);
+            journal.corrected = correction.clone();
+            Ok(journal)
+        });
+        assert!(matches!(
+            result,
+            Err(RecoveryError::Binding(BindingError::Expectation))
+        ));
+        assert!(correction.get().is_none());
+        assert!(!dir.join("final").try_exists()?);
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+        assert_eq!(fs::read(partial)?, b"part");
+        assert_eq!(fs::read(entry)?, record);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn binding_conflict_precedes_stage_lookup_size_and_generation_checks() -> io::Result<()> {
         use crate::recovery::reconcile::BindingError;
         let dir = std::env::temp_dir().join(format!("lucifer-binding-{}", std::process::id()));
