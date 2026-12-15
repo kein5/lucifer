@@ -284,7 +284,9 @@ impl<J: Journal> CheckpointStore for LinuxStore<J> {
         self.journal.append(generation, indices)
     }
     fn sync_journal(&mut self) -> io::Result<()> {
-        self.journal.sync()
+        self.journal.sync()?;
+        // The synced handles must still match the names used by recovery before ACK.
+        self.check_locked_files()
     }
 }
 
@@ -366,6 +368,7 @@ mod tests {
         saved: Option<Binding<'static>>,
         corrected: std::rc::Rc<std::cell::OnceCell<Vec<u32>>>,
         fail_sync: bool,
+        replace_on_sync: Option<std::path::PathBuf>,
         replayed: u64,
         appended: Option<u64>,
         identity: Option<StageIdentity>,
@@ -396,6 +399,9 @@ mod tests {
         }
         fn sync(&self) -> io::Result<()> {
             assert!(self.corrected.get().is_some());
+            if let Some(path) = &self.replace_on_sync {
+                replace_with_copy(path)?;
+            }
             if self.fail_sync {
                 return Err(io::ErrorKind::StorageFull.into());
             }
@@ -854,18 +860,24 @@ mod tests {
 
     #[test]
     fn replaced_stage_blocks_checkpoint_append_and_ack() -> io::Result<()> {
-        checkpoint_after_replacement("stage")
+        checkpoint_after_replacement("stage", false)
     }
 
     #[test]
     fn replaced_journal_blocks_checkpoint_append_and_ack() -> io::Result<()> {
-        checkpoint_after_replacement("journal")
+        checkpoint_after_replacement("journal", false)
     }
 
-    fn checkpoint_after_replacement(case: &str) -> io::Result<()> {
+    #[test]
+    fn replacement_during_checkpoint_sync_blocks_ack() -> io::Result<()> {
+        checkpoint_after_replacement("journal", true)?;
+        checkpoint_after_replacement("stage", true)
+    }
+
+    fn checkpoint_after_replacement(case: &str, during_sync: bool) -> io::Result<()> {
         use crate::recovery::checkpoint::batch::Attempt;
         let dir = std::env::temp_dir().join(format!(
-            "lucifer-checkpoint-swap-{case}-{}",
+            "lucifer-checkpoint-swap-{case}-{during_sync}-{}",
             std::process::id()
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -890,25 +902,29 @@ mod tests {
         )
         .unwrap();
         let partial = dir.join(receiver.store.journal.stage_name());
-        let original = dir.join("original");
-        let mut batch = receiver.batch(&manifest).unwrap();
-        let request = batch.request(attempt, 0).unwrap();
-        batch.receive(request, b"partmore").unwrap();
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
         let target = if case == "journal" { &entry } else { &partial };
+        let original = target.with_extension("original");
+        if during_sync {
+            receiver.store.journal.replace_on_sync = Some(target.clone());
+        }
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let request = batch.request(attempt, 0).unwrap();
+        batch.receive(request, b"partmore").unwrap();
         let before = fs::read(target)?;
-        fs::rename(target, &original)?;
-        fs::copy(&original, target)?;
-        assert_ne!(fs::metadata(&original)?.ino(), fs::metadata(target)?.ino());
+        if !during_sync {
+            replace_with_copy(target)?;
+        }
 
         let result = batch.finish();
+        assert_ne!(fs::metadata(&original)?.ino(), fs::metadata(target)?.ino());
         assert_eq!(fs::read(&original)?, before);
         assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&partial)?, b"partmore");
         assert!(!dir.join("final").try_exists()?);
         fs::remove_dir_all(dir)?;
-        assert_eq!(receiver.store.journal.appended, None);
+        assert_eq!(receiver.store.journal.appended, during_sync.then_some(2));
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
         assert!(receiver.bitmap().missing().eq([0]));
         assert!(receiver.batch(&manifest).is_err());
