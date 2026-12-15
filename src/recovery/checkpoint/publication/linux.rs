@@ -1137,11 +1137,28 @@ mod tests {
     #[test]
     fn journal_replacement_during_replay_blocks_correction_and_preserves_evidence() -> io::Result<()>
     {
-        let dir = std::env::temp_dir().join(format!("lucifer-replay-swap-{}", std::process::id()));
+        replay_with_replacement("journal")
+    }
+
+    #[test]
+    fn lock_replacement_during_replay_blocks_correction_and_preserves_evidence() -> io::Result<()> {
+        replay_with_replacement("lock")
+    }
+
+    fn replay_with_replacement(case: &str) -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-replay-swap-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
-        let moved = dir.join(".lucifer/moved");
+        let target = match case {
+            "journal" => entry.clone(),
+            "lock" => fixture_lock_path(&dir.join(".lucifer"))?,
+            _ => unreachable!(),
+        };
+        let moved = target.with_extension("original");
+        let inode = fs::metadata(&target)?.ino();
+        let before = fs::read(&target)?;
         let record = fs::read(&entry)?;
         let log = load_fixture(File::open(&entry)?)?;
         let partial = dir.join(log.stage_name());
@@ -1153,14 +1170,15 @@ mod tests {
             let mut journal = load_fixture(file)?;
             journal.saved = Some(saved);
             journal.corrected = correction.clone();
-            fs::rename(&entry, &moved)?;
-            fs::copy(&moved, &entry)?;
+            replace_with_copy(&target)?;
             Ok(journal)
         });
         let error = result.err();
-        assert_ne!(fs::metadata(&entry)?.ino(), fs::metadata(&moved)?.ino());
+        assert_eq!(fs::metadata(&moved)?.ino(), inode);
+        assert_ne!(fs::metadata(&target)?.ino(), inode);
+        assert_eq!(fs::read(&target)?, before);
         assert_eq!(fs::read(&entry)?, record);
-        assert_eq!(fs::read(&moved)?, record);
+        assert_eq!(fs::read(&moved)?, before);
         assert_eq!(fs::read(&partial)?, b"part");
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
         assert!(!dir.join("final").try_exists()?);
