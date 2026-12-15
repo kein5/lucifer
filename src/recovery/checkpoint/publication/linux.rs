@@ -1,3 +1,4 @@
+mod namespace;
 mod stage;
 
 use super::{CheckpointStore, Digest, File, PublicationStore, RenameError, io};
@@ -43,6 +44,7 @@ impl<J> LinuxStore<J> {
         destination: &str,
         journal: J,
     ) -> io::Result<Self> {
+        namespace::validate(&parent)?;
         if partial == destination || !parent.metadata()?.is_dir() || !stage.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -191,7 +193,8 @@ mod tests {
     #[test]
     fn publish_only_the_verified_inode_and_preserve_conflicts() {
         let dir = std::env::temp_dir().join(format!("lucifer-publish-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let stage = dir.join("partial");
         let dest = dir.join("final");
         let encoded = plan(&mut &b"new"[..], Layout::new(3).unwrap(), None).unwrap();

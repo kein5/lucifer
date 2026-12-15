@@ -58,22 +58,24 @@ fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
 
 impl<J> LinuxStore<J> {
     /// Call under the destination lock in a validated private directory.
-    /// The initializer must durably bind the stage name and identity to the job.
+    /// The initializer receives the private namespace handle, stage name and
+    /// stage handle. It must durably bind the stage identity to the job.
     /// Leave the private file intact on any failure for later reconciliation.
     pub fn create(
         parent: File,
         destination: &str,
-        initialize: impl FnOnce(&str, &File) -> io::Result<J>,
+        initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
         let folded = destination.to_ascii_lowercase();
         if folded == ".lucifer" || folded.starts_with(PREFIX) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let destination = component(destination)?;
+        let namespace = super::namespace::open(&parent)?;
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;
-        let journal = initialize(&name, &stage)?;
+        let journal = initialize(&namespace, &name, &stage)?;
         Ok(Self {
             parent,
             stage,
@@ -87,20 +89,62 @@ impl<J> LinuxStore<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, symlink},
+    };
+
+    #[test]
+    fn unsafe_parent_or_namespace_blocks_staging_without_repairs() {
+        let dir = std::env::temp_dir().join(format!("lucifer-unsafe-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let root = File::open(&dir).unwrap();
+        let state = dir.join(".lucifer");
+        let rejected = || {
+            let result =
+                LinuxStore::<()>::create(root.try_clone().unwrap(), "final", |_, _, _| Ok(()));
+            assert!(result.is_err());
+            assert!(!fs::read_dir(&dir).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(PREFIX.as_bytes())
+            }));
+        };
+        root.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        rejected();
+        assert!(!state.exists());
+        root.set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
+        fs::write(&state, b"keep").unwrap();
+        rejected();
+        assert_eq!(fs::read(&state).unwrap(), b"keep");
+        fs::remove_file(&state).unwrap();
+        symlink(".", &state).unwrap();
+        rejected();
+        assert!(state.is_symlink());
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
+        rejected();
+        assert_eq!(fs::metadata(&state).unwrap().mode() & 0o777, 0o750);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn invalid_destinations_create_nothing_and_success_keeps_the_bound_stage() {
         let dir = std::env::temp_dir().join(format!("lucifer-stage-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = File::open(&dir).unwrap();
         for name in ["../final", "sub/file", ".LUCIFER", ".Lucifer-Partial-123"] {
             assert!(
-                LinuxStore::<()>::create(root.try_clone().unwrap(), name, |_, _| panic!()).is_err()
+                LinuxStore::<()>::create(root.try_clone().unwrap(), name, |_, _, _| panic!())
+                    .is_err()
             );
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        let store = LinuxStore::create(root, "final", |name, file| {
+        let store = LinuxStore::create(root, "final", |_, name, file| {
             Ok((name.to_owned(), file.metadata()?.ino()))
         })
         .unwrap();
@@ -114,7 +158,7 @@ mod tests {
     #[test]
     fn collisions_preserve_files_links_and_targets() {
         let dir = std::env::temp_dir().join(format!("lucifer-collision-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = File::open(&dir).unwrap();
         let path = dir.join(".lucifer-partial-00000000000000000000000000000001");
         fs::write(&path, b"keep").unwrap();
@@ -137,12 +181,12 @@ mod tests {
     #[test]
     fn stages_are_private_distinct_and_preserved_on_failure() {
         let dir = std::env::temp_dir().join(format!("lucifer-private-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = File::open(&dir).unwrap();
         let mut names = Vec::new();
         for _ in 0..2 {
             let result =
-                LinuxStore::<()>::create(root.try_clone().unwrap(), "final", |name, file| {
+                LinuxStore::<()>::create(root.try_clone().unwrap(), "final", |_, name, file| {
                     let meta = file.metadata()?;
                     assert_eq!(meta.mode() & 0o7777, 0o600);
                     assert_eq!(meta.nlink(), 1);
