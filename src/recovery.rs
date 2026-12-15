@@ -9,15 +9,17 @@ use std::io::{self, Read, Seek, SeekFrom};
 /// Revalidated ranges for one receiver attempt.
 #[derive(Debug)]
 pub struct Bitmap {
+    job: u128,
     manifest_id: crate::manifest::Digest,
     count: u32,
     bits: Vec<u8>,
 }
 
 impl Bitmap {
-    fn new(count: u32) -> Self {
+    fn new(count: u32, job: u128, manifest_id: crate::manifest::Digest) -> Self {
         Self {
-            manifest_id: [0; 32],
+            job,
+            manifest_id,
             count,
             bits: vec![0; count.div_ceil(8) as usize],
         }
@@ -62,8 +64,15 @@ pub fn recover(
     saved
         .validate_request(request, manifest)
         .map_err(RecoveryError::Binding)?;
-    revalidate_ranges(manifest, request.manifest_id, stage, recorded, persist)
-        .map_err(RecoveryError::Io)
+    revalidate_ranges(
+        manifest,
+        request.job,
+        request.manifest_id,
+        stage,
+        recorded,
+        persist,
+    )
+    .map_err(RecoveryError::Io)
 }
 
 #[cfg(test)]
@@ -73,19 +82,19 @@ fn revalidate(
     recorded: &[u32],
     persist: impl FnOnce(&mut dyn Iterator<Item = u32>) -> io::Result<()>,
 ) -> io::Result<Bitmap> {
-    revalidate_ranges(manifest, manifest.id(), stage, recorded, persist)
+    revalidate_ranges(manifest, 0, manifest.id(), stage, recorded, persist)
 }
 
 fn revalidate_ranges(
     manifest: &Manifest<'_>,
+    job: u128,
     manifest_id: crate::manifest::Digest,
     stage: &mut (impl Read + Seek),
     recorded: &[u32],
     persist: impl FnOnce(&mut dyn Iterator<Item = u32>) -> io::Result<()>,
 ) -> io::Result<Bitmap> {
     let layout = manifest.layout();
-    let mut map = Bitmap::new(layout.count());
-    map.manifest_id = manifest_id;
+    let mut map = Bitmap::new(layout.count(), job, manifest_id);
     if recorded.len() > layout.count() as usize {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -191,7 +200,7 @@ mod tests {
     #[test]
     fn bitmap_uses_one_bit_per_chunk_and_ignores_padding() {
         for (count, len) in [(0, 0), (9, 2), (12_800, 1600), (262_144, 32768)] {
-            let mut map = Bitmap::new(count);
+            let mut map = Bitmap::new(count, 0, [0; 32]);
             assert_eq!(map.bits.len(), len);
             for index in (0..count).step_by(2) {
                 map.set(index, true);
