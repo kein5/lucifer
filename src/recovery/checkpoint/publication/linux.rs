@@ -2948,6 +2948,38 @@ mod tests {
     }
 
     #[test]
+    fn destination_lock_survives_parent_rename_until_release() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-rename-parent-{}", std::process::id()));
+        let original = dir.join("original");
+        let renamed = dir.join("renamed");
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::DirBuilder::new().mode(0o700).create(&original)?;
+        let holder = synced_fixture(&original)?;
+        let entry = ".lucifer/job-00000000000000000000000000000007";
+        let record = fs::read(original.join(entry))?;
+        let identity = holder.journal.stage_identity()?;
+        fs::rename(&original, &renamed)?;
+
+        // Neither the original job nor a competing job can bypass the lock via the new path.
+        let resume = |job| LinuxStore::resume(File::open(&renamed)?, "final", job, load_fixture);
+        for job in [7, 8] {
+            assert!(matches!(resume(job), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        }
+        drop(holder);
+        let reopened = resume(7)?;
+        assert!(StageIdentity::from(&reopened.stage.metadata()?) == identity);
+        assert_eq!(
+            fs::read(renamed.join(reopened.journal.stage_name()))?,
+            b"part"
+        );
+        assert_eq!(fs::read(renamed.join(entry))?, record);
+        assert!(!renamed.join("final").try_exists()?);
+        drop(reopened);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn restart_rehashes_the_locked_stage_before_returning_progress() -> io::Result<()> {
         use crate::recovery::reconcile::BindingError;
         let dir = std::env::temp_dir().join(format!("lucifer-rehash-{}", std::process::id()));
