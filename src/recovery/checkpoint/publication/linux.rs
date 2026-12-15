@@ -2276,7 +2276,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_rejects_a_torn_stage_identity() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_rejects_a_torn_stage_identity",
+            TailRestart::TornIdentity,
+        )
+    }
+
     enum TailRestart {
+        TornIdentity,
         MissingJournal,
         PermissiveStage,
         LinkedStage,
@@ -2306,6 +2315,7 @@ mod tests {
                 | TailRestart::StageCopy
                 | TailRestart::LinkedStage
                 | TailRestart::PermissiveStage
+                | TailRestart::TornIdentity
                 | TailRestart::MissingJournal
         );
         let damaged_first = matches!(
@@ -2409,24 +2419,39 @@ mod tests {
             fs::rename(destination, dir.join("other"))?;
             attempt.nonce = 94;
         }
-        if matches!(state, TailRestart::MissingJournal) {
+        if matches!(
+            state,
+            TailRestart::MissingJournal | TailRestart::TornIdentity
+        ) {
             let entry = dir
                 .join(".lucifer")
                 .join(format!("job-{:032x}", attempt.job));
-            let backup = entry.with_extension("saved");
             let record = fs::read(&entry)?;
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
-            fs::rename(&entry, &backup)?;
-            assert!(matches!(
-                recover(attempt, 4, &[0, 1]),
-                Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound
-            ));
-            assert!(!entry.try_exists()?);
+            if matches!(state, TailRestart::TornIdentity) {
+                // The fixture starts with two u64s. Cut off the last inode byte.
+                let prefix = &record[..2 * size_of::<u64>() - 1];
+                fs::write(&entry, prefix)?;
+                assert!(matches!(
+                    recover(attempt, 4, &[0, 1]),
+                    Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+                ));
+                assert_eq!(fs::read(&entry)?, prefix);
+                fs::write(&entry, &record)?;
+            } else {
+                let backup = entry.with_extension("saved");
+                fs::rename(&entry, &backup)?;
+                assert!(matches!(
+                    recover(attempt, 4, &[0, 1]),
+                    Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+                ));
+                assert!(!entry.try_exists()?);
+                assert_eq!(fs::read(&backup)?, record);
+                fs::rename(backup, entry)?;
+            }
             assert!(!dir.join("final").try_exists()?);
-            assert_eq!(fs::read(&backup)?, record);
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == stage_id);
             assert_eq!(fs::read(&partial)?, bytes);
-            fs::rename(backup, entry)?;
             attempt.nonce = 94;
         }
         if matches!(state, TailRestart::PermissiveStage) {
@@ -2494,6 +2519,7 @@ mod tests {
             | TailRestart::StageCopy
             | TailRestart::LinkedStage
             | TailRestart::PermissiveStage
+            | TailRestart::TornIdentity
             | TailRestart::MissingJournal => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
             TailRestart::Pending => (&[0], &[1]),
