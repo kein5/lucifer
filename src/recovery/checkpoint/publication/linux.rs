@@ -3050,21 +3050,33 @@ mod tests {
         check_publication_after_parent_reuse(ParentReuse::ConflictWithDamage)
     }
 
+    #[test]
+    fn conflict_retry_rejects_corrupt_repair_before_writing_or_acknowledging() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::CorruptRepair)
+    }
+
     #[derive(Debug)]
     enum ParentReuse {
         Available,
         Conflict,
         ConflictWithDamage,
+        CorruptRepair,
     }
 
     fn check_publication_after_parent_reuse(case: ParentReuse) -> io::Result<()> {
         use crate::recovery::{
-            checkpoint::{SourceConfirmation, batch::Attempt},
+            checkpoint::{
+                SourceConfirmation,
+                batch::{self, Attempt},
+            },
             readback,
         };
 
         let conflict = !matches!(case, ParentReuse::Available);
-        let damaged = matches!(case, ParentReuse::ConflictWithDamage);
+        let damaged = matches!(
+            case,
+            ParentReuse::ConflictWithDamage | ParentReuse::CorruptRepair
+        );
         let dir = std::env::temp_dir().join(format!(
             "lucifer-publish-parent-{case:?}-{}",
             std::process::id()
@@ -3081,11 +3093,12 @@ mod tests {
         let manifest = Manifest::parse(&encoded, None).unwrap();
         drop(store);
         let saved = fixture_binding(&manifest);
-        let recover = |parent: &std::path::Path, nonce, generation| {
+        let recover = |parent: &std::path::Path, nonce, generation, recorded: &'static [u32]| {
             LinuxStore::recover(File::open(parent)?, &saved, &manifest, nonce, |file| {
                 let mut journal = load_fixture(file)?;
                 journal.saved = Some(saved);
                 journal.replayed = generation;
+                journal.recorded = Some(recorded);
                 Ok(journal)
             })
         };
@@ -3096,7 +3109,7 @@ mod tests {
             },
             manifest_id: manifest.id(),
         };
-        let mut receiver = recover(&path, 9, 1).unwrap();
+        let mut receiver = recover(&path, 9, 1, &[0]).unwrap();
 
         fs::rename(&path, &moved)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -3121,11 +3134,12 @@ mod tests {
             if damaged {
                 fs::write(&partial, b"partMORE")?;
             }
-            receiver = recover(&moved, 10, generation).unwrap();
+            let mut current = confirm(10);
+            receiver = recover(&moved, current.attempt.nonce, generation, &[0]).unwrap();
             if damaged {
                 assert!(receiver.bitmap().missing().eq([0]));
                 assert!(matches!(
-                    receiver.commit(&manifest, Some(confirm(10)), None),
+                    receiver.commit(&manifest, Some(current), None),
                     Err(Error::Verification(readback::Error::Incomplete))
                 ));
                 assert!(!receiver.store.journal.intent);
@@ -3134,8 +3148,35 @@ mod tests {
                 assert!(fs::read_dir(&path)?.next().is_none());
                 assert_eq!(fs::read(&partial)?, b"partMORE");
 
+                if matches!(case, ParentReuse::CorruptRepair) {
+                    let corrected = receiver.generation.unwrap();
+                    assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+                    let mut batch = receiver.batch(&manifest).unwrap();
+                    let request = batch.request(current.attempt, 0).unwrap();
+                    assert!(matches!(
+                        batch.receive(request, b"wrong123"),
+                        Err(batch::Error::Digest)
+                    ));
+                    assert!(batch.finish().is_err());
+                    assert!(receiver.store.journal.appended.is_none());
+                    assert!(matches!(
+                        receiver.commit(&manifest, Some(current), None),
+                        Err(Error::Verification(readback::Error::Inactive))
+                    ));
+                    assert!(!receiver.store.journal.intent);
+                    assert!(!receiver.store.journal.receipt);
+                    assert!(!moved.join("final").try_exists()?);
+                    assert!(fs::read_dir(&path)?.next().is_none());
+                    assert_eq!(fs::read(&partial)?, b"partMORE");
+                    drop(receiver);
+
+                    // Replay the corrected empty bitmap under a fresh attempt.
+                    current = confirm(11);
+                    receiver = recover(&moved, current.attempt.nonce, corrected, &[]).unwrap();
+                    assert!(receiver.bitmap().missing().eq([0]));
+                }
                 let mut batch = receiver.batch(&manifest).unwrap();
-                let request = batch.request(confirm(10).attempt, 0).unwrap();
+                let request = batch.request(current.attempt, 0).unwrap();
                 batch.receive(request, b"partmore").unwrap();
                 let ack = batch.finish()?;
                 assert!(ack.requests().eq([request]));
@@ -3154,7 +3195,7 @@ mod tests {
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, b"partmore");
 
-            receiver.commit(&manifest, Some(confirm(10)), None).unwrap();
+            receiver.commit(&manifest, Some(current), None).unwrap();
             assert!(fs::read_dir(&path)?.next().is_none());
             preserved
         } else {
