@@ -540,6 +540,87 @@ mod tests {
     }
 
     #[test]
+    fn damage_after_ack_blocks_publication_and_requires_retransmission() -> io::Result<()> {
+        use crate::recovery::{
+            checkpoint::{SourceConfirmation, batch::Attempt},
+            readback,
+        };
+        use std::os::unix::fs::FileExt;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-post-ack-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let (name, log) = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(name);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let recover = |nonce, replayed| {
+            LinuxStore::recover(
+                File::open(&dir).unwrap(),
+                &saved,
+                &manifest,
+                nonce,
+                |file| {
+                    let (name, mut journal) = load_fixture(file)?;
+                    journal.saved = Some(saved);
+                    journal.replayed = replayed;
+                    Ok((name, journal))
+                },
+            )
+            .unwrap()
+        };
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 91,
+        };
+        let mut receiver = recover(attempt.nonce, 0);
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let request = batch.request(attempt, 0).unwrap();
+        batch.receive(request, b"partmore").unwrap();
+        let ack = batch.finish()?;
+        assert!(ack.requests().eq([request]));
+        assert!(receiver.bitmap().missing().next().is_none());
+
+        File::options()
+            .write(true)
+            .open(&partial)?
+            .write_all_at(b"X", 7)?;
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        let result = receiver.commit(&manifest, Some(confirmed), None);
+        assert!(matches!(
+            result,
+            Err(Error::Verification(readback::Error::Digest))
+        ));
+        assert!(!receiver.store.journal.receipt);
+        assert!(!dir.join("final").try_exists()?);
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
+        assert_eq!(fs::read(&partial)?, b"partmorX");
+        drop(receiver);
+
+        let mut retry = recover(92, ack.generation());
+        assert!(retry.bitmap().missing().eq([0]));
+        let mut batch = retry.batch(&manifest).unwrap();
+        let next = batch
+            .request(
+                Attempt {
+                    nonce: 92,
+                    ..attempt
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(next.index, request.index);
+        drop(batch);
+        drop(retry);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn first_ack_follows_the_synced_correction_generation() -> io::Result<()> {
         use crate::recovery::checkpoint::batch::Attempt;
         let dir = std::env::temp_dir().join(format!("lucifer-generation-{}", std::process::id()));
