@@ -213,30 +213,51 @@ mod tests {
         }
     }
 
+    struct NoStageIo;
+
+    impl Read for NoStageIo {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("unexpected stage read")
+        }
+    }
+
+    impl Seek for NoStageIo {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            panic!("unexpected stage seek")
+        }
+    }
+
     #[test]
     fn no_recorded_progress_leaves_the_stage_unread() {
         for data in [b"".as_slice(), b"abc"] {
             let encoded = fixture(data);
             let manifest = Manifest::parse(&encoded, None).unwrap();
-            let mut stage = Cursor::new(data);
-            let map = revalidate(&manifest, &mut stage, &[], |good| {
+            let map = revalidate(&manifest, &mut NoStageIo, &[], |good| {
                 assert_eq!(good.next(), None);
                 Ok(())
             })
             .unwrap();
-            assert_eq!(stage.position(), 0);
             assert!(map.missing().eq(0..manifest.layout().count()));
         }
     }
 
     #[test]
-    fn invalid_evidence_is_rejected_before_persisting() {
+    fn invalid_evidence_is_rejected_before_stage_io_or_persistence() {
         let encoded =
             crate::manifest::encode(Layout::new(4_194_305).unwrap(), &[0; 32], &[[0; 32]; 2])
                 .unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        for indices in [&[0, 0][..], &[2], &[u32::MAX]] {
-            let result = revalidate(&manifest, &mut Cursor::new(b"a"), indices, |_| panic!());
+        for indices in [
+            &[0, 0][..],
+            &[2],
+            &[u32::MAX],
+            &[1, 2],
+            &[0, u32::MAX],
+            &[0, 1, 0],
+        ] {
+            let result = revalidate(&manifest, &mut NoStageIo, indices, |_| {
+                panic!("invalid indices must not be persisted")
+            });
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
     }
