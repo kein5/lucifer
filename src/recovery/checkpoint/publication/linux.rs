@@ -2986,7 +2986,7 @@ mod tests {
         let moved = dir.join("moved");
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let old = synced_fixture(&path)?;
+        let mut old = synced_fixture(&path)?;
         let entry = ".lucifer/job-00000000000000000000000000000007";
         let old_record = fs::read(path.join(entry))?;
         fs::rename(&path, &moved)?;
@@ -3005,6 +3005,15 @@ mod tests {
             assert!(matches!(resume(parent), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
         }
 
+        // Continue through the handle opened before the rename.
+        let moved_stage = moved.join(old.journal.stage_name());
+        assert_eq!(fs::read(&moved_stage)?, b"part");
+        old.stage().write_all(b"mo")?;
+        old.sync_data()?;
+        assert_eq!(fs::read(&moved_stage)?, b"partmo");
+        assert_eq!(fs::read(path.join(new.journal.stage_name()))?, b"partmore");
+        assert_eq!(fs::read(path.join(entry))?, new_record);
+
         drop(old);
         let original = resume(&moved)?;
         assert!(matches!(resume(&path), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
@@ -3012,7 +3021,7 @@ mod tests {
         let replacement = resume(&path)?;
         assert_eq!(
             fs::read(moved.join(original.journal.stage_name()))?,
-            b"part"
+            b"partmo"
         );
         assert_eq!(
             fs::read(path.join(replacement.journal.stage_name()))?,
