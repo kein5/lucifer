@@ -2200,13 +2200,13 @@ mod tests {
     }
 
     #[test]
-    fn damage_to_the_reused_tail_after_first_chunk_repair_blocks_publication() -> io::Result<()> {
+    fn retry_repairs_only_the_reused_tail_after_failed_readback() -> io::Result<()> {
         check_two_chunk_publication(
             "reused-tail-readback",
             &[0, 1],
             StageChange::FlipBit(crate::layout::CHUNK_SIZE - 1),
             &[0],
-            Some(crate::layout::CHUNK_SIZE),
+            true,
         )
     }
 
@@ -2216,7 +2216,7 @@ mod tests {
         change: StageChange,
         reply_order: &'static [u32],
     ) -> io::Result<()> {
-        check_two_chunk_publication(case, recorded, change, reply_order, None)
+        check_two_chunk_publication(case, recorded, change, reply_order, false)
     }
 
     fn check_two_chunk_publication(
@@ -2224,7 +2224,7 @@ mod tests {
         recorded: &'static [u32],
         change: StageChange,
         reply_order: &'static [u32],
-        damage_after_ack: Option<u32>,
+        damage_tail_after_ack: bool,
     ) -> io::Result<()> {
         use crate::recovery::checkpoint::{
             SourceConfirmation,
@@ -2290,20 +2290,21 @@ mod tests {
         assert!(receiver.bitmap().missing().next().is_none());
         assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
         assert_eq!(fs::read(&partial)?, bytes);
-        let confirmed = SourceConfirmation {
+        let mut confirmed = SourceConfirmation {
             attempt,
             manifest_id: manifest.id(),
         };
-        if let Some(offset) = damage_after_ack {
+        if damage_tail_after_ack {
             use crate::recovery::readback;
             use std::os::unix::fs::FileExt;
 
+            let offset = crate::layout::CHUNK_SIZE as usize;
             let identity = receiver.store.journal.stage_identity()?;
-            bytes[offset as usize] ^= 1;
+            bytes[offset] ^= 1;
             File::options()
                 .write(true)
                 .open(&partial)?
-                .write_all_at(&[bytes[offset as usize]], u64::from(offset))?;
+                .write_all_at(&[bytes[offset]], offset as u64)?;
             assert!(matches!(
                 receiver.commit(&manifest, Some(confirmed), None),
                 Err(Error::Verification(readback::Error::Digest))
@@ -2313,8 +2314,38 @@ mod tests {
             drop(receiver);
             assert!(!dir.join("final").try_exists()?);
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
-            assert_eq!(fs::read(partial)?, bytes);
-            return fs::remove_dir_all(dir);
+            assert_eq!(fs::read(&partial)?, bytes);
+
+            // Replay the complete checkpoint. Only the source buffer is restored here.
+            bytes[offset] ^= 1;
+            let retry = Attempt {
+                nonce: 92,
+                ..attempt
+            };
+            receiver =
+                LinuxStore::recover(File::open(&dir)?, &saved, &manifest, retry.nonce, |file| {
+                    let mut log = load_fixture(file)?;
+                    log.saved = Some(saved);
+                    log.replayed = ack.generation();
+                    log.recorded = Some(&[0, 1]);
+                    log.expected_append_indices = Some(&[1]);
+                    Ok(log)
+                })
+                .unwrap();
+            assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0]);
+            assert!(receiver.bitmap().missing().eq([1]));
+            let mut batch = receiver.batch(&manifest).unwrap();
+            assert!(matches!(
+                batch.request(retry, 0),
+                Err(BatchError::Duplicate)
+            ));
+            let tail = batch.request(retry, 1).unwrap();
+            batch.receive(tail, &bytes[offset..]).unwrap();
+            let repaired = batch.finish()?;
+            assert_eq!(repaired.generation(), ack.generation() + 2);
+            assert!(repaired.requests().eq([tail]));
+            assert!(receiver.bitmap().missing().next().is_none());
+            confirmed.attempt = retry;
         }
         receiver.commit(&manifest, Some(confirmed), None).unwrap();
         assert!(receiver.store.journal.receipt);
