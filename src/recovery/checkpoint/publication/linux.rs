@@ -2345,6 +2345,18 @@ mod tests {
             assert_eq!(repaired.generation(), ack.generation() + 2);
             assert!(repaired.requests().eq([tail]));
             assert!(receiver.bitmap().missing().next().is_none());
+
+            // The job and manifest still match, but this confirmation predates the retry.
+            assert!(matches!(
+                receiver.commit(&manifest, Some(confirmed), None),
+                Err(Error::Verification(readback::Error::Unconfirmed))
+            ));
+            assert!(!receiver.store.journal.intent);
+            assert!(!receiver.store.journal.receipt);
+            assert!(!dir.join("final").try_exists()?);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+            assert_eq!(fs::read(&partial)?, bytes);
+
             confirmed.attempt = retry;
         }
         receiver.commit(&manifest, Some(confirmed), None).unwrap();
