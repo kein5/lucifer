@@ -1,6 +1,6 @@
 # Lucifer first release design
 
-2026-12-15 · English is authoritative. This document defines the intended
+2026-12-16 · English is authoritative. This document defines the intended
 behavior. The repository currently contains a development scaffold. Section 8
 records the decisions that supersede the XFER proposal and Phase 0 hold.
 
@@ -127,6 +127,37 @@ then release the lock. A fresh invocation can change route after reauthenticatio
 and recovery. No live handoff, plaintext TCP or automatic speed inference from
 RTT. Revisit encrypted direct TCP only after an equal-guarantee LAN comparison.
 
+### Connection health and work progress (P-01)
+
+Keep SSH and any selected QUIC connection responsive through result delivery.
+Configure finite QUIC idle timeouts at both ends and keep-alive below both
+peers' effective limits. SSH traffic cannot keep QUIC alive. A 60-second idle
+timeout per peer and a 15-second keep-alive interval are trial candidates
+to confirm by measurement, with no availability guarantee. The attempt
+admission window above is independent. Retiring QUIC early would require
+an explicit negotiated transition and is deferred.
+
+Reserve execution time for timers and authenticated control responses even
+during hashing, writes and sync. Report the phase, monotonic work counters,
+current I/O operation and elapsed time over control. Track two clocks.
+
+- **Responsiveness.** Reset the channel deadline only on authenticated
+  responses or valid transport liveness evidence for that channel. On loss,
+  stop new requests and report the affected channel.
+- **Work.** Advance on bytes actually hashed or checked, new ranges received,
+  verified or written, and sync or publication milestones. Report slow I/O
+  from start through completion. Repeated reports, elapsed time and keep-alive
+  cannot renew a work deadline. Warn, then request cancellation at the phase
+  stall limit. Release requires measured limits and tuning guidance for each
+  phase, including healthy slow storage.
+
+Cancellation requests do not guarantee cancellation of blocked OS calls.
+Keep the lock until writers finish and local publication evidence is secured.
+After rename, finish local sync and receipt work where possible or preserve
+the uncertain result. Never report a known publication as unpublished.
+A caller missing the result must query before retrying. Negotiate required
+control features and reject unsupported versions before processing frames.
+
 ## 4. Manifest and transfer contract
 
 The sender opens the file once and computes independent BLAKE3-256 digests
@@ -180,22 +211,116 @@ binding and generation. Sync initial metadata before acknowledging progress.
 Check logical capacity and quota up front and handle later exhaustion. Keep
 partial work private on failure. Never use file length as a progress counter.
 
-**Checkpoints.** A single coordinator owns the bitmap. Workers move a range
-from missing to in-flight, verify its bytes against the authenticated manifest,
-then write at the derived offset and report it as pending. A bad incoming
-digest stops the attempt. Every 64 MiB, one second or end of input, close the
-batch and wait for its writes. Sync the data first. Append a generation-numbered,
-length-bounded, checksummed journal record of completed indices and sync the
-journal. Only then acknowledge those indices. A sync failure prevents the ACK.
+**Receive capacity and checkpoints (P-02).** One coordinator owns the bitmap.
+A range follows this path on success.
+
+```text
+Missing → Assigned → ReceivedAndVerified → WrittenPending → Checkpointed → DurableAckSent
+```
+
+A range request reserves capacity and authorizes one assignment. No extra
+credit frame is required. Verify the exact length and digest before writing
+at the derived offset. A bad digest stops the attempt. The sender may reuse
+the payload when the transport releases it. The receiver may reuse it after
+verification and write completion when no references remain. Keep pending
+range metadata without retaining payloads. Neither buffer reuse, transport
+ACKs nor new requests confer durable progress.
+
+Account for these limits separately.
+
+- Each endpoint has eight 4 MiB application payload slots (32 MiB). Track
+  transport windows, internally retained data and OS dirty pages separately.
+- Reserve each assigned range once through verification, writing and pending
+  sync. Release its reservation at checkpoint completion. Stop issuing new
+  requests at either capacity limit. Resume as capacity permits without
+  waiting for delivery of a durable ACK. Measure budget backpressure
+  separately from unnecessary ACK waits with free capacity.
+- The current coordinator allows eight outstanding requests and sixteen
+  total outstanding plus pending slots (at most 64 MiB). A larger 128 MiB
+  reservation budget is a candidate for measurement with multiple batches.
+  It neither changes the payload pool nor guarantees that capacity.
+
+Freeze completed writes at sixteen chunks (64 MiB for full chunks, possibly
+less with a short tail), one second from the first pending write, or end of
+input, whichever comes first. Later arrivals never postpone the timer.
+Poll independently of new arrivals. Flush a nonempty remainder and never
+ACK an empty batch. Outstanding replies stay in flight. Later work cannot
+extend the frozen set. These are the current batching settings to validate
+by measurement, with no guaranteed rate or sync latency.
+
+For that set, require completed writes, sync data, append a bounded checksummed
+delta with the next generation and completed indices, then sync the journal
+and recheck identities. Only then mark the set `Checkpointed` and send its
+durable ACK. A write or sync failure withholds the affected ACK and requires
+recovery. Even a lost ACK can leave a complete record eligible for revalidation.
 At 50 GiB the bitmap holds 12,800 bits (1,600 bytes).
 
-**Restart.** Reauthenticate, reacquire the lock, validate ownership and file
-identity, and obtain the same manifest. Replay complete ordered records only.
-Ignore a torn tail, isolate inconsistent state and preserve unknown files.
-Rehash every recorded range from disk. Clear short or damaged ranges before
-requesting them again. Unrecorded writes can be resent. Never count them as
-acknowledged. Persist the corrected generation before issuing a new plan.
-No automatic cleanup of unresolved commits.
+**Restart and repair (P-03).** Keep one append-only journal per job. Bound
+record length and total journal space before allocation or append. Stop with
+a capacity diagnostic at the limit and preserve unresolved evidence. Defer
+compaction and file rotation until their crash transitions have been reviewed.
+Version the record format and reject unsupported versions. The following
+rules define replay semantics independently of the binary encoding.
+
+1. Reauthenticate and lock the destination. Check ownership, private names,
+   file identities and the saved binding. Inspect evidence without mutation.
+   If publication may have begun, use the commit recovery table below before
+   considering ordinary receive recovery. Preserve unknown files.
+2. Scan in order. Validate framing, lengths, checksums, sequence, generation
+   succession, index bounds and legal transitions. Track the byte just after
+   the last complete valid record as `valid_end`. Never search past damage.
+3. Only a demonstrably incomplete prefix of a legal next record at EOF may
+   be removed. Under the same lock, recheck identities, truncate to
+   `valid_end` and sync the journal before revalidation or any append.
+   Stop and preserve evidence on interior corruption, a bad complete record,
+   ambiguous suffix, binding mismatch or failed repair. Never trim the stage
+   to repair a journal. Reject an oversized stage.
+4. With the same validated manifest, reread every recorded candidate from
+   the locked stage. Exclude short or mismatched ranges. Stop on I/O errors.
+   Unrecorded writes remain missing even when their bytes happen to match.
+5. Append and sync one framed, checksummed correction containing the full
+   verified bitmap, even if empty. Bind it to the job and previous generation.
+   Advance the generation by one without wrapping. Recheck locked names and
+   destination absence before issuing a plan under a fresh attempt nonce.
+6. A complete correction **replaces** all earlier bits. Apply only subsequent
+   ordered deltas, advancing the generation for each checkpoint. Reject
+   duplicates within the current set. A cleared index may be repaired later.
+   After another interruption, discard only a proven torn suffix as above.
+   Start from the last complete snapshot and its valid deltas, or the initial
+   state and valid deltas if none exists. Always repeat revalidation and sync
+   a new correction before reuse. Failed sync never authorizes a plan or ACK.
+
+**LCP1 checkpoint deltas (decision 363).** Each record is exactly 109 bytes.
+The first 77 bytes contain the four ASCII bytes `LCP1`, a big-endian u64
+generation, a one-byte count (1–16) and sixteen big-endian u32 chunk index
+slots. Zero every unused slot. Append the 32-byte BLAKE3-256 digest of those
+77 bytes. Validate the count, padding and digest at fixed boundaries.
+Bindings, full correction snapshots and publication records remain separate.
+
+**Linux quota preflight (decision 363).** After checking free space, query
+only the effective user's generic quota. Proceed when no quota applies or
+the query is unsupported. Propagate retrieval errors and reject incomplete
+quota data. Treat nonzero soft and hard block and inode limits as ceilings
+without relying on grace periods. Group, project and filesystem-specific
+quotas are outside this check. Handle later allocation failures in all cases.
+
+**Name durability.** Append updates to the private initiator index. Preserve
+and reconcile one-sided records by authenticated lookup. The index and
+receiver journal have no distributed transaction. Never delete unresolved
+commit evidence automatically.
+
+| Linux boundary | Required order, stopping on failure |
+| --- | --- |
+| Initiator | Sync the index and, on creation, its directory before starting work that depends on the peer. |
+| Receiver namespace | Sync the private directory and then its parent, including on reopen after interrupted creation. Persist each newly created ancestor name up to a stable parent. |
+| Initial state | Sync the exclusive sibling stage, then its parent. Initialize and sync the bound journal, then sync its containing directory. Verify the locked names before the first progress ACK. |
+| Existing names | For a checkpoint sync data, append and sync its journal delta, recheck identities, then ACK. For repair sync truncation before rehashing and sync the snapshot before planning. Unchanged names need no extra directory sync per append. |
+| Publication | Sync intent, rename without replacement, sync the destination parent, sync the receipt, then report success. Preserve evidence after any uncertain rename or sync. |
+
+| Platform | Failure boundary and claim |
+| --- | --- |
+| Linux | Propagate file and directory sync failures. After rename, report uncertain durability until required syncs succeed. Validate each filesystem and storage stack separately. |
+| Windows NTFS | Flush stage and journal handles, including after repair and for intent and receipt. Use the no-replace handle operation below. Preserve evidence on flush failure and report uncertainty after publication. Claim process interruption recovery only. |
 
 **Commit.** Only the coordinator can advance from receiving to published.
 
@@ -309,9 +434,43 @@ before installation.
    state. Treat 256 MiB per endpoint as a measurement target. CI smoke tests
    cannot establish network or storage guarantees.
 
+### Liveness and flow acceptance (P-01, P-02)
+
+| Case | Exercise and required observation |
+| --- | --- |
+| LIV-01 | Verify for at least 120 seconds without QUIC payload traffic. Keep both channels alive, advance verification and complete. |
+| LIV-02 | Freeze the peer or cut a channel. Stop new requests by the configured deadline, classify the result correctly and retain locks while writers run. |
+| LIV-03 | Keep responding to probes while work stops. Warn and request cancellation on the independent phase deadline. |
+| LIV-04 | Cut control just before and just after rename. Preserve actual publication evidence and resolve by authenticated query. |
+| FLOW-01 | With fast mock I/O, reuse eight buffers to reach 64 MiB of full chunks before the one-second timer. |
+| FLOW-02 | Stop after buffer release before checkpoint. Withhold the ACK and resend unrecorded work after restart. |
+| FLOW-03 | Flood requests during slow writes and sync. Respect both limits, service control and withhold affected ACKs on injected failure. |
+| FLOW-04 | Exercise small files, slow input and empty input. The timer and end-of-input flush independently without hangs or spurious ACKs. |
+
+### Recovery acceptance (P-03)
+
+Use a deterministic clock and fault-injectable I/O first, then process exits
+on real filesystems, then SSH and QUIC. Include empty input, short tails at
+chunk boundaries, multiple batches and repeated interruptions. Across all
+cases require zero unverified publications, replacements or unsupported
+success reports. Test power loss separately in a VM or storage fault harness.
+Record commit, OS, filesystem, dependencies, settings, fault boundary, state
+transitions, generations, sequence numbers, requested, written and committed
+ranges, verification and exit outcome. Exclude secrets and sensitive paths.
+
+| Case | Injection and required observation |
+| --- | --- |
+| REC-01 | Tear the tail, repair, append and restart. Replay must reach the new record. |
+| REC-02 | Stop before and after truncation, each sync and snapshot append. Recover only a complete old or new state. |
+| REC-03 | Damage a recorded chunk and interrupt correction three times. Revalidate each time and never resurrect a cleared bit. |
+| REC-04 | Corrupt an interior record. Preserve evidence and reject all later records. |
+| REC-05 | Fail data, journal and required directory syncs separately. Withhold the affected ACK or success. |
+| REC-06 | Interrupt index, stage and internal directory creation at every boundary. Reconcile names and records without inferring success from absence. |
+| REC-07 | Interrupt rename, parent sync and receipt persistence on both sides of each step. Diagnose the actual publication state and never replace an existing name. |
+
 ## 8. First release decisions
 
-Decisions of 2026-12-15. Changes to these choices require recording the
+Decisions of 2026-12-15, amended 2026-12-16. Changes to these choices require recording the
 evidence and consequences here.
 
 | Question | Adopted and cost | Deferred alternative and trade-off |
@@ -321,7 +480,12 @@ evidence and consequences here.
 | Runtime | Rust and one binary on both hosts. Requires prior installation. | An SFTP-only wrapper reduces setup but cannot own remote checkpoints. |
 | Direct route | Quinn over UDP with SSH-bound mutual TLS. Requires reachable UDP. | Direct TCP won loopback but needs a secure equivalent and real-path evidence. |
 | Fallback | SSH stdio, also the first implementation milestone. Lower observed throughput. | Live switching adds overlapping writer and authorization risks. |
+| Liveness (P-01, 2026-12-16) | Maintain both active channels and time actual work separately. Costs probe traffic and tuning. | A single timer can interrupt long verification or let probes conceal a stall. |
+| Flow (P-02, 2026-12-16) | Recycle payloads while tracking unsynced ranges separately. Costs bounded metadata and accounting. | Holding eight buffers until ACK can stall at 32 MiB before a full batch. |
 | Integrity | Fixed 4 MiB BLAKE3 chunks and independent whole-file readback. Costs extra reads. | Prefix-only resume has smaller state but discards valid work after damage. |
 | Recovery | Receiver-owned bitmap, synced journal and queryable receipts. Requires private storage. | A length or success code cannot prove range integrity or resolve a lost reply. |
+| Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
+| Linux quota (363, 2026-12-16) | Enforce effective-user limits when available. Unsupported queries leave allocation risk. | Blocking unsupported systems prevents staging. Grace periods can expire during a transfer. |
+| Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
