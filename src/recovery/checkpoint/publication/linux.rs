@@ -3046,7 +3046,10 @@ mod tests {
     }
 
     fn check_publication_after_parent_reuse(conflict: bool) -> io::Result<()> {
-        use crate::recovery::checkpoint::{SourceConfirmation, batch::Attempt};
+        use crate::recovery::{
+            checkpoint::{SourceConfirmation, batch::Attempt},
+            readback,
+        };
 
         let dir = std::env::temp_dir().join(format!(
             "lucifer-publish-parent-{conflict}-{}",
@@ -3088,7 +3091,8 @@ mod tests {
         let unrelated_id = StageIdentity::from(&fs::metadata(&unrelated)?);
         let partial = moved.join(receiver.store.journal.stage_name());
         let generation = receiver.generation.unwrap();
-        let result = receiver.commit(&manifest, Some(confirm(9)), None);
+        let first_confirmation = confirm(9);
+        let result = receiver.commit(&manifest, Some(first_confirmation), None);
         let unrelated = if conflict {
             assert!(matches!(result, Err(Error::Conflict(_))));
             assert!(receiver.store.journal.intent);
@@ -3102,6 +3106,18 @@ mod tests {
             fs::rename(&unrelated, &preserved)?;
             receiver = recover(&moved, 10, generation).unwrap();
             assert!(receiver.bitmap().missing().next().is_none());
+            // The conflict was resolved, but the first attempt's confirmation is stale.
+            assert!(matches!(
+                receiver.commit(&manifest, Some(first_confirmation), None),
+                Err(Error::Verification(readback::Error::Unconfirmed))
+            ));
+            assert!(!receiver.store.journal.intent);
+            assert!(!receiver.store.journal.receipt);
+            assert!(!moved.join("final").try_exists()?);
+            assert!(fs::read_dir(&path)?.next().is_none());
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+            assert_eq!(fs::read(&partial)?, b"partmore");
+
             receiver.commit(&manifest, Some(confirm(10)), None).unwrap();
             assert!(fs::read_dir(&path)?.next().is_none());
             preserved
