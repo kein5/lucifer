@@ -101,12 +101,16 @@ fn remote(value: &OsStr) -> bool {
         return false;
     };
     !drive_path(value.as_encoded_bytes())
+        && valid_alias(alias)
+        && name.split('/').all(portable_component)
+}
+
+fn valid_alias(alias: &str) -> bool {
+    !alias.starts_with('-')
         && alias.bytes().any(|b| b.is_ascii_alphanumeric())
-        && !alias.starts_with('-')
         && alias
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && name.split('/').all(portable_component)
 }
 
 // Lexical checks only. The agent must still resolve beneath its trusted root.
