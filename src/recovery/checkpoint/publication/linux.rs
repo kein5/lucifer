@@ -260,6 +260,10 @@ impl<J: Journal> LinuxStore<J> {
         if self.check_stage()? != recorded {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        self.check_locked_journal()
+    }
+
+    fn check_locked_journal(&self) -> io::Result<()> {
         let namespace = self.lock.verify(&self.parent, &self.destination)?;
         check_named_private(&namespace, &self.entry.name, &self.entry.file)?;
         Ok(())
@@ -327,6 +331,8 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
         self.parent.sync_all()
     }
     fn sync_receipt(&mut self) -> io::Result<()> {
+        // The partial name is gone after rename. The locked journal must remain.
+        self.check_locked_journal()?;
         self.journal.sync_receipt()
     }
 }
@@ -1436,6 +1442,40 @@ mod tests {
         let original = entry.with_extension("original");
         fs::rename(entry, &original)?;
         fs::copy(original, entry)?;
+        Ok(())
+    }
+
+    #[test]
+    fn journal_replaced_after_rename_blocks_receipt_and_preserves_publication() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-receipt-journal-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let destination = dir.join("final");
+        let identity = store.journal.stage_identity()?;
+
+        // Step through the backend to substitute the journal after parent sync.
+        store.sync_intent(*blake3::hash(b"partmore").as_bytes())?;
+        store
+            .rename_noreplace(super::super::RenamePermit(()))
+            .unwrap();
+        store.sync_publication()?;
+        let record = fs::read(&entry)?;
+        replace_journal(&entry)?;
+        let result = store.sync_receipt();
+
+        assert!(!partial.try_exists()?);
+        assert!(StageIdentity::from(&fs::metadata(&destination)?) == identity);
+        assert_eq!(fs::read(destination)?, b"partmore");
+        assert_eq!(fs::read(entry.with_extension("original"))?, record);
+        assert_eq!(fs::read(entry)?, record);
+        fs::remove_dir_all(dir)?;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(!store.journal.receipt);
         Ok(())
     }
 
