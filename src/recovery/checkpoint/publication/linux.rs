@@ -1392,6 +1392,57 @@ mod tests {
     }
 
     #[test]
+    fn empty_replay_requires_resending_even_a_complete_stage() -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::Attempt;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-empty-replay-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        drop(store);
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let recover = |nonce, fail_sync| {
+            LinuxStore::recover(File::open(&dir)?, &saved, &manifest, nonce, |file| {
+                let mut log = load_fixture(file)?;
+                log.saved = Some(saved);
+                log.recorded = Some(&[]);
+                log.fail_sync = fail_sync;
+                Ok(log)
+            })
+        };
+
+        // Even an empty correction must sync before a plan can be returned.
+        assert!(matches!(
+            recover(91, true),
+            Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::StorageFull
+        ));
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 92,
+        };
+        let mut receiver = recover(attempt.nonce, false).unwrap();
+        assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert!(receiver.store.journal.appended.is_none());
+        assert_eq!(fs::read(partial)?, b"partmore");
+        assert!(!dir.join("final").try_exists()?);
+
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let request = batch.request(attempt, 0).unwrap();
+        batch.receive(request, b"partmore").unwrap();
+        let ack = batch.finish()?;
+        assert!(ack.requests().eq([request]));
+        assert!(receiver.bitmap().missing().next().is_none());
+        drop(receiver);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn out_of_range_replay_indices_block_recovery_before_correction() -> io::Result<()> {
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
