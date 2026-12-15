@@ -223,17 +223,16 @@ impl<J: Journal> LinuxStore<J> {
             journal,
             lock,
         };
-        store.check_recorded_stage()?;
-        store.lock.verify(&store.parent, &store.destination)?;
+        store.check_locked_stage()?;
         Ok(store)
     }
 
-    fn check_recorded_stage(&self) -> io::Result<()> {
+    fn check_locked_stage(&self) -> io::Result<()> {
         let recorded = self.journal.stage_identity()?;
         if self.check_stage()? != recorded {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(())
+        self.lock.verify(&self.parent, &self.destination)
     }
 
     fn check_stage(&self) -> io::Result<StageIdentity> {
@@ -268,7 +267,7 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
         self.journal.sync_intent(&self.stage, digest)
     }
     fn rename_noreplace(&mut self, _: super::RenamePermit) -> Result<(), RenameError> {
-        self.check_recorded_stage()
+        self.check_locked_stage()
             .map_err(RenameError::Unpublished)?;
         let parent = self.parent.as_raw_fd();
         // SAFETY: both C strings and the shared directory handle are live.
@@ -1329,6 +1328,46 @@ mod tests {
         assert!(unknown);
         assert!(redirected);
         assert!(swapped);
+    }
+
+    #[test]
+    fn replaced_destination_lock_blocks_publication_and_preserves_recovery_files() -> io::Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("lucifer-publish-lock-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        let state = dir.join(".lucifer");
+        let entry = state.join("job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
+        let mut receiver = Coordinator::new(store, map, 1, 9);
+
+        let lock = fs::read_dir(&state)?
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().as_encoded_bytes().starts_with(b"lock-"))
+            .unwrap();
+        fs::rename(lock.path(), state.join("old-lock"))?;
+        let rival = namespace::lock(&File::open(&state)?, c"final")?;
+        let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
+        assert!(
+            matches!(result, Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert!(!receiver.store.journal.receipt);
+        assert!(!dir.join("final").try_exists()?);
+        assert_eq!(fs::read(&partial)?, b"partmore");
+        assert!(
+            StageIdentity::from(&fs::metadata(&partial)?)
+                == receiver.store.journal.stage_identity()?
+        );
+        assert_eq!(fs::read(entry)?, record);
+        drop(rival);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
