@@ -34,6 +34,21 @@ impl Ack {
     }
 }
 
+/// Source stability evidence carried by the authenticated control channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SourceConfirmation {
+    pub attempt: batch::Attempt,
+    pub manifest_id: Digest,
+}
+
+#[cfg(test)]
+fn confirmation(manifest_id: Digest) -> SourceConfirmation {
+    SourceConfirmation {
+        attempt: batch::Attempt { job: 0, nonce: 9 },
+        manifest_id,
+    }
+}
+
 /// Owns the revalidated bitmap and the generation last synced by recovery.
 pub struct Coordinator<S> {
     store: S,
@@ -60,13 +75,12 @@ impl<S: CheckpointStore> Coordinator<S> {
         &self.map
     }
 
-    /// Pass the manifest ID from an authenticated source-stable message for
-    /// this job and attempt. The transport must reject stale attempts first.
+    /// Authenticate the source confirmation before passing it to the coordinator.
     /// The callback joins writers and returns the locked stage from the store.
     pub fn verify(
         &mut self,
         manifest: &Manifest<'_>,
-        confirmed: Option<Digest>,
+        confirmed: Option<SourceConfirmation>,
         expected: Option<&Digest>,
         finish_writes: impl FnOnce(&mut S) -> io::Result<&mut std::fs::File>,
     ) -> Result<Digest, readback::Error> {
@@ -76,7 +90,14 @@ impl<S: CheckpointStore> Coordinator<S> {
         if self.map.manifest_id != manifest.id() {
             return Err(readback::Error::ManifestMismatch);
         }
-        if confirmed != Some(self.map.manifest_id) {
+        let required = SourceConfirmation {
+            attempt: batch::Attempt {
+                job: self.map.job,
+                nonce: self.attempt_nonce,
+            },
+            manifest_id: self.map.manifest_id,
+        };
+        if confirmed != Some(required) {
             return Err(readback::Error::Unconfirmed);
         }
         if self.map.missing().next().is_some() {
@@ -179,12 +200,20 @@ mod tests {
             1,
             9,
         );
-        let result = receiver.verify(&manifest, Some(manifest.id()), None, |store| {
-            Ok(store.file.as_mut().unwrap())
-        });
+        let result = receiver.verify(
+            &manifest,
+            Some(confirmation(manifest.id())),
+            None,
+            |store| Ok(store.file.as_mut().unwrap()),
+        );
         assert!(
             receiver
-                .verify(&manifest, Some(manifest.id()), None, |_| panic!())
+                .verify(
+                    &manifest,
+                    Some(confirmation(manifest.id())),
+                    None,
+                    |_| panic!()
+                )
                 .is_err()
         );
         drop(receiver);
@@ -199,7 +228,11 @@ mod tests {
         let bytes = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&bytes, None).unwrap();
         let id = manifest.id();
-        for (recorded, confirmation) in [(&[][..], Some(id)), (&[0], None), (&[0], Some([0; 32]))] {
+        for (recorded, confirmation) in [
+            (&[][..], Some(confirmation(id))),
+            (&[0], None),
+            (&[0], Some(confirmation([0; 32]))),
+        ] {
             let map = revalidate(&manifest, &mut Cursor::new(b"a"), recorded, |_| Ok(())).unwrap();
             let mut receiver = Coordinator::new(Store::default(), map, 0, 9);
             assert!(
@@ -214,7 +247,7 @@ mod tests {
         let mut receiver = Coordinator::new(Store::default(), map, 0, 9);
         assert!(
             receiver
-                .verify(&other, Some(other.id()), None, |_| panic!())
+                .verify(&other, Some(confirmation(other.id())), None, |_| panic!())
                 .is_err()
         );
     }
@@ -232,13 +265,18 @@ mod tests {
                 .verify(&manifest, None, None, |_| panic!())
                 .is_err()
         );
-        let result = receiver.verify(&manifest, Some(manifest.id()), None, |_| {
+        let result = receiver.verify(&manifest, Some(confirmation(manifest.id())), None, |_| {
             Err(io::ErrorKind::Other.into())
         });
         assert!(matches!(result, Err(readback::Error::Io(_))));
         assert!(
             receiver
-                .verify(&manifest, Some(manifest.id()), None, |_| panic!())
+                .verify(
+                    &manifest,
+                    Some(confirmation(manifest.id())),
+                    None,
+                    |_| panic!()
+                )
                 .is_err()
         );
     }
