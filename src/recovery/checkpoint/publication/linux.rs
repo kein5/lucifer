@@ -332,6 +332,7 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
     }
     fn sync_receipt(&mut self) -> io::Result<()> {
         // After rename the final name must still refer to the verified stage.
+        require_absent(&self.parent, &self.partial)?;
         check_named_private(&self.parent, &self.destination, &self.stage)?;
         self.check_locked_journal()?;
         self.journal.sync_receipt()
@@ -1457,24 +1458,71 @@ mod tests {
         receipt_after_replacement("destination")
     }
 
-    fn receipt_after_replacement(case: &str) -> io::Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("lucifer-receipt-{case}-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let mut store = synced_fixture(&dir)?;
+    fn published_fixture(dir: &std::path::Path) -> io::Result<LinuxStore<Log>> {
+        let mut store = synced_fixture(dir)?;
         store.stage().write_all(b"more")?;
         store.sync_data()?;
-        let partial = dir.join(store.journal.stage_name());
-        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
-        let destination = dir.join("final");
-        let identity = store.journal.stage_identity()?;
-
-        // Step through the backend to substitute a file after parent sync.
+        // Step through the backend to pause between parent sync and receipt.
         store.sync_intent(*blake3::hash(b"partmore").as_bytes())?;
         store
             .rename_noreplace(super::super::RenamePermit(()))
             .unwrap();
         store.sync_publication()?;
+        Ok(store)
+    }
+
+    #[test]
+    fn recreated_partial_name_blocks_receipt_and_preserves_both_names() -> io::Result<()> {
+        for case in ["file", "dangling"] {
+            let dir = std::env::temp_dir().join(format!(
+                "lucifer-receipt-partial-{case}-{}",
+                std::process::id()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            let mut store = published_fixture(&dir)?;
+            let partial = dir.join(store.journal.stage_name());
+            let destination = dir.join("final");
+            let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+            let record = fs::read(&entry)?;
+            if case == "file" {
+                fs::copy(&destination, &partial)?;
+            } else {
+                symlink("missing", &partial)?;
+            }
+            let inode = fs::symlink_metadata(&partial)?.ino();
+            let result = store.sync_receipt();
+            assert_eq!(fs::symlink_metadata(&partial)?.ino(), inode);
+            if case == "file" {
+                assert_eq!(fs::read(&partial)?, b"partmore");
+            } else {
+                assert_eq!(fs::read_link(&partial)?, std::path::Path::new("missing"));
+            }
+            assert!(
+                StageIdentity::from(&fs::metadata(&destination)?)
+                    == store.journal.stage_identity()?
+            );
+            assert_eq!(fs::read(destination)?, b"partmore");
+            assert_eq!(fs::read(entry)?, record);
+            fs::remove_dir_all(dir)?;
+            assert!(
+                matches!(result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists),
+                "{case}"
+            );
+            assert!(!store.journal.receipt);
+        }
+        Ok(())
+    }
+
+    fn receipt_after_replacement(case: &str) -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-receipt-{case}-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = published_fixture(&dir)?;
+        let partial = dir.join(store.journal.stage_name());
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let destination = dir.join("final");
+        let identity = store.journal.stage_identity()?;
+
         let record = fs::read(&entry)?;
         let target = if case == "destination" {
             &destination
