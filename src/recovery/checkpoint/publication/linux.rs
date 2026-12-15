@@ -1415,6 +1415,14 @@ mod tests {
         })
     }
 
+    #[test]
+    fn changing_the_parent_identity_blocks_recovery_but_allows_the_original_request()
+    -> io::Result<()> {
+        check_binding_change_on_retry("parent", |_, retry| {
+            retry.parent = b"other-parent";
+        })
+    }
+
     fn check_binding_change_on_retry(
         case: &str,
         change: impl FnOnce(&mut Binding<'static>, &mut Binding<'static>),
