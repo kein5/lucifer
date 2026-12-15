@@ -56,12 +56,19 @@ pub trait ReplayJournal: Journal {
     ) -> io::Result<()>;
 }
 
+// Keep the original handle live even if the journal implementation closes its copy.
+struct JournalEntry {
+    name: CString,
+    file: File,
+}
+
 pub struct LinuxStore<J> {
     parent: File,
     stage: File,
     partial: CString,
     destination: CString,
     journal: J,
+    entry: JournalEntry,
     // Drop last, after the journal and stage handles.
     lock: namespace::DestinationLock,
 }
@@ -185,7 +192,16 @@ impl<J: Journal> LinuxStore<J> {
         check_named_private(&namespace, &entry, &file)?;
         let partial = stage::partial_name(journal.stage_name())?;
         let stage = reopen_private(&parent, &partial)?;
-        Self::from_locked_stage(parent, stage, partial, destination, journal, lock).map_err(E::from)
+        Self::from_locked_stage(
+            parent,
+            stage,
+            partial,
+            destination,
+            journal,
+            JournalEntry { name: entry, file },
+            lock,
+        )
+        .map_err(E::from)
     }
 
     // Inject independent handles for substitution and publication tests.
@@ -204,7 +220,17 @@ impl<J: Journal> LinuxStore<J> {
         let destination = stage::destination_name(destination)?;
         let namespace = namespace::open(&parent)?;
         let lock = namespace::lock(&namespace, &destination)?;
-        Self::from_locked_stage(parent, stage, partial, destination, journal, lock)
+        let name = journal_name(stage::nonce()?)?;
+        let file = stage::create_private(&namespace, &name)?;
+        Self::from_locked_stage(
+            parent,
+            stage,
+            partial,
+            destination,
+            journal,
+            JournalEntry { name, file },
+            lock,
+        )
     }
 
     fn from_locked_stage(
@@ -213,6 +239,7 @@ impl<J: Journal> LinuxStore<J> {
         partial: CString,
         destination: CString,
         journal: J,
+        entry: JournalEntry,
         lock: namespace::DestinationLock,
     ) -> io::Result<Self> {
         let store = Self {
@@ -221,13 +248,14 @@ impl<J: Journal> LinuxStore<J> {
             partial,
             destination,
             journal,
+            entry,
             lock,
         };
-        store.check_locked_stage()?;
+        store.verified_namespace_for_stage()?;
         Ok(store)
     }
 
-    fn check_locked_stage(&self) -> io::Result<()> {
+    fn verified_namespace_for_stage(&self) -> io::Result<File> {
         let recorded = self.journal.stage_identity()?;
         if self.check_stage()? != recorded {
             return Err(io::ErrorKind::InvalidData.into());
@@ -246,7 +274,8 @@ impl<J: Journal> CheckpointStore for LinuxStore<J> {
     }
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
         // Syncing the open descriptor alone cannot confirm the recorded stage name.
-        self.check_locked_stage()?;
+        let namespace = self.verified_namespace_for_stage()?;
+        check_named_private(&namespace, &self.entry.name, &self.entry.file)?;
         self.journal.append(generation, indices)
     }
     fn sync_journal(&mut self) -> io::Result<()> {
@@ -269,7 +298,7 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
         self.journal.sync_intent(&self.stage, digest)
     }
     fn rename_noreplace(&mut self, _: super::RenamePermit) -> Result<(), RenameError> {
-        self.check_locked_stage()
+        self.verified_namespace_for_stage()
             .map_err(RenameError::Unpublished)?;
         let parent = self.parent.as_raw_fd();
         // SAFETY: both C strings and the shared directory handle are live.
@@ -809,9 +838,20 @@ mod tests {
 
     #[test]
     fn replaced_stage_blocks_checkpoint_append_and_ack() -> io::Result<()> {
+        checkpoint_after_replacement("stage")
+    }
+
+    #[test]
+    fn replaced_journal_blocks_checkpoint_append_and_ack() -> io::Result<()> {
+        checkpoint_after_replacement("journal")
+    }
+
+    fn checkpoint_after_replacement(case: &str) -> io::Result<()> {
         use crate::recovery::checkpoint::batch::Attempt;
-        let dir =
-            std::env::temp_dir().join(format!("lucifer-checkpoint-swap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-checkpoint-swap-{case}-{}",
+            std::process::id()
+        ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
@@ -838,15 +878,17 @@ mod tests {
         let mut batch = receiver.batch(&manifest).unwrap();
         let request = batch.request(attempt, 0).unwrap();
         batch.receive(request, b"partmore").unwrap();
-        fs::rename(&partial, &original)?;
-        fs::copy(&original, &partial)?;
-        assert_ne!(
-            fs::metadata(&original)?.ino(),
-            fs::metadata(&partial)?.ino()
-        );
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let target = if case == "journal" { &entry } else { &partial };
+        let before = fs::read(target)?;
+        fs::rename(target, &original)?;
+        fs::copy(&original, target)?;
+        assert_ne!(fs::metadata(&original)?.ino(), fs::metadata(target)?.ino());
 
         let result = batch.finish();
-        assert_eq!(fs::read(&original)?, b"partmore");
+        assert_eq!(fs::read(&original)?, before);
+        assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&partial)?, b"partmore");
         assert!(!dir.join("final").try_exists()?);
         fs::remove_dir_all(dir)?;

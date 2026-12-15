@@ -42,12 +42,12 @@ pub(super) fn existing(parent: &File) -> io::Result<File> {
 pub(super) struct DestinationLock(File);
 
 impl DestinationLock {
-    pub(super) fn verify(&self, parent: &File, destination: &std::ffi::CStr) -> io::Result<()> {
+    pub(super) fn verify(&self, parent: &File, destination: &std::ffi::CStr) -> io::Result<File> {
         // Resolve the current namespace again after the journal callback.
         let directory = lookup(parent, c".lucifer", libc::O_DIRECTORY | libc::O_PATH)?;
         validate(&directory)?;
         super::check_named_private(&directory, &lock_name(destination)?, &self.0)?;
-        Ok(())
+        Ok(directory)
     }
 }
 
