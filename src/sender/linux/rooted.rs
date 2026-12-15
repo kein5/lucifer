@@ -130,6 +130,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_parent_allows_serving_from_handle_but_blocks_confirmation() -> std::io::Result<()> {
+        use crate::recovery::checkpoint::batch::Request;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-missing-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::create_dir(dir.join("sub"))?;
+        fs::write(dir.join("sub/data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let planned = RootedSource::plan(&root, "sub/data", None).unwrap();
+        fs::rename(dir.join("sub"), dir.join("moved"))?;
+
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        let mut payload = Vec::new();
+        let result = planned.transfer(attempt, |sender| {
+            payload.extend_from_slice(sender.serve(request)?);
+            Ok(())
+        });
+        fs::remove_dir_all(dir)?;
+        assert_eq!(payload, b"abc");
+        assert!(matches!(result, Err(Error::Changed)));
+        Ok(())
+    }
+
+    #[test]
     fn proc_mount_cannot_be_crossed_from_root() {
         let root = File::open("/").unwrap();
         let error = lookup(&root, c"proc/version", libc::O_PATH).unwrap_err();
