@@ -2300,7 +2300,17 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_is_blocked_by_another_job_on_the_same_destination() -> io::Result<()>
+    {
+        check_tail_restart(
+            "restart_after_tail_ack_is_blocked_by_another_job_on_the_same_destination",
+            TailRestart::OtherJob,
+        )
+    }
+
     enum TailRestart {
+        OtherJob,
         BusyDestination,
         InvalidStageUtf8,
         TornIdentity,
@@ -2329,6 +2339,7 @@ mod tests {
             state,
             TailRestart::Acknowledged
                 | TailRestart::AcknowledgedWithDamagedFirst
+                | TailRestart::OtherJob
                 | TailRestart::BusyDestination
                 | TailRestart::OccupiedDestination
                 | TailRestart::StageCopy
@@ -2421,13 +2432,37 @@ mod tests {
         }
 
         let mut attempt = Attempt { nonce: 93, ..retry };
-        if matches!(state, TailRestart::BusyDestination) {
+        let mut other_files = None;
+        if matches!(state, TailRestart::BusyDestination | TailRestart::OtherJob) {
             let entry = dir
                 .join(".lucifer")
                 .join(format!("job-{:032x}", attempt.job));
             let record = fs::read(&entry)?;
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
-            let holder = LinuxStore::resume(File::open(&dir)?, "final", saved.job, load_fixture)?;
+            let holder = if matches!(state, TailRestart::OtherJob) {
+                let job = saved.job + 1;
+                let mut other = create_fixture(
+                    File::open(&dir)?,
+                    saved.final_name,
+                    job,
+                    b"other",
+                    4096,
+                    |mut file, name, stage| {
+                        write_fixture(&mut file, name, stage)?;
+                        Log::recorded(stage)
+                    },
+                )?;
+                other.stage().write_all(b"other")?;
+                let journal = dir.join(".lucifer").join(format!("job-{job:032x}"));
+                other_files = Some((
+                    dir.join(other.journal.stage_name()),
+                    fs::read(&journal)?,
+                    journal,
+                ));
+                other
+            } else {
+                LinuxStore::resume(File::open(&dir)?, "final", saved.job, load_fixture)?
+            };
             let blocked = LinuxStore::<Log>::recover(
                 File::open(&dir)?,
                 &saved,
@@ -2568,6 +2603,7 @@ mod tests {
         };
         let (retained, missing): (&[u32], &'static [u32]) = match state {
             TailRestart::Acknowledged
+            | TailRestart::OtherJob
             | TailRestart::BusyDestination
             | TailRestart::OccupiedDestination
             | TailRestart::StageCopy
@@ -2618,6 +2654,10 @@ mod tests {
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
         assert_eq!(fs::read(dir.join("final"))?, bytes);
+        if let Some((stage, record, journal)) = other_files {
+            assert_eq!(fs::read(stage)?, b"other");
+            assert_eq!(fs::read(journal)?, record);
+        }
         fs::remove_dir_all(dir)
     }
 
