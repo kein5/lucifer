@@ -27,7 +27,7 @@ pub struct LinuxStore<J> {
     destination: CString,
     journal: J,
     // Drop last, after the journal and stage handles.
-    _lock: File,
+    _lock: namespace::DestinationLock,
 }
 
 fn component(name: &str) -> io::Result<CString> {
