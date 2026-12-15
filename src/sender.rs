@@ -216,6 +216,25 @@ mod tests {
     }
 
     #[test]
+    fn serving_a_full_chunk_stops_before_the_changed_tail() {
+        let split = CHUNK_SIZE as usize;
+        let mut data = vec![3; split + 1];
+        let bytes = fixture(&data);
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        data[split] ^= 1;
+        let mut source = Cursor::new(&data);
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+
+        assert_eq!(sender.serve(request(1, 0)).unwrap(), &data[..split]);
+        assert_eq!(sender.source.position(), split as u64);
+        assert!(matches!(
+            sender.serve(request(2, 1)),
+            Err(Error::SourceChanged)
+        ));
+        assert!(matches!(sender.serve(request(3, 1)), Err(Error::Inactive)));
+    }
+
+    #[test]
     fn nonsequential_indices_are_served_once_and_only_with_fresh_numbers() {
         let mut data = vec![3; CHUNK_SIZE as usize + 1];
         data[CHUNK_SIZE as usize] = 9;
