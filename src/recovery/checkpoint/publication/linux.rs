@@ -1401,6 +1401,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn changing_the_initiator_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
+        check_binding_change_on_retry("initiator", |_, retry| {
+            retry.initiator = b"other-client";
+        })
+    }
+
+    #[test]
+    fn changing_the_agent_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
+        check_binding_change_on_retry("agent", |_, retry| {
+            retry.agent = b"other-server";
+        })
+    }
+
     fn check_binding_change_on_retry(
         case: &str,
         change: impl FnOnce(&mut Binding<'static>, &mut Binding<'static>),
