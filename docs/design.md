@@ -224,6 +224,20 @@ rules define replay semantics independently of the binary encoding.
    state and valid deltas if none exists. Always repeat revalidation and sync
    a new correction before reuse. Failed sync never authorizes a plan or ACK.
 
+**LCP1 checkpoint deltas (decision 363).** Each record is exactly 109 bytes.
+The first 77 bytes contain the four ASCII bytes `LCP1`, a big-endian u64
+generation, a one-byte count (1–16) and sixteen big-endian u32 chunk index
+slots. Zero every unused slot. Append the 32-byte BLAKE3-256 digest of those
+77 bytes. Validate the count, padding and digest at fixed boundaries.
+Bindings, full correction snapshots and publication records remain separate.
+
+**Linux quota preflight (decision 363).** After checking free space, query
+only the effective user's generic quota. Proceed when no quota applies or
+the query is unsupported. Propagate retrieval errors and reject incomplete
+quota data. Treat nonzero soft and hard block and inode limits as ceilings
+without relying on grace periods. Group, project and filesystem-specific
+quotas are outside this check. Handle later allocation failures in all cases.
+
 **Name durability.** Append updates to the private initiator index. Preserve
 and reconcile one-sided records by authenticated lookup. The index and
 receiver journal have no distributed transaction. Never delete unresolved
@@ -389,6 +403,8 @@ evidence and consequences here.
 | Fallback | SSH stdio, also the first implementation milestone. Lower observed throughput. | Live switching adds overlapping writer and authorization risks. |
 | Integrity | Fixed 4 MiB BLAKE3 chunks and independent whole-file readback. Costs extra reads. | Prefix-only resume has smaller state but discards valid work after damage. |
 | Recovery | Receiver-owned bitmap, synced journal and queryable receipts. Requires private storage. | A length or success code cannot prove range integrity or resolve a lost reply. |
+| Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
+| Linux quota (363, 2026-12-16) | Enforce effective-user limits when available. Unsupported queries leave allocation risk. | Blocking unsupported systems prevents staging. Grace periods can expire during a transfer. |
 | Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
