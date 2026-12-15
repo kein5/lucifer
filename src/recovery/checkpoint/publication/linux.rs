@@ -3071,11 +3071,17 @@ mod tests {
         check_publication_after_parent_reuse(ParentReuse::DamagedAfterSyncFailure)
     }
 
+    #[test]
+    fn conflict_retry_preserves_both_conflicts_and_the_repaired_stage() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::SecondConflict)
+    }
+
     #[derive(Debug)]
     enum ParentReuse {
         Available,
         Conflict,
         ConflictWithDamage,
+        SecondConflict,
         CorruptRepair,
         RepairSyncFailure,
         SurvivingRepair,
@@ -3188,6 +3194,7 @@ mod tests {
         };
 
         let conflict = !matches!(case, ParentReuse::Available);
+        let second_conflict = matches!(case, ParentReuse::SecondConflict);
         let reusable = matches!(case, ParentReuse::SurvivingRepair);
         let damaged = !matches!(case, ParentReuse::Available | ParentReuse::Conflict);
         let dir = std::env::temp_dir().join(format!(
@@ -3254,7 +3261,10 @@ mod tests {
                 assert!(fs::read_dir(&path)?.next().is_none());
                 assert_eq!(fs::read(&partial)?, b"partMORE");
 
-                if !matches!(case, ParentReuse::ConflictWithDamage) {
+                if !matches!(
+                    case,
+                    ParentReuse::ConflictWithDamage | ParentReuse::SecondConflict
+                ) {
                     let retry = confirm(11);
                     receiver = recover_after_failed_repair(
                         &case, receiver, &manifest, &moved, &path, current, retry,
@@ -3284,7 +3294,18 @@ mod tests {
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, b"partmore");
 
-            receiver.commit(&manifest, Some(current), None).unwrap();
+            if second_conflict {
+                // Race the no-replace rename after the repaired chunk was acknowledged.
+                receiver.store.journal.create_on_intent = Some(moved.join("final"));
+            }
+            let result = receiver.commit(&manifest, Some(current), None);
+            if second_conflict {
+                assert!(matches!(result, Err(Error::Conflict(_))));
+                assert!(receiver.store.journal.intent);
+                assert_eq!(fs::read(moved.join("final"))?, b"old");
+            } else {
+                result.unwrap();
+            }
             assert!(fs::read_dir(&path)?.next().is_none());
             preserved
         } else {
@@ -3295,11 +3316,15 @@ mod tests {
             receiver.store.journal.appended.is_some(),
             damaged && !reusable
         );
-        assert!(receiver.store.journal.receipt);
-        assert!(!partial.try_exists()?);
-        let published = moved.join("final");
-        assert!(StageIdentity::from(&fs::metadata(&published)?) == identity);
-        assert_eq!(fs::read(published)?, b"partmore");
+        assert_eq!(receiver.store.journal.receipt, !second_conflict);
+        let verified = if second_conflict {
+            partial
+        } else {
+            assert!(!partial.try_exists()?);
+            moved.join("final")
+        };
+        assert!(StageIdentity::from(&fs::metadata(&verified)?) == identity);
+        assert_eq!(fs::read(verified)?, b"partmore");
         assert!(StageIdentity::from(&fs::metadata(&unrelated)?) == unrelated_id);
         assert_eq!(fs::read(unrelated)?, b"unrelated");
         fs::remove_dir_all(dir)
