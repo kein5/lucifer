@@ -2836,7 +2836,7 @@ mod tests {
             assert!(!receiver.store.journal.intent);
             assert!(!receiver.store.journal.receipt);
             drop(receiver);
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, bytes);
 
@@ -2877,7 +2877,7 @@ mod tests {
             ));
             assert!(!receiver.store.journal.intent);
             assert!(!receiver.store.journal.receipt);
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, bytes);
 
@@ -2885,7 +2885,7 @@ mod tests {
         }
         receiver.commit(&manifest, Some(confirmed), None).unwrap();
         assert!(receiver.store.journal.receipt);
-        assert!(!partial.try_exists()?);
+        assert_entry_absent(&partial);
         assert_eq!(fs::read(dir.join("final"))?, bytes);
         fs::remove_dir_all(dir)
     }
