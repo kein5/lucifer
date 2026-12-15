@@ -1,10 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
-  <g stroke-width="7" fill="none">
-    <line x1="30" y1="46" x2="84" y2="46" stroke="#F0764A"/>
-    <polyline points="84,36 98,46 84,56" stroke="#F0764A" fill="none"/>
-    <line x1="90" y1="76" x2="36" y2="76" stroke="#EBEEF2"/>
-    <polyline points="36,66 22,76 36,86" stroke="#EBEEF2" fill="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 264 264" width="264" height="264">
+  <g transform="translate(2 36)">
+    <path fill="#F1333D" d="M12 86C-12 52 3 18 32 1Q37 -2 38 3Q41 37 73 44C101 40 159 40 187 44Q219 37 222 3Q223 -2 228 1C257 18 272 52 248 86C268 129 247 180 195 188C169 192 91 192 65 188C13 180 -8 129 12 86Z"/>
+    <path d="M72 84L111 112L72 139M146 139H195" fill="none" stroke="#fff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <polygon points="84,36 98,46 84,56" fill="#F0764A"/>
-  <polygon points="36,66 22,76 36,86" fill="#EBEEF2"/>
 </svg>
