@@ -1392,6 +1392,44 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_replay_indices_block_recovery_before_correction() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-replay-index-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let store = synced_fixture(&dir)?;
+        let partial = dir.join(store.journal.stage_name());
+        let identity = store.journal.stage_identity()?;
+        drop(store);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let binding = fixture_binding(&manifest);
+        // Keep the record count valid so only the index is out of range.
+        assert_eq!(manifest.layout().count(), 1);
+        for (nonce, indices) in [(91, &[1]), (92, &[u32::MAX])] {
+            let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+            let result =
+                LinuxStore::recover(File::open(&dir)?, &binding, &manifest, nonce, |file| {
+                    let mut journal = load_fixture(file)?;
+                    journal.saved = Some(binding);
+                    journal.recorded = Some(indices);
+                    journal.corrected = correction.clone();
+                    Ok(journal)
+                });
+            assert!(
+                matches!(result, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+            );
+            assert!(correction.get().is_none());
+            assert!(!dir.join("final").try_exists()?);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+            assert_eq!(fs::read(&partial)?, b"part");
+            assert_eq!(fs::read(&entry)?, record);
+        }
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn omitting_the_saved_digest_blocks_recovery_but_allows_a_correct_retry() -> io::Result<()> {
         check_binding_change_on_retry("omitted", |saved, _| {
             saved.expected = Some(*blake3::hash(b"partmore").as_bytes());
