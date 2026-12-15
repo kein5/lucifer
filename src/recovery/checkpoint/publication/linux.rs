@@ -381,6 +381,7 @@ mod tests {
         replace_on_sync: Option<std::path::PathBuf>,
         create_on_sync: Option<std::path::PathBuf>,
         replayed: u64,
+        recorded: Option<&'static [u32]>,
         appended: Option<u64>,
         identity: Option<StageIdentity>,
     }
@@ -690,7 +691,7 @@ mod tests {
             self.replayed
         }
         fn recorded_indices(&self) -> &[u32] {
-            &[0]
+            self.recorded.unwrap_or(&[0])
         }
         fn write_correction(
             &self,
@@ -1231,6 +1232,63 @@ mod tests {
             matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
         );
         Ok(())
+    }
+
+    #[test]
+    fn failed_correction_sync_requires_fresh_validation_of_both_ranges() -> io::Result<()> {
+        use std::{cell::OnceCell, rc::Rc};
+
+        let dir = std::env::temp_dir().join(format!("lucifer-retry-sync-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let path = dir.join(load_fixture(File::open(entry)?)?.stage_name());
+        let split = crate::layout::CHUNK_SIZE as usize;
+        let mut bytes = vec![7; split + 1];
+        let encoded = plan(
+            &mut bytes.as_slice(),
+            Layout::new(bytes.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let recover = |nonce, fail_sync, corrected| {
+            LinuxStore::recover(
+                File::open(&dir).unwrap(),
+                &saved,
+                &manifest,
+                nonce,
+                |file| {
+                    let mut log = load_fixture(file)?;
+                    log.saved = Some(saved);
+                    log.recorded = Some(&[0, 1]);
+                    log.fail_sync = fail_sync;
+                    log.corrected = corrected;
+                    Ok(log)
+                },
+            )
+        };
+
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes)?;
+        let attempted = Rc::new(OnceCell::new());
+        let failed = recover(91, true, attempted.clone());
+        assert!(
+            matches!(failed, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(attempted.get().unwrap(), &[1]);
+
+        // Replay the original record after the failed sync, with the damage reversed.
+        bytes[0] ^= 1;
+        bytes[split] ^= 1;
+        fs::write(&path, &bytes)?;
+        let corrected = Rc::new(OnceCell::new());
+        let receiver = recover(92, false, corrected.clone()).unwrap();
+        assert_eq!(corrected.get().unwrap(), &[0]);
+        assert!(receiver.bitmap().missing().eq([1]));
+        drop(receiver);
+        fs::remove_dir_all(dir)
     }
 
     #[test]
