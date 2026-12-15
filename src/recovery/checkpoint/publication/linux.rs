@@ -1346,6 +1346,14 @@ mod tests {
         })
     }
 
+    #[test]
+    fn matching_bindings_with_a_wrong_manifest_id_block_recovery() -> io::Result<()> {
+        check_invalid_recovery_binding("manifest-id", |binding| {
+            binding.manifest_id[0] ^= 1;
+            crate::recovery::reconcile::BindingError::Conflict
+        })
+    }
+
     fn check_invalid_recovery_binding(
         case: &str,
         invalidate: impl FnOnce(&mut Binding<'static>) -> crate::recovery::reconcile::BindingError,
