@@ -1112,6 +1112,58 @@ mod tests {
     }
 
     #[test]
+    fn damage_after_revalidation_blocks_publication_without_retransmission() -> io::Result<()> {
+        use crate::recovery::{
+            checkpoint::{SourceConfirmation, batch::Attempt},
+            readback,
+        };
+        use std::os::unix::fs::FileExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-post-recovery-damage-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        let identity = store.journal.stage_identity()?;
+        drop(store);
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let attempt = Attempt {
+            job: fixture_binding(&manifest).job,
+            nonce: 91,
+        };
+        let mut receiver = recover_at_last_generation(&dir, &manifest, attempt.nonce)?;
+        assert!(receiver.bitmap().missing().next().is_none());
+
+        // Change only the last byte after recovery accepted every recorded range.
+        File::options()
+            .write(true)
+            .open(&partial)?
+            .write_all_at(b"X", 7)?;
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        assert!(matches!(
+            receiver.commit(&manifest, Some(confirmed), None),
+            Err(Error::Verification(readback::Error::Digest))
+        ));
+        assert!(!receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        assert!(receiver.store.journal.appended.is_none());
+        drop(receiver);
+        assert!(!dir.join("final").try_exists()?);
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+        assert_eq!(fs::read(partial)?, b"partmorX");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn complete_stage_publishes_at_the_last_correction_generation() -> io::Result<()> {
         use crate::recovery::{
             checkpoint::{SourceConfirmation, batch::Attempt},
