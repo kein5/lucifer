@@ -1,0 +1,119 @@
+//! Single-pass sender planning over an already authorized source.
+
+use std::io::{self, Read};
+
+use crate::layout::{CHUNK_SIZE, Layout};
+use crate::manifest::{self, Digest};
+
+#[derive(Debug)]
+pub enum Error {
+    SourceChanged,
+    ExpectationMismatch,
+    Io(io::Error),
+    Manifest(manifest::Error),
+}
+
+/// Read from offset zero and return canonical manifest bytes.
+/// The caller retains the handle and checks identity and change metadata.
+pub fn plan(
+    source: &mut impl Read,
+    layout: Layout,
+    expected: Option<&Digest>,
+) -> Result<Vec<u8>, Error> {
+    let mut file = blake3::Hasher::new();
+    let mut chunks = Vec::with_capacity(layout.count() as usize);
+    let mut buffer = vec![0; layout.size().min(u64::from(CHUNK_SIZE)) as usize];
+    let mut remaining = layout.size();
+    while remaining > 0 {
+        let len = remaining.min(u64::from(CHUNK_SIZE)) as usize;
+        let chunk = &mut buffer[..len];
+        source.read_exact(chunk).map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => Error::SourceChanged,
+            _ => Error::Io(e),
+        })?;
+        file.update(chunk);
+        chunks.push(*blake3::hash(chunk).as_bytes());
+        remaining -= len as u64;
+    }
+
+    // A successful read of the planned prefix alone cannot detect growth.
+    loop {
+        match source.read(&mut [0]) {
+            Ok(0) => break,
+            Ok(_) => return Err(Error::SourceChanged),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    let digest = file.finalize();
+    if expected.is_some_and(|value| value != digest.as_bytes()) {
+        return Err(Error::ExpectationMismatch);
+    }
+    manifest::encode(layout, digest.as_bytes(), &chunks).map_err(Error::Manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::Manifest;
+
+    #[test]
+    fn raw_file_and_independent_chunks_match_at_boundaries() {
+        let chunk = CHUNK_SIZE as usize;
+        let mut data = vec![7; 2 * chunk + 1];
+        data[chunk] = 8;
+        for size in [0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, data.len()] {
+            let input = &data[..size];
+            let layout = Layout::new(size as u64).unwrap();
+            let mut reader = input;
+            let bytes = plan(&mut reader, layout, None).unwrap();
+            let manifest = Manifest::parse(&bytes, Some(blake3::hash(input).as_bytes())).unwrap();
+            assert_eq!(manifest.layout(), layout);
+            for (index, part) in input.chunks(chunk).enumerate() {
+                assert_eq!(
+                    manifest.chunk_digest(index as u32),
+                    Some(blake3::hash(part).as_bytes())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reject_short_extra_and_conflicting_input() {
+        for size in [0, 2] {
+            assert!(matches!(
+                plan(&mut &b"x"[..], Layout::new(size).unwrap(), None),
+                Err(Error::SourceChanged)
+            ));
+        }
+        assert!(matches!(
+            plan(&mut &b"x"[..], Layout::new(1).unwrap(), Some(&[0; 32])),
+            Err(Error::ExpectationMismatch)
+        ));
+    }
+
+    #[test]
+    fn handle_fragmented_reads_and_preserve_probe_errors() {
+        let layout = Layout::new(3).unwrap();
+        let mut input = (&b"a"[..]).chain(&b"bc"[..]);
+        let hash = blake3::hash(b"abc");
+        let bytes = plan(&mut input, layout, Some(hash.as_bytes())).unwrap();
+        assert!(Manifest::parse(&bytes, Some(hash.as_bytes())).is_ok());
+
+        struct Failure(io::ErrorKind);
+        impl Read for Failure {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let mut input = (&b"abc"[..]).chain(Failure(kind));
+            assert!(
+                matches!(plan(&mut input, layout, None), Err(Error::Io(e)) if e.kind() == kind)
+            );
+        }
+    }
+}
