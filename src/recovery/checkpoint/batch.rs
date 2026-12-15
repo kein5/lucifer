@@ -685,6 +685,42 @@ mod tests {
     }
 
     #[test]
+    fn timed_checkpoint_rearms_for_the_next_write_in_the_same_batch() {
+        let split = CHUNK_SIZE as usize;
+        let data = vec![3; split + 1];
+        let encoded = plan(
+            &mut data.as_slice(),
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        let last = batch.request(ATTEMPT, 1).unwrap();
+        batch.receive(first, &data[..split]).unwrap();
+
+        // Expire the first timer without sleeping or relying on clock resolution.
+        let expired = Instant::now();
+        batch.deadline = Some(expired);
+        let ack = batch.flush_if_due(expired, false).unwrap().unwrap();
+        assert!(ack.requests().eq([first]));
+        assert_eq!(ack.generation(), 1);
+
+        let before = Instant::now();
+        batch.receive(last, &data[split..]).unwrap();
+        let next = batch.deadline().unwrap();
+        assert!(next >= before + Duration::from_secs(1));
+        assert!(next <= Instant::now() + Duration::from_secs(1));
+        assert!(batch.flush_if_due(expired, false).unwrap().is_none());
+        let ack = batch.flush_if_due(next, false).unwrap().unwrap();
+        assert!(ack.requests().eq([last]));
+        assert_eq!(ack.generation(), 2);
+        assert_eq!(batch.deadline(), None);
+    }
+
+    #[test]
     fn outstanding_requests_reserve_batch_capacity_until_checkpoint() {
         let layout = Layout::new(17 * u64::from(CHUNK_SIZE)).unwrap();
         let chunk = vec![3; CHUNK_SIZE as usize];
