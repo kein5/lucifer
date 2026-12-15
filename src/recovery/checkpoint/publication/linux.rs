@@ -1990,12 +1990,17 @@ mod tests {
 
     #[test]
     fn recovery_reuses_only_the_recorded_tail_of_an_intact_stage() -> io::Result<()> {
-        check_two_chunk_recovery("recorded-tail", &[1], None, 0)
+        check_two_chunk_recovery("recorded-tail", &[1], StageChange::Intact, 0)
     }
 
     #[test]
     fn recovery_resends_only_the_damaged_tail_before_publication() -> io::Result<()> {
-        check_two_chunk_recovery("damaged-tail", &[0, 1], Some(crate::layout::CHUNK_SIZE), 1)
+        check_two_chunk_recovery(
+            "damaged-tail",
+            &[0, 1],
+            StageChange::FlipBit(crate::layout::CHUNK_SIZE),
+            1,
+        )
     }
 
     #[test]
@@ -2004,15 +2009,26 @@ mod tests {
         check_two_chunk_recovery(
             "damaged-first",
             &[0, 1],
-            Some(crate::layout::CHUNK_SIZE - 1),
+            StageChange::FlipBit(crate::layout::CHUNK_SIZE - 1),
             0,
         )
+    }
+
+    #[test]
+    fn recovery_restores_only_the_truncated_tail_before_publication() -> io::Result<()> {
+        check_two_chunk_recovery("truncated-tail", &[0, 1], StageChange::TruncateTail, 1)
+    }
+
+    enum StageChange {
+        Intact,
+        FlipBit(u32),
+        TruncateTail,
     }
 
     fn check_two_chunk_recovery(
         case: &str,
         recorded: &'static [u32],
-        damage_offset: Option<u32>,
+        change: StageChange,
         missing: u32,
     ) -> io::Result<()> {
         use crate::recovery::checkpoint::{
@@ -2037,11 +2053,15 @@ mod tests {
             },
         )?;
         store.stage().write_all(&bytes)?;
-        if let Some(offset) = damage_offset {
-            use std::os::unix::fs::FileExt;
-            store
-                .stage
-                .write_all_at(&[bytes[offset as usize] ^ 1], u64::from(offset))?;
+        match change {
+            StageChange::Intact => {}
+            StageChange::FlipBit(offset) => {
+                use std::os::unix::fs::FileExt;
+                store
+                    .stage
+                    .write_all_at(&[bytes[offset as usize] ^ 1], u64::from(offset))?;
+            }
+            StageChange::TruncateTail => store.stage.set_len(split as u64)?,
         }
         store.sync_data()?;
         let partial = dir.join(store.journal.stage_name());
