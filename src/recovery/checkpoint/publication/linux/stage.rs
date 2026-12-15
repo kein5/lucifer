@@ -31,6 +31,10 @@ fn nonce() -> io::Result<u128> {
 fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
     let name = format!("{PREFIX}{nonce:032x}");
     let path = component(&name)?;
+    Ok((name, create_private(parent, &path)?))
+}
+
+pub(super) fn create_private(parent: &File, path: &std::ffi::CStr) -> io::Result<File> {
     let flags = libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_RDWR | libc::O_CLOEXEC;
     // SAFETY: the parent and single-component C string stay live. O_CREAT
     // requires the mode argument, supplied as Linux mode_t.
@@ -53,11 +57,19 @@ fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
     if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok((name, file))
+    Ok(file)
+}
+
+pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
+    let folded = name.to_ascii_lowercase();
+    if folded == ".lucifer" || folded.starts_with(PREFIX) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    component(name)
 }
 
 impl<J> LinuxStore<J> {
-    /// Call under the destination lock in a validated private directory.
+    /// Hold the destination lock from before staging through store drop.
     /// The initializer receives the private namespace handle, stage name and
     /// stage handle. It must durably bind the stage identity to the job.
     /// Leave the private file intact on any failure for later reconciliation.
@@ -66,12 +78,9 @@ impl<J> LinuxStore<J> {
         destination: &str,
         initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
-        let folded = destination.to_ascii_lowercase();
-        if folded == ".lucifer" || folded.starts_with(PREFIX) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let destination = component(destination)?;
+        let destination = destination_name(destination)?;
         let namespace = super::namespace::open(&parent)?;
+        let lock = super::namespace::lock(&namespace, &destination)?;
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;
@@ -82,6 +91,7 @@ impl<J> LinuxStore<J> {
             partial: component(&name)?,
             destination,
             journal,
+            _lock: lock,
         })
     }
 }
@@ -201,5 +211,34 @@ mod tests {
         assert!(names.iter().all(|name| dir.join(name).is_file()));
         assert!(!dir.join("final").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn destination_lock_precedes_staging_and_survives_initialization() {
+        const CHILD: &str = "LUCIFER_TEST_LOCK_PARENT";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let result = LinuxStore::create(File::open(path).unwrap(), "FINAL", |_, _, _| Ok(()));
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lucifer-lock-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let create =
+            |name: &str| LinuxStore::create(File::open(&dir).unwrap(), name, |_, _, _| Ok(()));
+        let first = create("final").unwrap();
+        let blocked = matches!(create("final"), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("destination_lock_precedes_staging_and_survives_initialization")
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let count = fs::read_dir(&dir).unwrap().count();
+        let other = create("other").unwrap();
+        drop(first);
+        let retry = create("final").unwrap();
+        drop((other, retry));
+        fs::remove_dir_all(dir).unwrap();
+        assert!(blocked);
+        assert_eq!(count, 2);
     }
 }
