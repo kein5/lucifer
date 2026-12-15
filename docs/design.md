@@ -54,9 +54,10 @@ xfer push --transport ssh ./model.gguf lab:incoming/model.gguf
 xfer push --dry-run ./model.gguf lab:incoming/model.gguf
 ```
 
-Repeat the same push or pull to resume implicitly. Resolve an uncertain
-publication through the saved job ID before scheduling more data. A route
-change alone does not create a new request.
+Repeat the same push or pull to resume implicitly. For a pending request,
+query the receiver before reopening or hashing the source (§5). A route
+change alone does not create a new request. Separate `status` and `resume`
+commands remain future proposals requiring a new decision.
 
 - Exactly one operand is remote. Use an SSH alias and a root-relative UTF-8
   file name. A local drive path or explicit `./` stays local. Reject ambiguous
@@ -203,6 +204,32 @@ identity, final name, manifest ID, expected hash and no-replace policy. Route
 and fresh attempt nonce are deliberately separate. Reject ID reuse with a
 different binding. A new request cannot adopt a completed file by hash alone.
 
+**Result lookup before planning (P-05).** Match the saved request and job ID
+without accessing the source. Query the authenticated remote receiver over
+SSH for push and the local receiver for pull. Require the original authority
+and binding before disclosing existence, paths or results. A job ID alone
+grants no access. Show the receipt expiry to authorized callers.
+
+Under the destination lock, use the saved, validated manifest and binding
+to reconcile the journal and actual names. Retain the manifest with the
+private evidence so a moved or deleted source cannot prevent confirmation.
+Show progress during long receiver readbacks. Never translate a lookup
+error into an absent file.
+
+1. For an unexpired receipt, verify the final identity, size, digest and
+   independent expectation against the saved evidence. Return confirmed
+   completion only if the stage is absent and the evidence agrees.
+2. For possible publication, follow the commit recovery table. If rename
+   already happened, finish outstanding sync and receipt work locally
+   without another rename or source scan.
+3. Only a proven unpublished, resumable job proceeds to source opening and
+   planning. Require the correct immutable source, matching manifest, fresh
+   attempt, receiver revalidation and source confirmation before commit.
+   This includes a surviving stage with intent and no final name.
+4. Stop on insufficient or expired evidence (unknown) or inconsistent
+   identity or binding (conflict). Preserve evidence and never substitute
+   another file based on equal content. Expiry proves neither outcome.
+
 **Staging.** Hold an interprocess lock on parent identity and normalized final
 name. Create a random, exclusive sibling partial file and a private per-job
 journal under a reserved namespace on the same volume. Use owner-only access
@@ -334,6 +361,38 @@ commit evidence automatically.
 | Reply lost | Caller reports unknown. Query the receiver by job ID over authenticated SSH for push, locally for pull. Revalidate identity and digest before confirming completion. |
 | Both names present, missing evidence, expired receipt or changed identity | Preserve all files and report conflict or unknown. Never infer success or retry replacement. |
 
+### Progress and retry measurements (P-04)
+
+Emit monotonic start and end events with work counts for each active phase.
+Show the active phase even after all payload has arrived. Only confirmed
+completion ends the job successfully. A transfer display of 100% can still
+leave verification, publication and receipt work outstanding.
+
+| Phase | Work to display and measure |
+| --- | --- |
+| `planning` | Source scan and manifest preparation for a new or resumable transfer. |
+| `resume-verification` | Receiver bytes reread from recorded ranges, retained bytes and elapsed time. |
+| `transfer` | Payload sent, received, verified, written and durably acknowledged, separately. |
+| `final-verification` | Pre-publication readback bytes and elapsed time. |
+| `publication` | Intent, rename and required sync operations with elapsed time. |
+| `receipt-confirmation` | Result lookup, final identity and digest checks, receipt persistence and response confirmation as applicable. Show lookup readback bytes and time separately. |
+
+A retry can start with receipt confirmation and skip data phases. Measure
+retry start delay from reinvocation to the first missing payload sent and
+completion time from reinvocation to confirmed result. With no missing
+ranges report start delay as `N/A`, zero resent bytes and actual confirmation
+time. For an unresolved run record elapsed time and outcome without a
+successful completion timestamp. Count all payload bytes sent on retry,
+including repeated application sends, separately from transport overhead.
+
+Record per-phase application read and write requests in bytes. Label OS
+I/O counters separately where available. Cached reads do not establish
+physical disk traffic. Report wall time directly because phases may overlap.
+Separate peak application RSS from associated SSH processes on each host.
+Attribute waits to payload slots, unsynced reservations, ACKs, network,
+hashing, writes or sync. Never skip verification on matching size and
+timestamps. Snapshot-based plan reuse would require a separate decision.
+
 ## 6. Boundaries and dependency review
 
 Lucifer runs independently of Decarabia. It assumes no shared catalog, cache,
@@ -420,6 +479,17 @@ before installation.
    state. Treat 256 MiB per endpoint as a measurement target. CI smoke tests
    cannot establish network or storage guarantees.
 
+### Retry acceptance (P-04, P-05)
+
+| Case | Exercise and required observation |
+| --- | --- |
+| OBS-01 | Vary interruption point and cache warmth. Record start delay, completion time, revalidation and final readback bytes and times, and resent payload separately. |
+| OBS-02 | Exercise zero missing ranges, long final readback and delayed sync. Show `N/A` for absent first send and keep outstanding phases visible after 100% transfer. |
+| OPS-01 | Lose the final reply, remove the source and repeat push and pull. Confirm from receiver evidence and actual file with zero source opens or hashes. |
+| OPS-02 | Future only, outside the first-release gate. If manual lookup is approved, lose the index and use a saved ID. Only the authorized, bound caller may obtain a result. |
+| OPS-03 | Change principal, destination or binding. Refuse lookup and resume without exposing sensitive job information. |
+| OPS-04 | Expire the receipt or substitute the final file with identical bytes. Return unknown or conflict without adopting the replacement. |
+
 ### Liveness and flow acceptance (P-01, P-02)
 
 | Case | Exercise and required observation |
@@ -462,6 +532,8 @@ evidence and consequences here.
 | Question | Adopted and cost | Deferred alternative and trade-off |
 | --- | --- | --- |
 | Invocation | Explicit push and pull. Repeating the request recovers progress and resolves lost replies. | Separate copy, status and verification commands would split recovery across commands. |
+| Retry measurements (P-04, 2026-12-16) | Report phase costs and wall time separately. Additional instrumentation exposes slow scans even when retransmission is zero. | Payload rate alone hides verification and sync waits. |
+| Result ordering (P-05, 2026-12-16) | Resolve pending results before source access. Retain manifest evidence and pay for receiver readback. | Source-first planning can strand a completed job after source removal. Independent lookup and resume commands remain deferred. |
 | Product | Standalone Lucifer, command `xfer`. Check for an existing binary. | Decarabia coupling could share configuration but would add a prerequisite. |
 | Runtime | Rust and one binary on both hosts. Requires prior installation. | An SFTP-only wrapper reduces setup but cannot own remote checkpoints. |
 | Direct route | Quinn over UDP with SSH-bound mutual TLS. Requires reachable UDP. | Direct TCP won loopback but needs a secure equivalent and real-path evidence. |
