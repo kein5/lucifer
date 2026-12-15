@@ -36,7 +36,6 @@ pub struct Request {
 
 #[derive(Default)]
 pub(super) struct Requests {
-    attempt: Option<Attempt>,
     last: u64,
     outstanding: Vec<Request>,
 }
@@ -69,12 +68,10 @@ impl<S: StageStore> Batch<'_, S> {
         if self.receiver.generation.is_none() {
             return Err(Error::Inactive);
         }
-        let requests = &mut self.receiver.requests;
-        if attempt.job != self.receiver.map.job
-            || requests.attempt.is_some_and(|active| active != attempt)
-        {
+        if attempt.job != self.receiver.map.job || attempt.nonce != self.receiver.attempt_nonce {
             return Err(Error::WrongAttempt);
         }
+        let requests = &mut self.receiver.requests;
         if index >= self.receiver.map.count {
             return Err(Error::InvalidIndex);
         }
@@ -91,7 +88,6 @@ impl<S: StageStore> Batch<'_, S> {
         }
         // At most one assignment per chunk, bounded by the v1 layout.
         requests.last += 1;
-        requests.attempt = Some(attempt);
         let request = Request {
             attempt,
             number: requests.last,
@@ -216,7 +212,7 @@ mod tests {
             no_replace: true,
         };
         let map = recover(&saved, &saved, manifest, &mut store.data, &[], |_| Ok(())).unwrap();
-        Coordinator::new(store, map, 0)
+        Coordinator::new(store, map, 0, ATTEMPT.nonce)
     }
 
     const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
@@ -232,6 +228,23 @@ mod tests {
             ..ATTEMPT
         };
         assert!(matches!(batch.request(other, 0), Err(Error::WrongAttempt)));
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        assert_eq!(first.number, 1);
+        batch.receive(first, b"abc").unwrap();
+        assert_eq!(batch.finish().unwrap().indices(), &[0]);
+    }
+
+    #[test]
+    fn stale_nonce_cannot_claim_the_first_request_after_recovery() {
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let stale = Attempt {
+            nonce: ATTEMPT.nonce ^ (1 << 127),
+            ..ATTEMPT
+        };
+        assert!(matches!(batch.request(stale, 0), Err(Error::WrongAttempt)));
         let first = batch.request(ATTEMPT, 0).unwrap();
         assert_eq!(first.number, 1);
         batch.receive(first, b"abc").unwrap();

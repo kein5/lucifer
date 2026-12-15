@@ -155,7 +155,7 @@ mod tests {
                 fail,
                 calls: Vec::new(),
             };
-            let mut receiver = Coordinator::new(store, map, 1);
+            let mut receiver = Coordinator::new(store, map, 1, 9);
             let expected = (fail == "wrong_hash").then_some(&[0u8; 32]);
             let result = receiver.commit(&manifest, Some(manifest.id()), expected);
             match fail {
