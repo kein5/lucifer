@@ -170,8 +170,10 @@ impl<J: Journal> LinuxStore<J> {
         let destination = stage::destination_name(destination)?;
         let namespace = namespace::existing(&parent)?;
         let lock = namespace::lock(&namespace, &destination)?;
-        let file = reopen_private(&namespace, &journal_name(job)?)?;
-        let journal = load(file)?;
+        let entry = journal_name(job)?;
+        let file = reopen_private(&namespace, &entry)?;
+        let journal = load(file.try_clone()?)?;
+        check_named_private(&namespace, &entry, &file)?;
         let partial = stage::partial_name(journal.stage_name())?;
         let stage = reopen_private(&parent, &partial)?;
         Self::from_locked_stage(parent, stage, partial, destination, journal, lock).map_err(E::from)
@@ -883,6 +885,44 @@ mod tests {
                 "{error:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn journal_replacement_during_replay_blocks_correction_and_preserves_evidence() -> io::Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("lucifer-replay-swap-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let moved = dir.join(".lucifer/moved");
+        let record = fs::read(&entry)?;
+        let log = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(log.stage_name());
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+        let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+            let mut journal = load_fixture(file)?;
+            journal.saved = Some(saved);
+            journal.corrected = correction.clone();
+            fs::rename(&entry, &moved)?;
+            fs::copy(&moved, &entry)?;
+            Ok(journal)
+        });
+        let error = result.err();
+        assert_ne!(fs::metadata(&entry)?.ino(), fs::metadata(&moved)?.ino());
+        assert_eq!(fs::read(&entry)?, record);
+        assert_eq!(fs::read(&moved)?, record);
+        assert_eq!(fs::read(&partial)?, b"part");
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
+        assert!(!dir.join("final").try_exists()?);
+        fs::remove_dir_all(dir)?;
+        assert!(correction.get().is_none());
+        assert!(
+            matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
         Ok(())
     }
 
