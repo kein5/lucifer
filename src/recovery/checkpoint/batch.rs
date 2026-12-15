@@ -9,6 +9,8 @@ pub trait StageStore: CheckpointStore {
 #[derive(Debug)]
 pub enum Error {
     Inactive,
+    WrongAttempt,
+    Unsolicited,
     WrongManifest,
     InvalidIndex,
     Duplicate,
@@ -16,6 +18,27 @@ pub enum Error {
     Length,
     Digest,
     Io(io::Error),
+}
+
+/// Local identifiers supplied by the authenticated control channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Attempt {
+    pub job: u128,
+    pub nonce: u128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub attempt: Attempt,
+    pub number: u64,
+    pub index: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Requests {
+    attempt: Option<Attempt>,
+    last: u64,
+    outstanding: Vec<Request>,
 }
 
 pub struct Batch<'a, S> {
@@ -41,9 +64,55 @@ impl<S: StageStore> Coordinator<S> {
 }
 
 impl<S: StageStore> Batch<'_, S> {
-    /// The caller must match the incoming record to an outstanding request.
-    /// Any error stops this attempt, including a partially completed write.
-    pub fn write(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> {
+    /// Keep at most eight payloads in flight across checkpoint boundaries.
+    pub fn request(&mut self, attempt: Attempt, index: u32) -> Result<Request, Error> {
+        if self.receiver.generation.is_none() {
+            return Err(Error::Inactive);
+        }
+        let requests = &mut self.receiver.requests;
+        if requests.attempt.is_some_and(|active| active != attempt) {
+            return Err(Error::WrongAttempt);
+        }
+        if index >= self.receiver.map.count {
+            return Err(Error::InvalidIndex);
+        }
+        if self.receiver.map.has(index)
+            || self.pending.contains(&index)
+            || requests.outstanding.iter().any(|r| r.index == index)
+        {
+            return Err(Error::Duplicate);
+        }
+        if requests.outstanding.len() >= 8
+            || self.pending.len() + requests.outstanding.len() >= MAX_BATCH
+        {
+            return Err(Error::Full);
+        }
+        // At most one assignment per chunk, bounded by the v1 layout.
+        requests.last += 1;
+        requests.attempt = Some(attempt);
+        let request = Request {
+            attempt,
+            number: requests.last,
+            index,
+        };
+        requests.outstanding.push(request);
+        Ok(request)
+    }
+
+    pub fn receive(&mut self, reply: Request, bytes: &[u8]) -> Result<(), Error> {
+        if self.receiver.generation.is_none() {
+            return Err(Error::Inactive);
+        }
+        let outstanding = &mut self.receiver.requests.outstanding;
+        let Some(pos) = outstanding.iter().position(|r| *r == reply) else {
+            self.receiver.generation = None;
+            return Err(Error::Unsolicited);
+        };
+        outstanding.swap_remove(pos);
+        self.write(reply.index, bytes)
+    }
+
+    fn write(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> {
         let generation = self.receiver.generation.take().ok_or(Error::Inactive)?;
         let range = self
             .manifest
@@ -73,8 +142,19 @@ impl<S: StageStore> Batch<'_, S> {
     }
 
     /// Dropping a batch without finishing leaves its writes unacknowledged.
-    pub fn finish(self) -> io::Result<super::Ack> {
-        self.receiver.checkpoint(&self.pending)
+    pub fn finish(mut self) -> io::Result<super::Ack> {
+        let ack = self.receiver.checkpoint(&self.pending)?;
+        self.pending.clear();
+        Ok(ack)
+    }
+}
+
+impl<S> Drop for Batch<'_, S> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            // Unrecorded writes require a fresh attempt and journal recovery.
+            self.receiver.generation = None;
+        }
     }
 }
 
@@ -122,6 +202,62 @@ mod tests {
         Coordinator::new(store, map, 0)
     }
 
+    const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
+
+    #[test]
+    fn mismatched_replies_stop_before_stage_access() {
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        for field in 0..5 {
+            let mut coordinator = receiver(&manifest);
+            let mut batch = coordinator.batch(&manifest).unwrap();
+            let mut reply = Request {
+                attempt: ATTEMPT,
+                number: 1,
+                index: 0,
+            };
+            if field != 0 {
+                reply = batch.request(ATTEMPT, 0).unwrap();
+            }
+            match field {
+                1 => reply.attempt.job += 1,
+                2 => reply.attempt.nonce += 1,
+                3 => reply.number += 1,
+                4 => reply.index += 1,
+                _ => (),
+            }
+            assert!(matches!(
+                batch.receive(reply, b"abc"),
+                Err(Error::Unsolicited)
+            ));
+            assert!(batch.finish().is_err());
+            assert_eq!(coordinator.store.data.get_ref(), b"old");
+            assert_eq!(coordinator.store.data.position(), 2);
+            assert!(coordinator.store.logged.is_empty());
+        }
+    }
+
+    #[test]
+    fn assignments_are_bounded_and_never_reissued() {
+        let layout = Layout::new(9 * u64::from(CHUNK_SIZE)).unwrap();
+        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 9]).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        for index in 0..8 {
+            assert_eq!(
+                batch.request(ATTEMPT, index).unwrap().number,
+                u64::from(index) + 1
+            );
+        }
+        assert!(matches!(batch.request(ATTEMPT, 8), Err(Error::Full)));
+        assert!(matches!(batch.request(ATTEMPT, 0), Err(Error::Duplicate)));
+        assert!(matches!(
+            batch.request(Attempt { job: 7, nonce: 10 }, 8),
+            Err(Error::WrongAttempt)
+        ));
+    }
+
     #[test]
     fn dropped_and_duplicate_writes_never_advance_progress() {
         let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
@@ -133,6 +269,8 @@ mod tests {
         }
         assert!(coordinator.bitmap().missing().eq([0]));
         assert!(coordinator.store.logged.is_empty());
+        assert!(matches!(coordinator.batch(&manifest), Err(Error::Inactive)));
+        let mut coordinator = receiver(&manifest);
         let mut batch = coordinator.batch(&manifest).unwrap();
         batch.write(0, b"abc").unwrap();
         assert!(matches!(batch.write(0, b"abc"), Err(Error::Duplicate)));
@@ -177,17 +315,18 @@ mod tests {
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let mut coordinator = receiver(&manifest);
         let mut batch = coordinator.batch(&manifest).unwrap();
-        batch.write(1, &[9]).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        let last = batch.request(ATTEMPT, 1).unwrap();
+        batch.receive(last, &[9]).unwrap();
         assert_eq!(batch.finish().unwrap().indices(), &[1]);
         assert_eq!(coordinator.store.data.get_ref()[CHUNK_SIZE as usize], 9);
         assert_eq!(&coordinator.store.data.get_ref()[..3], b"old");
         assert!(coordinator.bitmap().missing().eq([0]));
-        assert!(
-            coordinator
-                .batch(&manifest)
-                .unwrap()
-                .write(1, &[9])
-                .is_err()
-        );
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        assert!(matches!(batch.request(ATTEMPT, 1), Err(Error::Duplicate)));
+        batch.receive(first, &data[..CHUNK_SIZE as usize]).unwrap();
+        assert_eq!(batch.finish().unwrap().indices(), &[0]);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        assert!(matches!(batch.receive(last, &[9]), Err(Error::Unsolicited)));
     }
 }
