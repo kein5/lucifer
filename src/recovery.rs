@@ -42,18 +42,50 @@ impl Bitmap {
     }
 }
 
+#[derive(Debug)]
+pub enum RecoveryError {
+    Binding(reconcile::BindingError),
+    Io(io::Error),
+}
+
 /// Under the receiver lock, recheck the unique indices from durable journal
 /// replay against the authenticated manifest and identity-checked stage.
 /// The callback must persist and sync a corrected generation before returning.
 pub fn recover(
+    saved: &reconcile::Binding<'_>,
+    request: &reconcile::Binding<'_>,
     manifest: &Manifest<'_>,
+    stage: &mut (impl Read + Seek),
+    recorded: &[u32],
+    persist: impl FnOnce(&mut dyn Iterator<Item = u32>) -> io::Result<()>,
+) -> Result<Bitmap, RecoveryError> {
+    saved
+        .validate_request(request, manifest)
+        .map_err(RecoveryError::Binding)?;
+    revalidate_ranges(manifest, request.manifest_id, stage, recorded, persist)
+        .map_err(RecoveryError::Io)
+}
+
+#[cfg(test)]
+fn revalidate(
+    manifest: &Manifest<'_>,
+    stage: &mut (impl Read + Seek),
+    recorded: &[u32],
+    persist: impl FnOnce(&mut dyn Iterator<Item = u32>) -> io::Result<()>,
+) -> io::Result<Bitmap> {
+    revalidate_ranges(manifest, manifest.id(), stage, recorded, persist)
+}
+
+fn revalidate_ranges(
+    manifest: &Manifest<'_>,
+    manifest_id: crate::manifest::Digest,
     stage: &mut (impl Read + Seek),
     recorded: &[u32],
     persist: impl FnOnce(&mut dyn Iterator<Item = u32>) -> io::Result<()>,
 ) -> io::Result<Bitmap> {
     let layout = manifest.layout();
     let mut map = Bitmap::new(layout.count());
-    map.manifest_id = manifest.id();
+    map.manifest_id = manifest_id;
     if recorded.len() > layout.count() as usize {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -106,7 +138,7 @@ mod tests {
         bytes[1] ^= 1;
         let mut stage = Cursor::new(bytes.as_slice());
         let mut saved = None;
-        let verified = recover(&manifest, &mut stage, &[0, 2], |good| {
+        let verified = revalidate(&manifest, &mut stage, &[0, 2], |good| {
             saved = Some(good.collect::<Vec<_>>());
             Ok(())
         })
@@ -121,7 +153,7 @@ mod tests {
         let encoded = fixture(b"ab");
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let mut stage = Cursor::new(b"a");
-        let result = recover(&manifest, &mut stage, &[0], |good| {
+        let result = revalidate(&manifest, &mut stage, &[0], |good| {
             assert_eq!(good.next(), None);
             Err(io::ErrorKind::StorageFull.into())
         });
@@ -134,7 +166,7 @@ mod tests {
             let encoded = fixture(data);
             let manifest = Manifest::parse(&encoded, None).unwrap();
             let mut stage = Cursor::new(data);
-            let map = recover(&manifest, &mut stage, &[], |good| {
+            let map = revalidate(&manifest, &mut stage, &[], |good| {
                 assert_eq!(good.next(), None);
                 Ok(())
             })
@@ -151,7 +183,7 @@ mod tests {
                 .unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         for indices in [&[0, 0][..], &[2], &[u32::MAX]] {
-            let result = recover(&manifest, &mut Cursor::new(b"a"), indices, |_| panic!());
+            let result = revalidate(&manifest, &mut Cursor::new(b"a"), indices, |_| panic!());
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
     }
