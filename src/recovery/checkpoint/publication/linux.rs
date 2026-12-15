@@ -2206,17 +2206,36 @@ mod tests {
 
     #[test]
     fn restart_after_tail_ack_publishes_without_retransmission() -> io::Result<()> {
-        use crate::recovery::checkpoint::{SourceConfirmation, batch::Attempt};
+        check_tail_restart(
+            "restart_after_tail_ack_publishes_without_retransmission",
+            true,
+        )
+    }
+
+    #[test]
+    fn restart_before_tail_ack_requests_only_the_unrecorded_tail() -> io::Result<()> {
+        check_tail_restart(
+            "restart_before_tail_ack_requests_only_the_unrecorded_tail",
+            false,
+        )
+    }
+
+    fn check_tail_restart(case: &str, acknowledged: bool) -> io::Result<()> {
+        use crate::recovery::checkpoint::{
+            SourceConfirmation,
+            batch::{Attempt, Error as BatchError},
+        };
         use std::process::Command;
 
         const CHILD: &str = "LUCIFER_TEST_TAIL_REPAIR";
+        const WRITTEN: i32 = 41;
         const ACKED: i32 = 42;
         let child_dir = std::env::var_os(CHILD);
         let dir = child_dir
             .as_ref()
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("lucifer-tail-restart-{}", std::process::id()))
+                std::env::temp_dir().join(format!("lucifer-{case}-{}", std::process::id()))
             });
         let split = crate::layout::CHUNK_SIZE;
         let (bytes, partial) = if child_dir.is_some() {
@@ -2234,7 +2253,7 @@ mod tests {
         .unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
-        let recover = |attempt: Attempt, generation| {
+        let recover = |attempt: Attempt, generation, recorded: &'static [u32]| {
             LinuxStore::recover(
                 File::open(&dir)?,
                 &saved,
@@ -2244,7 +2263,7 @@ mod tests {
                     let mut log = load_fixture(file)?;
                     log.saved = Some(saved);
                     log.replayed = generation;
-                    log.recorded = Some(&[0, 1]);
+                    log.recorded = Some(recorded);
                     log.expected_append_indices = Some(&[1]);
                     Ok(log)
                 },
@@ -2255,11 +2274,15 @@ mod tests {
             nonce: 92,
         };
         let Some(partial) = partial else {
-            let mut receiver = recover(retry, 2).unwrap();
+            let mut receiver = recover(retry, 2, &[0, 1]).unwrap();
             assert!(receiver.bitmap().missing().eq([1]));
             let mut batch = receiver.batch(&manifest).unwrap();
             let tail = batch.request(retry, 1).unwrap();
             batch.receive(tail, &bytes[split as usize..]).unwrap();
+            if !acknowledged {
+                // Exit with the tail write still pending in the batch.
+                std::process::exit(WRITTEN);
+            }
             let ack = batch.finish()?;
             assert_eq!(ack.generation(), 4);
             assert!(ack.requests().eq([tail]));
@@ -2268,23 +2291,49 @@ mod tests {
         };
 
         let status = Command::new(std::env::current_exe()?)
-            .arg("restart_after_tail_ack_publishes_without_retransmission")
+            .arg(case)
             .env(CHILD, &dir)
             .status()?;
-        assert_eq!(status.code(), Some(ACKED));
+        assert_eq!(
+            status.code(),
+            Some(if acknowledged { ACKED } else { WRITTEN })
+        );
         assert!(!dir.join("final").try_exists()?);
         assert_eq!(fs::read(&partial)?, bytes);
 
         let attempt = Attempt { nonce: 93, ..retry };
-        let mut receiver = recover(attempt, 4).unwrap();
-        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0, 1]);
+        // Generation 3 corrected the damaged tail. Only generation 4 records its repair.
+        let mut receiver = if acknowledged {
+            recover(attempt, 4, &[0, 1]).unwrap()
+        } else {
+            recover(attempt, 3, &[0]).unwrap()
+        };
+        if acknowledged {
+            assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0, 1]);
+        } else {
+            assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0]);
+            assert!(receiver.bitmap().missing().eq([1]));
+            let mut batch = receiver.batch(&manifest).unwrap();
+            assert!(matches!(
+                batch.request(attempt, 0),
+                Err(BatchError::Duplicate)
+            ));
+            let tail = batch.request(attempt, 1).unwrap();
+            batch.receive(tail, &bytes[split as usize..]).unwrap();
+            let ack = batch.finish()?;
+            assert_eq!(ack.generation(), 5);
+            assert!(ack.requests().eq([tail]));
+        }
         assert!(receiver.bitmap().missing().next().is_none());
         let confirmed = SourceConfirmation {
             attempt,
             manifest_id: manifest.id(),
         };
         receiver.commit(&manifest, Some(confirmed), None).unwrap();
-        assert!(receiver.store.journal.appended.is_none());
+        assert_eq!(
+            receiver.store.journal.appended,
+            (!acknowledged).then_some(5)
+        );
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
         assert_eq!(fs::read(dir.join("final"))?, bytes);
