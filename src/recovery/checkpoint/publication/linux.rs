@@ -2031,13 +2031,18 @@ mod tests {
         TruncateTail,
     }
 
+    fn two_chunk_bytes() -> Vec<u8> {
+        let mut bytes = vec![7; crate::layout::CHUNK_SIZE as usize];
+        bytes.push(42);
+        bytes
+    }
+
     fn two_chunk_stage(
         dir: &std::path::Path,
         change: StageChange,
     ) -> io::Result<(Vec<u8>, std::path::PathBuf)> {
         let split = crate::layout::CHUNK_SIZE as usize;
-        let mut bytes = vec![7; split];
-        bytes.push(42);
+        let bytes = two_chunk_bytes();
         let mut store = create_fixture(
             File::open(dir)?,
             "final",
@@ -2196,6 +2201,93 @@ mod tests {
         }
         drop(batch);
         drop(receiver);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn restart_after_tail_ack_publishes_without_retransmission() -> io::Result<()> {
+        use crate::recovery::checkpoint::{SourceConfirmation, batch::Attempt};
+        use std::process::Command;
+
+        const CHILD: &str = "LUCIFER_TEST_TAIL_REPAIR";
+        const ACKED: i32 = 42;
+        let child_dir = std::env::var_os(CHILD);
+        let dir = child_dir
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("lucifer-tail-restart-{}", std::process::id()))
+            });
+        let split = crate::layout::CHUNK_SIZE;
+        let (bytes, partial) = if child_dir.is_some() {
+            (two_chunk_bytes(), None)
+        } else {
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            let (bytes, partial) = two_chunk_stage(&dir, StageChange::FlipBit(split))?;
+            (bytes, Some(partial))
+        };
+        let encoded = plan(
+            &mut bytes.as_slice(),
+            Layout::new(bytes.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let recover = |attempt: Attempt, generation| {
+            LinuxStore::recover(
+                File::open(&dir)?,
+                &saved,
+                &manifest,
+                attempt.nonce,
+                |file| {
+                    let mut log = load_fixture(file)?;
+                    log.saved = Some(saved);
+                    log.replayed = generation;
+                    log.recorded = Some(&[0, 1]);
+                    log.expected_append_indices = Some(&[1]);
+                    Ok(log)
+                },
+            )
+        };
+        let retry = Attempt {
+            job: saved.job,
+            nonce: 92,
+        };
+        let Some(partial) = partial else {
+            let mut receiver = recover(retry, 2).unwrap();
+            assert!(receiver.bitmap().missing().eq([1]));
+            let mut batch = receiver.batch(&manifest).unwrap();
+            let tail = batch.request(retry, 1).unwrap();
+            batch.receive(tail, &bytes[split as usize..]).unwrap();
+            let ack = batch.finish()?;
+            assert_eq!(ack.generation(), 4);
+            assert!(ack.requests().eq([tail]));
+            // Exit while holding the lock, before receiving source confirmation.
+            std::process::exit(ACKED);
+        };
+
+        let status = Command::new(std::env::current_exe()?)
+            .arg("restart_after_tail_ack_publishes_without_retransmission")
+            .env(CHILD, &dir)
+            .status()?;
+        assert_eq!(status.code(), Some(ACKED));
+        assert!(!dir.join("final").try_exists()?);
+        assert_eq!(fs::read(&partial)?, bytes);
+
+        let attempt = Attempt { nonce: 93, ..retry };
+        let mut receiver = recover(attempt, 4).unwrap();
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0, 1]);
+        assert!(receiver.bitmap().missing().next().is_none());
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        receiver.commit(&manifest, Some(confirmed), None).unwrap();
+        assert!(receiver.store.journal.appended.is_none());
+        assert!(receiver.store.journal.receipt);
+        assert!(!partial.try_exists()?);
+        assert_eq!(fs::read(dir.join("final"))?, bytes);
         fs::remove_dir_all(dir)
     }
 
