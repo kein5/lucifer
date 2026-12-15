@@ -77,6 +77,21 @@ fn journal_name(job: u128) -> io::Result<CString> {
     component(&format!("job-{job:032x}"))
 }
 
+fn check_named_private(
+    parent: &File,
+    name: &std::ffi::CStr,
+    file: &File,
+) -> io::Result<StageIdentity> {
+    let named = lookup(parent, name, libc::O_PATH)?.metadata()?;
+    let verified = file.metadata()?;
+    stage::validate_private(&verified)?;
+    let identity = StageIdentity::from(&verified);
+    if StageIdentity::from(&named) != identity {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(identity)
+}
+
 fn reopen_private(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
     // Inspect before opening for I/O so devices and FIFOs are rejected.
     let pinned = lookup(parent, name, libc::O_PATH)?;
@@ -210,14 +225,7 @@ impl<J: Journal> LinuxStore<J> {
     }
 
     fn check_stage(&self) -> io::Result<StageIdentity> {
-        let named = lookup(&self.parent, &self.partial, libc::O_PATH)?.metadata()?;
-        let verified = self.stage.metadata()?;
-        stage::validate_private(&verified)?;
-        let identity = StageIdentity::from(&verified);
-        if StageIdentity::from(&named) != identity {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(identity)
+        check_named_private(&self.parent, &self.partial, &self.stage)
     }
 }
 

@@ -126,6 +126,7 @@ impl<J: Journal> LinuxStore<J> {
         let journal = initialize(file.try_clone()?, &name, &stage)?;
         file.sync_all()?;
         namespace.sync_all()?;
+        super::check_named_private(&namespace, &entry, &file)?;
         if journal.binding() != *request || journal.stage_name() != name {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -142,6 +143,42 @@ mod tests {
         io::Write,
         os::unix::fs::{DirBuilderExt, symlink},
     };
+
+    #[test]
+    fn journal_replacement_during_initialization_preserves_both_files_and_stage() -> io::Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("lucifer-journal-swap-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let saved = dir.join(".lucifer/saved");
+        let mut partial = None;
+        let result = create_fixture(
+            File::open(&dir)?,
+            "final",
+            7,
+            b"x",
+            4096,
+            |mut file, name, stage| {
+                partial = Some((dir.join(name), stage.metadata()?.ino()));
+                file.write_all(b"original")?;
+                fs::rename(&entry, &saved)?;
+                let mut replacement = File::create_new(&entry)?;
+                replacement.set_permissions(fs::Permissions::from_mode(0o600))?;
+                replacement.write_all(b"replaced")?;
+                Log::recorded(stage)
+            },
+        );
+        let error = result.err().map(|e| e.kind());
+        let (path, inode) = partial.unwrap();
+        assert_eq!(fs::metadata(&path)?.ino(), inode);
+        assert_eq!(fs::read(path)?, b"");
+        assert_eq!(fs::read(saved)?, b"original");
+        assert_eq!(fs::read(entry)?, b"replaced");
+        assert!(!dir.join("final").try_exists()?);
+        fs::remove_dir_all(dir)?;
+        assert_eq!(error, Some(io::ErrorKind::InvalidData));
+        Ok(())
+    }
 
     #[test]
     fn journal_collisions_never_initialize_over_existing_evidence() {
