@@ -1145,13 +1145,22 @@ mod tests {
         replay_with_replacement("lock")
     }
 
+    #[test]
+    fn stage_replacement_during_replay_blocks_correction_and_preserves_evidence() -> io::Result<()>
+    {
+        replay_with_replacement("stage")
+    }
+
     fn replay_with_replacement(case: &str) -> io::Result<()> {
         let dir =
             std::env::temp_dir().join(format!("lucifer-replay-swap-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let log = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(log.stage_name());
         let target = match case {
+            "stage" => partial.clone(),
             "journal" => entry.clone(),
             "lock" => fixture_lock_path(&dir.join(".lucifer"))?,
             _ => unreachable!(),
@@ -1160,8 +1169,6 @@ mod tests {
         let inode = fs::metadata(&target)?.ino();
         let before = fs::read(&target)?;
         let record = fs::read(&entry)?;
-        let log = load_fixture(File::open(&entry)?)?;
-        let partial = dir.join(log.stage_name());
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
@@ -1180,7 +1187,8 @@ mod tests {
         assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&moved)?, before);
         assert_eq!(fs::read(&partial)?, b"part");
-        assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
+        let original_stage = if target == partial { &moved } else { &partial };
+        assert!(StageIdentity::from(&fs::metadata(original_stage)?) == log.stage_identity()?);
         assert!(!dir.join("final").try_exists()?);
         fs::remove_dir_all(dir)?;
         assert!(correction.get().is_none());
