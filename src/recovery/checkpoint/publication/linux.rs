@@ -3313,6 +3313,29 @@ mod tests {
                 let second = moved.join("preserved-second");
                 let second_id = StageIdentity::from(&fs::metadata(&destination)?);
                 assert_eq!(fs::read(&destination)?, b"old");
+
+                // A retry while the second conflict remains must not advance the journal.
+                let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+                let blocked =
+                    LinuxStore::recover(File::open(&moved)?, &saved, &manifest, 11, |file| {
+                        let mut journal = load_fixture(file)?;
+                        journal.saved = Some(saved);
+                        journal.replayed = acknowledged;
+                        journal.recorded = Some(&[0]);
+                        journal.corrected = correction.clone();
+                        Ok(journal)
+                    });
+                assert!(matches!(
+                    blocked,
+                    Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+                ));
+                assert!(correction.get().is_none());
+                assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+                assert_eq!(fs::read(&partial)?, b"partmore");
+                assert!(StageIdentity::from(&fs::metadata(&destination)?) == second_id);
+                assert_eq!(fs::read(&destination)?, b"old");
+                assert!(fs::read_dir(&path)?.next().is_none());
+
                 fs::rename(&destination, &second)?;
                 let retry = confirm(12);
                 receiver = recover_parent_fixture(
