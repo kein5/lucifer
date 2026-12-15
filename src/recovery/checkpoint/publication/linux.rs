@@ -2074,15 +2074,26 @@ mod tests {
 
     #[test]
     fn bad_first_chunk_leaves_the_pending_tail_unacknowledged_on_restart() -> io::Result<()> {
-        check_bad_first_chunk("bad-first", false)
+        check_bad_first_chunk("bad-first", TailState::Pending)
     }
 
     #[test]
     fn bad_first_chunk_preserves_the_acknowledged_tail_on_restart() -> io::Result<()> {
-        check_bad_first_chunk("bad-first-acked-tail", true)
+        check_bad_first_chunk("bad-first-acked-tail", TailState::Acknowledged)
     }
 
-    fn check_bad_first_chunk(case: &str, checkpoint_tail: bool) -> io::Result<()> {
+    #[test]
+    fn restart_discards_an_acknowledged_tail_damaged_after_a_bad_first_chunk() -> io::Result<()> {
+        check_bad_first_chunk("bad-first-damaged-tail", TailState::DamagedAfterAck)
+    }
+
+    enum TailState {
+        Pending,
+        Acknowledged,
+        DamagedAfterAck,
+    }
+
+    fn check_bad_first_chunk(case: &str, state: TailState) -> io::Result<()> {
         use crate::recovery::{
             checkpoint::{
                 SourceConfirmation,
@@ -2090,6 +2101,9 @@ mod tests {
             },
             readback,
         };
+
+        let checkpoint_tail = !matches!(state, TailState::Pending);
+        let reuse_tail = matches!(state, TailState::Acknowledged);
 
         let dir = std::env::temp_dir().join(format!("lucifer-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -2149,23 +2163,30 @@ mod tests {
         assert!(!receiver.store.journal.intent);
         drop(receiver);
 
-        // The stage is identical in both cases. Only the durable journal differs.
+        // The valid tail reached the stage even if it was never acknowledged.
         bytes[0] ^= 1;
         bytes[split - 1] = 0;
-        assert_eq!(fs::read(partial)?, bytes);
+        assert_eq!(fs::read(&partial)?, bytes);
         assert!(!dir.join("final").try_exists()?);
+        if matches!(state, TailState::DamagedAfterAck) {
+            use std::os::unix::fs::FileExt;
+            let file = File::options().write(true).open(&partial)?;
+            file.write_all_at(&[bytes[split] ^ 1], split as u64)?;
+            file.sync_data()?;
+        }
         let retry = Attempt {
             nonce: 92,
             ..attempt
         };
         let recorded: &[u32] = if checkpoint_tail { &[1] } else { &[] };
         let mut receiver = recover(retry.nonce, appended.unwrap_or(1), recorded).unwrap();
-        assert_eq!(receiver.store.journal.corrected.get().unwrap(), recorded);
-        let missing: &[u32] = if checkpoint_tail { &[0] } else { &[0, 1] };
+        let corrected: &[u32] = if reuse_tail { &[1] } else { &[] };
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), corrected);
+        let missing: &[u32] = if reuse_tail { &[0] } else { &[0, 1] };
         assert!(receiver.bitmap().missing().eq(missing.iter().copied()));
         let mut batch = receiver.batch(&manifest).unwrap();
         batch.request(retry, 0).unwrap();
-        if checkpoint_tail {
+        if reuse_tail {
             assert!(matches!(
                 batch.request(retry, 1),
                 Err(BatchError::Duplicate)
