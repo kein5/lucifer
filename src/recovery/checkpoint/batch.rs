@@ -404,12 +404,16 @@ mod tests {
 
     #[test]
     fn assignments_are_bounded_and_never_reissued() {
-        let layout = Layout::new(9 * u64::from(CHUNK_SIZE)).unwrap();
-        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 9]).unwrap();
+        let layout = Layout::new(10 * u64::from(CHUNK_SIZE)).unwrap();
+        let chunk = vec![3; CHUNK_SIZE as usize];
+        let digests = [*blake3::hash(&chunk).as_bytes(); 10];
+        let encoded = crate::manifest::encode(layout, &[0; 32], &digests).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let mut coordinator = receiver(&manifest);
         let mut batch = coordinator.batch(&manifest).unwrap();
-        for index in 0..8 {
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        assert_eq!(first.number, 1);
+        for index in 1..8 {
             assert_eq!(
                 batch.request(ATTEMPT, index).unwrap().number,
                 u64::from(index) + 1
@@ -421,6 +425,18 @@ mod tests {
             batch.request(Attempt { job: 7, nonce: 10 }, 8),
             Err(Error::WrongAttempt)
         ));
+
+        // Receiving frees one slot even while the write awaits its checkpoint.
+        batch.receive(first, &chunk).unwrap();
+        assert!(matches!(batch.request(ATTEMPT, 0), Err(Error::Duplicate)));
+        assert_eq!(batch.request(ATTEMPT, 8).unwrap().number, 9);
+        assert!(matches!(batch.request(ATTEMPT, 9), Err(Error::Full)));
+
+        let ack = batch.finish().unwrap();
+        assert!(ack.requests().eq([first]));
+        let mut next = coordinator.batch(&manifest).unwrap();
+        assert!(matches!(next.request(ATTEMPT, 9), Err(Error::Full)));
+        assert!(matches!(next.request(ATTEMPT, 0), Err(Error::Duplicate)));
     }
 
     #[test]
