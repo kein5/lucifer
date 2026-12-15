@@ -3086,8 +3086,14 @@ mod tests {
         check_publication_after_parent_reuse(ParentReuse::SecondConflict(BlockedStage::Copied))
     }
 
+    #[test]
+    fn blocked_retry_requires_the_repaired_stage_at_its_recorded_name() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::SecondConflict(BlockedStage::Moved))
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum BlockedStage {
+        Moved,
         Intact,
         Damaged,
         Copied,
@@ -3291,14 +3297,24 @@ mod tests {
         assert!(StageIdentity::from(&fs::metadata(&destination)?) == second_id);
         assert_eq!(fs::read(&destination)?, b"old");
 
+        let relocated = moved.join("relocated-stage");
         match stage {
+            BlockedStage::Moved => fs::rename(&partial, &relocated)?,
             BlockedStage::Intact => {}
             BlockedStage::Damaged => fs::write(&partial, b"PARTmore")?,
             BlockedStage::Copied => replace_with_copy(&partial)?,
         }
         fs::rename(&destination, &second)?;
 
-        if matches!(stage, BlockedStage::Copied) {
+        if matches!(stage, BlockedStage::Moved) {
+            assert_blocked(12, io::ErrorKind::NotFound)?;
+            assert!(!destination.try_exists()?);
+            assert!(!partial.try_exists()?);
+            assert!(StageIdentity::from(&fs::metadata(&relocated)?) == identity);
+            assert_eq!(fs::read(&relocated)?, b"partmore");
+            fs::rename(&relocated, &partial)?;
+            check_stage()?;
+        } else if matches!(stage, BlockedStage::Copied) {
             let copy_id = StageIdentity::from(&fs::metadata(&partial)?);
             assert!(copy_id != identity);
             assert_blocked(12, io::ErrorKind::InvalidData)?;
