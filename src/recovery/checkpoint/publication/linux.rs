@@ -157,7 +157,7 @@ mod tests {
         plan::plan,
         recovery::{
             checkpoint::{Coordinator, publication::Error},
-            recover,
+            revalidate,
         },
     };
     use std::{fs, io::Write, os::unix::fs::symlink};
@@ -210,7 +210,7 @@ mod tests {
             let mut file = File::create_new(&stage).unwrap();
             file.write_all(b"new").unwrap();
             let inode = file.metadata().unwrap().ino();
-            let map = recover(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
+            let map = revalidate(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
             let parent = File::open(&dir).unwrap();
             let mut store =
                 LinuxStore::new(parent, file, "partial", "final", Log::default()).unwrap();

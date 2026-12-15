@@ -26,6 +26,32 @@ pub struct Binding<'a> {
     pub no_replace: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum BindingError {
+    Conflict,
+    Expectation,
+}
+
+impl Binding<'_> {
+    pub(super) fn validate_request(
+        &self,
+        request: &Binding<'_>,
+        manifest: &Manifest<'_>,
+    ) -> Result<(), BindingError> {
+        if self != request || !request.no_replace || request.manifest_id != manifest.id() {
+            return Err(BindingError::Conflict);
+        }
+        if request
+            .expected
+            .as_ref()
+            .is_some_and(|value| value != manifest.file_digest())
+        {
+            return Err(BindingError::Expectation);
+        }
+        Ok(())
+    }
+}
+
 /// Intent and unexpired receipts carry the staged file identity and file digest.
 #[derive(Clone, Copy)]
 pub enum Record<'a, I> {
@@ -63,15 +89,13 @@ pub fn reconcile<I: Eq>(
         Record::Intent(id, digest, saved) => (id, digest, false, saved),
         Record::Receipt(id, digest, saved) => (id, digest, true, saved),
     };
-    if saved != request
-        || !request.no_replace
-        || request.manifest_id != manifest.id()
-        || &digest != manifest.file_digest()
-    {
+    if &digest != manifest.file_digest() {
         return Ok(Action::Conflict);
     }
-    if expected.is_some_and(|value| value != &digest) {
-        return Err(readback::Error::Expectation);
+    match saved.validate_request(request, manifest) {
+        Err(BindingError::Conflict) => return Ok(Action::Conflict),
+        Err(BindingError::Expectation) => return Err(readback::Error::Expectation),
+        Ok(()) => {}
     }
     match (stage, destination) {
         (None, None) => Ok(Action::Unknown),
@@ -110,6 +134,84 @@ mod tests {
             manifest_id: manifest.id(),
             expected: None,
             no_replace: true,
+        }
+    }
+
+    #[test]
+    fn matching_checkpoint_requires_a_synced_correction() {
+        use crate::recovery::{RecoveryError, recover};
+        let bytes = fixture();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let saved = binding(&manifest);
+        let mut stage = Cursor::new(*b"abc");
+        let failed = recover(&saved, &saved, &manifest, &mut stage, &[0], |good| {
+            assert!(good.eq([0]));
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert!(
+            matches!(failed, Err(RecoveryError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull)
+        );
+        stage.get_mut()[1] ^= 1;
+        let map = recover(&saved, &saved, &manifest, &mut stage, &[0], |good| {
+            assert_eq!(good.next(), None);
+            Ok(())
+        })
+        .unwrap();
+        assert!(map.missing().eq([0]));
+    }
+
+    #[test]
+    fn checkpoint_conflicts_never_read_the_stage_or_persist_a_correction() {
+        use crate::recovery::{RecoveryError, recover};
+        let bytes = fixture();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let saved = binding(&manifest);
+        let other = Binding { job: 8, ..saved };
+        let changed = Binding {
+            final_name: "other",
+            ..saved
+        };
+        let wrong_manifest = Binding {
+            manifest_id: [0; 32],
+            ..saved
+        };
+        let replace = Binding {
+            no_replace: false,
+            ..saved
+        };
+        let wrong_hash = Binding {
+            expected: Some([0; 32]),
+            ..saved
+        };
+        for (record, request) in [
+            (saved, other),
+            (saved, changed),
+            (wrong_manifest, wrong_manifest),
+            (replace, replace),
+            (wrong_hash, wrong_hash),
+        ] {
+            for indices in [&[0][..], &[]] {
+                let mut stage = Cursor::new(*b"abc");
+                stage.set_position(1);
+                let mut persisted = false;
+                let result = recover(&record, &request, &manifest, &mut stage, indices, |_| {
+                    persisted = true;
+                    Ok(())
+                });
+                assert_eq!(stage.position(), 1);
+                assert!(!persisted);
+                if request == wrong_hash {
+                    assert!(matches!(
+                        result,
+                        Err(RecoveryError::Binding(BindingError::Expectation))
+                    ));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(RecoveryError::Binding(BindingError::Conflict))
+                    ));
+                }
+            }
         }
     }
 

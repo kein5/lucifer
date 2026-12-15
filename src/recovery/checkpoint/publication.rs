@@ -70,7 +70,7 @@ impl<S: PublicationStore> Coordinator<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{layout::Layout, plan::plan, recovery::recover};
+    use crate::{layout::Layout, plan::plan, recovery::revalidate};
     use std::io::Write;
 
     struct Store {
@@ -149,7 +149,7 @@ mod tests {
             ("receipt", 5),
             ("none", 5),
         ] {
-            let map = recover(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
+            let map = revalidate(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
             let store = Store {
                 stage: file,
                 fail,
