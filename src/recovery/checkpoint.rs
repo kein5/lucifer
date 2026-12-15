@@ -39,6 +39,7 @@ pub struct Coordinator<S> {
     store: S,
     map: Bitmap,
     generation: Option<u64>,
+    requests: batch::Requests,
 }
 
 impl<S: CheckpointStore> Coordinator<S> {
@@ -47,6 +48,7 @@ impl<S: CheckpointStore> Coordinator<S> {
             store,
             map,
             generation: Some(generation),
+            requests: batch::Requests::default(),
         }
     }
 
