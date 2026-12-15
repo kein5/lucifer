@@ -126,7 +126,7 @@ impl<J: Journal> LinuxStore<J> {
         let journal = initialize(file.try_clone()?, &name, &stage)?;
         file.sync_all()?;
         namespace.sync_all()?;
-        if journal.binding() != *request {
+        if journal.binding() != *request || journal.stage_name() != name {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Self::from_locked_stage(parent, stage, component(&name)?, destination, journal, lock)
