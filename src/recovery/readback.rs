@@ -118,6 +118,20 @@ mod tests {
     }
 
     #[test]
+    fn oversized_stage_readback_stops_after_one_extra_byte() {
+        for data in [b"".as_slice(), b"abc"] {
+            let encoded = fixture(data);
+            let manifest = Manifest::parse(&encoded, None).unwrap();
+            let mut stage = Cursor::new([data, b"extra"].concat());
+            assert!(matches!(
+                readback(&mut stage, &manifest, None),
+                Err(Error::Size)
+            ));
+            assert_eq!(stage.position(), data.len() as u64 + 1);
+        }
+    }
+
+    #[test]
     fn reject_damage_truncation_growth_and_wrong_expectation() {
         let encoded = fixture(b"abc");
         let manifest = Manifest::parse(&encoded, None).unwrap();
