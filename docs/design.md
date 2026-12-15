@@ -1,6 +1,6 @@
 # Lucifer first release design
 
-2026-12-15 · English is authoritative. This document defines the intended
+2026-12-16 · English is authoritative. This document defines the intended
 behavior. The repository currently contains a development scaffold. Section 8
 records the decisions that supersede the XFER proposal and Phase 0 hold.
 
@@ -189,13 +189,58 @@ length-bounded, checksummed journal record of completed indices and sync the
 journal. Only then acknowledge those indices. A sync failure prevents the ACK.
 At 50 GiB the bitmap holds 12,800 bits (1,600 bytes).
 
-**Restart.** Reauthenticate, reacquire the lock, validate ownership and file
-identity, and obtain the same manifest. Replay complete ordered records only.
-Ignore a torn tail, isolate inconsistent state and preserve unknown files.
-Rehash every recorded range from disk. Clear short or damaged ranges before
-requesting them again. Unrecorded writes can be resent. Never count them as
-acknowledged. Persist the corrected generation before issuing a new plan.
-No automatic cleanup of unresolved commits.
+**Restart and repair (P-03).** Keep one append-only journal per job. Bound
+record length and total journal space before allocation or append. Stop with
+a capacity diagnostic at the limit and preserve unresolved evidence. Defer
+compaction and file rotation until their crash transitions have been reviewed.
+Version the record format and reject unsupported versions. The following
+rules define replay semantics independently of the binary encoding.
+
+1. Reauthenticate and lock the destination. Check ownership, private names,
+   file identities and the saved binding. Inspect evidence without mutation.
+   If publication may have begun, use the commit recovery table below before
+   considering ordinary receive recovery. Preserve unknown files.
+2. Scan in order. Validate framing, lengths, checksums, sequence, generation
+   succession, index bounds and legal transitions. Track the byte just after
+   the last complete valid record as `valid_end`. Never search past damage.
+3. Only a demonstrably incomplete prefix of a legal next record at EOF may
+   be removed. Under the same lock, recheck identities, truncate to
+   `valid_end` and sync the journal before revalidation or any append.
+   Stop and preserve evidence on interior corruption, a bad complete record,
+   ambiguous suffix, binding mismatch or failed repair. Never trim the stage
+   to repair a journal. Reject an oversized stage.
+4. With the same validated manifest, reread every recorded candidate from
+   the locked stage. Exclude short or mismatched ranges. Stop on I/O errors.
+   Unrecorded writes remain missing even when their bytes happen to match.
+5. Append and sync one framed, checksummed correction containing the full
+   verified bitmap, even if empty. Bind it to the job and previous generation.
+   Advance the generation by one without wrapping. Recheck locked names and
+   destination absence before issuing a plan under a fresh attempt nonce.
+6. A complete correction **replaces** all earlier bits. Apply only subsequent
+   ordered deltas, advancing the generation for each checkpoint. Reject
+   duplicates within the current set. A cleared index may be repaired later.
+   After another interruption, discard only a proven torn suffix as above.
+   Start from the last complete snapshot and its valid deltas, or the initial
+   state and valid deltas if none exists. Always repeat revalidation and sync
+   a new correction before reuse. Failed sync never authorizes a plan or ACK.
+
+**Name durability.** Append updates to the private initiator index. Preserve
+and reconcile one-sided records by authenticated lookup. The index and
+receiver journal have no distributed transaction. Never delete unresolved
+commit evidence automatically.
+
+| Linux boundary | Required order, stopping on failure |
+| --- | --- |
+| Initiator | Sync the index and, on creation, its directory before starting work that depends on the peer. |
+| Receiver namespace | Sync the private directory and then its parent, including on reopen after interrupted creation. Persist each newly created ancestor name up to a stable parent. |
+| Initial state | Sync the exclusive sibling stage, then its parent. Initialize and sync the bound journal, then sync its containing directory. Verify the locked names before the first progress ACK. |
+| Existing names | For a checkpoint sync data, append and sync its journal delta, recheck identities, then ACK. For repair sync truncation before rehashing and sync the snapshot before planning. Unchanged names need no extra directory sync per append. |
+| Publication | Sync intent, rename without replacement, sync the destination parent, sync the receipt, then report success. Preserve evidence after any uncertain rename or sync. |
+
+| Platform | Failure boundary and claim |
+| --- | --- |
+| Linux | Propagate file and directory sync failures. After rename, report uncertain durability until required syncs succeed. Validate each filesystem and storage stack separately. |
+| Windows NTFS | Flush stage and journal handles, including after repair and for intent and receipt. Use the no-replace handle operation below. Preserve evidence on flush failure and report uncertainty after publication. Claim process interruption recovery only. |
 
 **Commit.** Only the coordinator can advance from receiving to published.
 
@@ -309,9 +354,30 @@ before installation.
    state. Treat 256 MiB per endpoint as a measurement target. CI smoke tests
    cannot establish network or storage guarantees.
 
+### Recovery acceptance (P-03)
+
+Use a deterministic clock and fault-injectable I/O first, then process exits
+on real filesystems, then SSH and QUIC. Include empty input, short tails at
+chunk boundaries, multiple batches and repeated interruptions. Across all
+cases require zero unverified publications, replacements or unsupported
+success reports. Test power loss separately in a VM or storage fault harness.
+Record commit, OS, filesystem, dependencies, settings, fault boundary, state
+transitions, generations, sequence numbers, requested, written and committed
+ranges, verification and exit outcome. Exclude secrets and sensitive paths.
+
+| Case | Injection and required observation |
+| --- | --- |
+| REC-01 | Tear the tail, repair, append and restart. Replay must reach the new record. |
+| REC-02 | Stop before and after truncation, each sync and snapshot append. Recover only a complete old or new state. |
+| REC-03 | Damage a recorded chunk and interrupt correction three times. Revalidate each time and never resurrect a cleared bit. |
+| REC-04 | Corrupt an interior record. Preserve evidence and reject all later records. |
+| REC-05 | Fail data, journal and required directory syncs separately. Withhold the affected ACK or success. |
+| REC-06 | Interrupt index, stage and internal directory creation at every boundary. Reconcile names and records without inferring success from absence. |
+| REC-07 | Interrupt rename, parent sync and receipt persistence on both sides of each step. Diagnose the actual publication state and never replace an existing name. |
+
 ## 8. First release decisions
 
-Decisions of 2026-12-15. Changes to these choices require recording the
+Decisions of 2026-12-15, amended 2026-12-16. Changes to these choices require recording the
 evidence and consequences here.
 
 | Question | Adopted and cost | Deferred alternative and trade-off |
@@ -323,5 +389,6 @@ evidence and consequences here.
 | Fallback | SSH stdio, also the first implementation milestone. Lower observed throughput. | Live switching adds overlapping writer and authorization risks. |
 | Integrity | Fixed 4 MiB BLAKE3 chunks and independent whole-file readback. Costs extra reads. | Prefix-only resume has smaller state but discards valid work after damage. |
 | Recovery | Receiver-owned bitmap, synced journal and queryable receipts. Requires private storage. | A length or success code cannot prove range integrity or resolve a lost reply. |
+| Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
