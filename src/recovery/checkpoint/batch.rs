@@ -68,7 +68,7 @@ impl<S: StageStore> Batch<'_, S> {
         if self.receiver.generation.is_none() {
             return Err(Error::Inactive);
         }
-        if attempt.job != self.receiver.map.job || attempt.nonce != self.receiver.attempt_nonce {
+        if attempt != self.receiver.attempt() {
             return Err(Error::WrongAttempt);
         }
         let requests = &mut self.receiver.requests;
@@ -365,14 +365,18 @@ mod tests {
         let first = batch.request(ATTEMPT, 0).unwrap();
         let last = batch.request(ATTEMPT, 1).unwrap();
         batch.receive(last, &[9]).unwrap();
-        assert_eq!(batch.finish().unwrap().indices(), &[1]);
+        let ack = batch.finish().unwrap();
+        assert!(ack.attempt() == last.attempt);
+        assert_eq!(ack.indices(), &[1]);
         assert_eq!(coordinator.store.data.get_ref()[CHUNK_SIZE as usize], 9);
         assert_eq!(&coordinator.store.data.get_ref()[..3], b"old");
         assert!(coordinator.bitmap().missing().eq([0]));
         let mut batch = coordinator.batch(&manifest).unwrap();
         assert!(matches!(batch.request(ATTEMPT, 1), Err(Error::Duplicate)));
         batch.receive(first, &data[..CHUNK_SIZE as usize]).unwrap();
-        assert_eq!(batch.finish().unwrap().indices(), &[0]);
+        let ack = batch.finish().unwrap();
+        assert!(ack.attempt() == first.attempt);
+        assert_eq!(ack.indices(), &[0]);
         let mut batch = coordinator.batch(&manifest).unwrap();
         assert!(matches!(batch.receive(last, &[9]), Err(Error::Unsolicited)));
     }
