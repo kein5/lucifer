@@ -1,6 +1,6 @@
 use std::{fs::File, io, os::fd::AsRawFd};
 
-pub(super) fn check(parent: &File, bytes: u128) -> io::Result<()> {
+pub(super) fn query(parent: &File, bytes: u128) -> io::Result<()> {
     const USRQUOTA: libc::c_int = 0;
     // SAFETY: dqblk consists entirely of integer fields.
     let mut record: libc::dqblk = unsafe { std::mem::zeroed() };
@@ -16,14 +16,17 @@ pub(super) fn check(parent: &File, bytes: u128) -> io::Result<()> {
         )
     };
     if result < 0 {
-        let error = io::Error::last_os_error();
-        // ESRCH explicitly reports no quota. An unavailable syscall does not.
-        return match error.raw_os_error() {
-            Some(libc::ESRCH) => Ok(()),
-            _ => Err(error),
-        };
+        return Err(io::Error::last_os_error());
     }
     require_quota(&record, bytes)
+}
+
+// Only absence or an unsupported query permits skipping the effective-user check.
+pub(super) fn allow_unavailable(error: io::Error) -> io::Result<()> {
+    match error.raw_os_error() {
+        Some(libc::ESRCH | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(()),
+        _ => Err(error),
+    }
 }
 
 fn require_quota(record: &libc::dqblk, bytes: u128) -> io::Result<()> {

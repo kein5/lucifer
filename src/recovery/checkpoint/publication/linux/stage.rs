@@ -72,7 +72,7 @@ pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
 impl<J> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
     /// Supply the manifest layout and estimated additional metadata bytes.
-    /// Check current filesystem space and user quota. Later writes can still fail.
+    /// Check free space and the effective user quota where supported. Later writes can still fail.
     /// The initializer receives the private namespace handle, stage name and
     /// stage handle. It must durably bind the stage identity to the job.
     /// Leave the private file intact on any failure for later reconciliation.
@@ -88,7 +88,7 @@ impl<J> LinuxStore<J> {
             destination,
             layout,
             metadata_bytes,
-            super::quota::check,
+            super::quota::query,
             initialize,
         )
     }
@@ -108,7 +108,8 @@ impl<J> LinuxStore<J> {
         quota(
             &parent,
             u128::from(layout.size()) + u128::from(metadata_bytes),
-        )?;
+        )
+        .or_else(super::quota::allow_unavailable)?;
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;
@@ -163,7 +164,7 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let old = dir.join(format!("{PREFIX}old"));
         fs::write(&old, b"keep").unwrap();
-        let errors = [libc::EDQUOT, libc::ENOSYS, libc::EPERM].map(|code| {
+        let errors = [libc::EDQUOT, libc::EIO, libc::EPERM].map(|code| {
             let result = LinuxStore::create_checked(
                 File::open(&dir).unwrap(),
                 &format!("final-{code}"),
@@ -182,17 +183,36 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             errors,
-            [Some(libc::EDQUOT), Some(libc::ENOSYS), Some(libc::EPERM)]
+            [Some(libc::EDQUOT), Some(libc::EIO), Some(libc::EPERM)]
         );
         assert_eq!(entries, 2);
     }
 
     #[test]
-    fn public_create_propagates_unavailable_user_quota() {
+    fn absent_or_unsupported_user_quota_allows_staging() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-no-quota-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        for code in [libc::ESRCH, libc::ENOSYS, libc::EOPNOTSUPP] {
+            let result = LinuxStore::create_checked(
+                File::open(&dir)?,
+                &format!("final-{code}"),
+                Layout::new(1).unwrap(),
+                4096,
+                |_, _| Err(io::Error::from_raw_os_error(code)),
+                |_, name, _| Ok(name.to_owned()),
+            )?;
+            assert!(dir.join(&result.journal).is_file());
+        }
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn public_create_respects_user_quota_policy() {
         let dir = std::env::temp_dir().join(format!("lucifer-quota-probe-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let parent = File::open(&dir).unwrap();
-        let probe = super::super::quota::check(&parent, 4097);
+        let probe = super::super::quota::query(&parent, 4097)
+            .or_else(super::super::quota::allow_unavailable);
         let result =
             LinuxStore::create(parent, "final", Layout::new(1).unwrap(), 4096, |_, _, _| {
                 Ok(())
