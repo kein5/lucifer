@@ -48,14 +48,15 @@ prototypes inform the design. Neither implementation is imported.
 ## 2. Invocation and authorization
 
 ```sh
-xfer cp ./model.gguf lab:incoming/model.gguf
-xfer cp --transport quic lab:exports/model.gguf ./model.gguf
-xfer cp --transport ssh ./model.gguf lab:incoming/model.gguf
-xfer cp --dry-run ./model.gguf lab:incoming/model.gguf
-xfer status lab JOB_ID
-xfer status --local JOB_ID
-xfer verify ./model.gguf --hash blake3:HEX
+xfer push ./model.gguf lab:incoming/model.gguf
+xfer pull --transport quic lab:exports/model.gguf ./model.gguf
+xfer push --transport ssh ./model.gguf lab:incoming/model.gguf
+xfer push --dry-run ./model.gguf lab:incoming/model.gguf
 ```
+
+Repeat the same push or pull to resume implicitly. Resolve an uncertain
+publication through the saved job ID before scheduling more data. A route
+change alone does not create a new request.
 
 - Exactly one operand is remote. Use an SSH alias and a root-relative UTF-8
   file name. A local drive path or explicit `./` stays local. Reject ambiguous
@@ -78,8 +79,8 @@ xfer verify ./model.gguf --hash blake3:HEX
   lookup or no-replace publication is unavailable. Never delete the source.
 - `--dry-run` authenticates and inspects permissions, sizes and conflicts.
   Create no transfer files, locks or journal entries. Report unknown reuse
-  until verified. Recheck at execution. Both `cp` and read-only `verify`
-  accept an independent expected BLAKE3 value (64 lowercase hex digits).
+  until verified. Recheck at execution. Both `push` and `pull`
+  accept `--hash blake3:HEX` for an independent expectation (64 lowercase hex digits).
   A peer's digest alone cannot establish publisher authenticity.
 
 Print the job ID before payload transfer. Use exit 0 for confirmed success,
@@ -292,7 +293,7 @@ before installation.
    may trigger fallback. Verify dry-run leaves transfer state unchanged.
 3. On each supported filesystem kill either endpoint before and after each
    checkpoint, intent, rename, directory sync and receipt. Drop the last
-   reply. Repeat status queries and require at most one publication.
+   reply. Repeat the same invocation and require at most one publication.
    Test VM power loss separately before claiming any crash durability.
 4. Use a nonrepeating 50 GiB file and an independent expected digest. Run five
    clean trials and five per interruption point, direction and route. Cut at
@@ -315,6 +316,7 @@ evidence and consequences here.
 
 | Question | Adopted and cost | Deferred alternative and trade-off |
 | --- | --- | --- |
+| Invocation | Explicit push and pull. Repeating the request recovers progress and resolves lost replies. | Separate copy, status and verification commands would split recovery across commands. |
 | Product | Standalone Lucifer, command `xfer`. Check for an existing binary. | Decarabia coupling could share configuration but would add a prerequisite. |
 | Runtime | Rust and one binary on both hosts. Requires prior installation. | An SFTP-only wrapper reduces setup but cannot own remote checkpoints. |
 | Direct route | Quinn over UDP with SSH-bound mutual TLS. Requires reachable UDP. | Direct TCP won loopback but needs a secure equivalent and real-path evidence. |

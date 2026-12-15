@@ -25,7 +25,7 @@ two machines. Its command is `xfer`. After an interruption, the receiver checks
 the saved chunks and requests only the missing or damaged ones. The destination
 name appears only after the receiver has verified the whole file.
 
-**Design stage.** The Rust scaffold exits with an error. The commands below
+**Design stage.** The scaffold recognizes basic push and pull operands but cannot transfer files yet. The commands below
 describe the planned interface. No release is available. The registry packages
 named `xfer` and `lucifer` belong to other projects.
 
@@ -36,12 +36,12 @@ root for the remote account and verify its SSH host key. Run one command
 locally. SSH starts the remote agent for the lifetime of the job.
 
 ```sh
-xfer cp ./model.gguf lab:incoming/model.gguf
-xfer cp lab:exports/image.raw ./image.raw
-xfer cp --transport ssh ./model.gguf lab:incoming/model.gguf
+xfer push ./model.gguf lab:incoming/model.gguf
+xfer pull lab:exports/image.raw ./image.raw
+xfer push --transport ssh ./model.gguf lab:incoming/model.gguf
 ```
 
-Use the third command to resume the first transfer over SSH if UDP is blocked.
+Rerun the same command to resume automatically. Use the third command to resume the first transfer over SSH if UDP is blocked.
 Remote names are relative to the configured root. Parent directories must exist.
 An existing destination is protected, even if its contents match.
 
