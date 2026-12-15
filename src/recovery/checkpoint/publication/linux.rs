@@ -2284,7 +2284,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_rejects_invalid_utf8_in_the_stage_name() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_rejects_invalid_utf8_in_the_stage_name",
+            TailRestart::InvalidStageUtf8,
+        )
+    }
+
     enum TailRestart {
+        InvalidStageUtf8,
         TornIdentity,
         MissingJournal,
         PermissiveStage,
@@ -2315,6 +2324,7 @@ mod tests {
                 | TailRestart::StageCopy
                 | TailRestart::LinkedStage
                 | TailRestart::PermissiveStage
+                | TailRestart::InvalidStageUtf8
                 | TailRestart::TornIdentity
                 | TailRestart::MissingJournal
         );
@@ -2421,22 +2431,30 @@ mod tests {
         }
         if matches!(
             state,
-            TailRestart::MissingJournal | TailRestart::TornIdentity
+            TailRestart::MissingJournal | TailRestart::InvalidStageUtf8 | TailRestart::TornIdentity
         ) {
             let entry = dir
                 .join(".lucifer")
                 .join(format!("job-{:032x}", attempt.job));
             let record = fs::read(&entry)?;
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
-            if matches!(state, TailRestart::TornIdentity) {
-                // The fixture starts with two u64s. Cut off the last inode byte.
-                let prefix = &record[..2 * size_of::<u64>() - 1];
-                fs::write(&entry, prefix)?;
+            if !matches!(state, TailRestart::MissingJournal) {
+                let mut damaged = record.clone();
+                let expected = if matches!(state, TailRestart::TornIdentity) {
+                    // The fixture starts with two u64s. Cut off the last inode byte.
+                    damaged.truncate(2 * size_of::<u64>() - 1);
+                    io::ErrorKind::UnexpectedEof
+                } else {
+                    // Keep the device and inode intact and corrupt only the name.
+                    damaged[2 * size_of::<u64>()] = 0xff;
+                    io::ErrorKind::InvalidData
+                };
+                fs::write(&entry, &damaged)?;
                 assert!(matches!(
                     recover(attempt, 4, &[0, 1]),
-                    Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+                    Err(RecoveryError::Io(e)) if e.kind() == expected
                 ));
-                assert_eq!(fs::read(&entry)?, prefix);
+                assert_eq!(fs::read(&entry)?, damaged);
                 fs::write(&entry, &record)?;
             } else {
                 let backup = entry.with_extension("saved");
@@ -2519,6 +2537,7 @@ mod tests {
             | TailRestart::StageCopy
             | TailRestart::LinkedStage
             | TailRestart::PermissiveStage
+            | TailRestart::InvalidStageUtf8
             | TailRestart::TornIdentity
             | TailRestart::MissingJournal => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
