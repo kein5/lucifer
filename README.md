@@ -1,4 +1,24 @@
-# Lucifer
+<h1 align="center">
+  <a name="lucifer"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-horizontal-dark.png">
+    <img src="docs/brand/logo-horizontal-light.png" width="600" alt="Lucifer">
+  </picture>
+</h1>
+
+<p align="center">
+  <strong>A Rust CLI for resumable file transfers, currently in design.</strong>
+</p>
+
+<p align="center">
+  <strong><a href="docs/design.md">Design and decisions</a></strong> &nbsp; · &nbsp; <a href="#planned-use">Planned use</a> &nbsp; · &nbsp; <a href="#development">Development</a> &nbsp; · &nbsp; <a href="#license">License</a>
+</p>
+
+<p align="center">
+  <img alt="Status: design stage" src="https://img.shields.io/badge/status-design%20stage-A63F1D">
+  <a href="#development"><img alt="Rust 1.97.1" src="https://img.shields.io/badge/Rust-1.97.1-221618"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-504043"></a>
+</p>
 
 Lucifer is a standalone Rust CLI for copying one large, immutable file between
 two machines. Its command is `xfer`. After an interruption, the receiver checks
