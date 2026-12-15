@@ -2236,7 +2236,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_preserves_an_occupied_destination_and_the_stage() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_preserves_an_occupied_destination_and_the_stage",
+            TailRestart::OccupiedDestination,
+        )
+    }
+
     enum TailRestart {
+        OccupiedDestination,
         Acknowledged,
         AcknowledgedWithDamagedFirst,
         Pending,
@@ -2255,7 +2264,9 @@ mod tests {
         const ACKED: i32 = 42;
         let acknowledged = matches!(
             state,
-            TailRestart::Acknowledged | TailRestart::AcknowledgedWithDamagedFirst
+            TailRestart::Acknowledged
+                | TailRestart::AcknowledgedWithDamagedFirst
+                | TailRestart::OccupiedDestination
         );
         let damaged_first = matches!(
             state,
@@ -2339,7 +2350,25 @@ mod tests {
             file.sync_data()?;
         }
 
-        let attempt = Attempt { nonce: 93, ..retry };
+        let mut attempt = Attempt { nonce: 93, ..retry };
+        if matches!(state, TailRestart::OccupiedDestination) {
+            let destination = dir.join("final");
+            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
+            File::create_new(&destination)?.write_all(b"other")?;
+            let destination_id = StageIdentity::from(&fs::metadata(&destination)?);
+            assert!(matches!(
+                recover(attempt, 4, &[0, 1]),
+                Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+            ));
+            assert!(StageIdentity::from(&fs::metadata(&destination)?) == destination_id);
+            assert_eq!(fs::read(&destination)?, b"other");
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == stage_id);
+            assert_eq!(fs::read(&partial)?, bytes);
+
+            // Move the conflicting file aside and retry without retransmission.
+            fs::rename(destination, dir.join("other"))?;
+            attempt.nonce = 94;
+        }
         // Generation 3 corrected the damaged tail. Only generation 4 records its repair.
         let mut receiver = if acknowledged {
             recover(attempt, 4, &[0, 1]).unwrap()
@@ -2347,7 +2376,7 @@ mod tests {
             recover(attempt, 3, &[0]).unwrap()
         };
         let (retained, missing): (&[u32], &'static [u32]) = match state {
-            TailRestart::Acknowledged => (&[0, 1], &[]),
+            TailRestart::Acknowledged | TailRestart::OccupiedDestination => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
             TailRestart::Pending => (&[0], &[1]),
             TailRestart::PendingWithDamagedFirst => (&[], &[0, 1]),
