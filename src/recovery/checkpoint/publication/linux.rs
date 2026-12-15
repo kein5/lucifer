@@ -2228,8 +2228,17 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_requests_only_the_damaged_first_chunk() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_requests_only_the_damaged_first_chunk",
+            TailRestart::AcknowledgedWithDamagedFirst,
+        )
+    }
+
     enum TailRestart {
         Acknowledged,
+        AcknowledgedWithDamagedFirst,
         Pending,
         PendingWithDamagedFirst,
     }
@@ -2244,8 +2253,14 @@ mod tests {
         const CHILD: &str = "LUCIFER_TEST_TAIL_REPAIR";
         const WRITTEN: i32 = 41;
         const ACKED: i32 = 42;
-        let acknowledged = matches!(state, TailRestart::Acknowledged);
-        let damaged_first = matches!(state, TailRestart::PendingWithDamagedFirst);
+        let acknowledged = matches!(
+            state,
+            TailRestart::Acknowledged | TailRestart::AcknowledgedWithDamagedFirst
+        );
+        let damaged_first = matches!(
+            state,
+            TailRestart::PendingWithDamagedFirst | TailRestart::AcknowledgedWithDamagedFirst
+        );
         let child_dir = std::env::var_os(CHILD);
         let dir = child_dir
             .as_ref()
@@ -2331,18 +2346,21 @@ mod tests {
         } else {
             recover(attempt, 3, &[0]).unwrap()
         };
-        if acknowledged {
-            assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0, 1]);
-        } else {
-            let retained: &[u32] = if damaged_first { &[] } else { &[0] };
-            let missing: &'static [u32] = if damaged_first { &[0, 1] } else { &[1] };
-            assert_eq!(receiver.store.journal.corrected.get().unwrap(), retained);
-            assert!(receiver.bitmap().missing().eq(missing.iter().copied()));
+        let (retained, missing): (&[u32], &'static [u32]) = match state {
+            TailRestart::Acknowledged => (&[0, 1], &[]),
+            TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
+            TailRestart::Pending => (&[0], &[1]),
+            TailRestart::PendingWithDamagedFirst => (&[], &[0, 1]),
+        };
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), retained);
+        assert!(receiver.bitmap().missing().eq(missing.iter().copied()));
+        let next_checkpoint = if acknowledged { 6 } else { 5 };
+        if !missing.is_empty() {
             receiver.store.journal.expected_append_indices = Some(missing);
             let mut batch = receiver.batch(&manifest).unwrap();
-            if !damaged_first {
+            for &index in retained {
                 assert!(matches!(
-                    batch.request(attempt, 0),
+                    batch.request(attempt, index),
                     Err(BatchError::Duplicate)
                 ));
             }
@@ -2356,7 +2374,7 @@ mod tests {
                 requests.push(request);
             }
             let ack = batch.finish()?;
-            assert_eq!(ack.generation(), 5);
+            assert_eq!(ack.generation(), next_checkpoint);
             assert!(ack.requests().eq(requests));
         }
         assert!(receiver.bitmap().missing().next().is_none());
@@ -2367,7 +2385,7 @@ mod tests {
         receiver.commit(&manifest, Some(confirmed), None).unwrap();
         assert_eq!(
             receiver.store.journal.appended,
-            (!acknowledged).then_some(5)
+            (!missing.is_empty()).then_some(next_checkpoint)
         );
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
