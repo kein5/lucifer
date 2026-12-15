@@ -3187,6 +3187,78 @@ mod tests {
         Ok(receiver)
     }
 
+    fn retry_second_conflict(
+        mut receiver: Coordinator<LinuxStore<Log>>,
+        manifest: &Manifest<'_>,
+        moved: &std::path::Path,
+        path: &std::path::Path,
+        identity: StageIdentity,
+        current: crate::recovery::checkpoint::SourceConfirmation,
+        retry: crate::recovery::checkpoint::SourceConfirmation,
+    ) -> io::Result<Coordinator<LinuxStore<Log>>> {
+        use crate::recovery::readback;
+
+        let saved = fixture_binding(manifest);
+        let partial = moved.join(receiver.store.journal.stage_name());
+        let check_stage = || -> io::Result<()> {
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+            assert_eq!(fs::read(&partial)?, b"partmore");
+            assert!(fs::read_dir(path)?.next().is_none());
+            Ok(())
+        };
+
+        // Race the no-replace rename after the repaired chunk was acknowledged.
+        receiver.store.journal.create_on_intent = Some(moved.join("final"));
+        let result = receiver.commit(manifest, Some(current), None);
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        assert!(receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        check_stage()?;
+        let acknowledged = receiver.store.journal.appended.unwrap();
+        drop(receiver);
+
+        let destination = moved.join("final");
+        let second = moved.join("preserved-second");
+        let second_id = StageIdentity::from(&fs::metadata(&destination)?);
+        assert_eq!(fs::read(&destination)?, b"old");
+
+        // A retry while the second conflict remains must not advance the journal.
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+        let blocked = LinuxStore::recover(File::open(moved)?, &saved, manifest, 11, |file| {
+            let mut journal = load_fixture(file)?;
+            journal.saved = Some(saved);
+            journal.replayed = acknowledged;
+            journal.recorded = Some(&[0]);
+            journal.corrected = correction.clone();
+            Ok(journal)
+        });
+        assert!(matches!(
+            blocked,
+            Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(correction.get().is_none());
+        check_stage()?;
+        assert!(StageIdentity::from(&fs::metadata(&destination)?) == second_id);
+        assert_eq!(fs::read(&destination)?, b"old");
+
+        fs::rename(&destination, &second)?;
+
+        receiver = recover_parent_fixture(moved, manifest, retry.attempt.nonce, acknowledged, &[0])
+            .unwrap();
+        assert!(receiver.bitmap().missing().next().is_none());
+        assert!(matches!(
+            receiver.commit(manifest, Some(current), None),
+            Err(Error::Verification(readback::Error::Unconfirmed))
+        ));
+        assert!(!receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        assert!(!destination.try_exists()?);
+        receiver.commit(manifest, Some(retry), None).unwrap();
+        assert!(StageIdentity::from(&fs::metadata(&second)?) == second_id);
+        assert_eq!(fs::read(second)?, b"old");
+        Ok(receiver)
+    }
+
     fn check_publication_after_parent_reuse(case: ParentReuse) -> io::Result<()> {
         use crate::recovery::{
             checkpoint::{SourceConfirmation, batch::Attempt},
@@ -3295,70 +3367,17 @@ mod tests {
             assert_eq!(fs::read(&partial)?, b"partmore");
 
             if second_conflict {
-                // Race the no-replace rename after the repaired chunk was acknowledged.
-                receiver.store.journal.create_on_intent = Some(moved.join("final"));
-            }
-            let result = receiver.commit(&manifest, Some(current), None);
-            if second_conflict {
-                assert!(matches!(result, Err(Error::Conflict(_))));
-                assert!(receiver.store.journal.intent);
-                assert!(!receiver.store.journal.receipt);
-                assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
-                assert_eq!(fs::read(&partial)?, b"partmore");
-                assert!(fs::read_dir(&path)?.next().is_none());
-                let acknowledged = receiver.store.journal.appended.unwrap();
-                drop(receiver);
-
-                let destination = moved.join("final");
-                let second = moved.join("preserved-second");
-                let second_id = StageIdentity::from(&fs::metadata(&destination)?);
-                assert_eq!(fs::read(&destination)?, b"old");
-
-                // A retry while the second conflict remains must not advance the journal.
-                let correction = std::rc::Rc::new(std::cell::OnceCell::new());
-                let blocked =
-                    LinuxStore::recover(File::open(&moved)?, &saved, &manifest, 11, |file| {
-                        let mut journal = load_fixture(file)?;
-                        journal.saved = Some(saved);
-                        journal.replayed = acknowledged;
-                        journal.recorded = Some(&[0]);
-                        journal.corrected = correction.clone();
-                        Ok(journal)
-                    });
-                assert!(matches!(
-                    blocked,
-                    Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
-                ));
-                assert!(correction.get().is_none());
-                assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
-                assert_eq!(fs::read(&partial)?, b"partmore");
-                assert!(StageIdentity::from(&fs::metadata(&destination)?) == second_id);
-                assert_eq!(fs::read(&destination)?, b"old");
-                assert!(fs::read_dir(&path)?.next().is_none());
-
-                fs::rename(&destination, &second)?;
-                let retry = confirm(12);
-                receiver = recover_parent_fixture(
-                    &moved,
+                receiver = retry_second_conflict(
+                    receiver,
                     &manifest,
-                    retry.attempt.nonce,
-                    acknowledged,
-                    &[0],
-                )
-                .unwrap();
-                assert!(receiver.bitmap().missing().next().is_none());
-                assert!(matches!(
-                    receiver.commit(&manifest, Some(current), None),
-                    Err(Error::Verification(readback::Error::Unconfirmed))
-                ));
-                assert!(!receiver.store.journal.intent);
-                assert!(!receiver.store.journal.receipt);
-                assert!(!destination.try_exists()?);
-                receiver.commit(&manifest, Some(retry), None).unwrap();
-                assert!(StageIdentity::from(&fs::metadata(&second)?) == second_id);
-                assert_eq!(fs::read(second)?, b"old");
+                    &moved,
+                    &path,
+                    identity,
+                    current,
+                    confirm(12),
+                )?;
             } else {
-                result.unwrap();
+                receiver.commit(&manifest, Some(current), None).unwrap();
             }
             assert!(fs::read_dir(&path)?.next().is_none());
             preserved
