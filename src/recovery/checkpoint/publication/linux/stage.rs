@@ -31,7 +31,7 @@ fn nonce() -> io::Result<u128> {
 
 fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
     let name = format!("{PREFIX}{nonce:032x}");
-    let path = component(&name)?;
+    let path = partial_name(&name)?;
     Ok((name, create_private(parent, &path)?))
 }
 
@@ -54,11 +54,32 @@ pub(super) fn create_private(parent: &File, path: &std::ffi::CStr) -> io::Result
     let file = unsafe { File::from_raw_fd(fd) };
     // A restrictive umask may have removed owner permissions needed on retry.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
+    validate_private(&file.metadata()?)?;
+    Ok(file)
+}
+
+pub(super) fn validate_private(meta: &std::fs::Metadata) -> io::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != owner || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600
+    {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(file)
+    Ok(())
+}
+
+pub(super) fn partial_name(name: &str) -> io::Result<std::ffi::CString> {
+    let suffix = name
+        .strip_prefix(PREFIX)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if suffix.len() != 32
+        || !suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    component(name)
 }
 
 pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
