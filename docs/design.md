@@ -60,9 +60,14 @@ change alone does not create a new request.
 
 - Exactly one operand is remote. Use an SSH alias and a root-relative UTF-8
   file name. A local drive path or explicit `./` stays local. Reject ambiguous
-  hosts, leading option characters in aliases, empty components, dot traversal,
-  absolute remote paths, NUL, alternate data streams, reserved device names,
-  internal staging names and trailing separators. Never expand remote globs.
+  hosts. SSH aliases may contain ASCII letters, digits, `.`, `_` and `-`.
+  Require at least one ASCII letter or digit and reject a leading `-`.
+- Require portable remote path components on every platform, including Linux.
+  Reject empty components, dot traversal, absolute paths, NUL, alternate data
+  streams, reserved device names and trailing separators. Reject literal
+  `*` and `?` anywhere in a component. Never expand remote globs.
+- Reserve the exact component `.lucifer` and every component beginning with
+  `.lucifer-partial-` at any depth. Compare both using ASCII case folding.
 - The operator installs a compatible binary in the noninteractive PATH at
   each end and configures the remote account's private root and read/create
   permissions. The local CLI invokes system OpenSSH with the fixed command
