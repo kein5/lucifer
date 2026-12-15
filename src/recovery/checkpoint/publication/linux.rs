@@ -3055,12 +3055,18 @@ mod tests {
         check_publication_after_parent_reuse(ParentReuse::CorruptRepair)
     }
 
+    #[test]
+    fn conflict_retry_resends_repair_after_checkpoint_sync_failure() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::RepairSyncFailure)
+    }
+
     #[derive(Debug)]
     enum ParentReuse {
         Available,
         Conflict,
         ConflictWithDamage,
         CorruptRepair,
+        RepairSyncFailure,
     }
 
     fn check_publication_after_parent_reuse(case: ParentReuse) -> io::Result<()> {
@@ -3075,7 +3081,9 @@ mod tests {
         let conflict = !matches!(case, ParentReuse::Available);
         let damaged = matches!(
             case,
-            ParentReuse::ConflictWithDamage | ParentReuse::CorruptRepair
+            ParentReuse::ConflictWithDamage
+                | ParentReuse::CorruptRepair
+                | ParentReuse::RepairSyncFailure
         );
         let dir = std::env::temp_dir().join(format!(
             "lucifer-publish-parent-{case:?}-{}",
@@ -3148,17 +3156,31 @@ mod tests {
                 assert!(fs::read_dir(&path)?.next().is_none());
                 assert_eq!(fs::read(&partial)?, b"partMORE");
 
-                if matches!(case, ParentReuse::CorruptRepair) {
+                let fail_sync = matches!(case, ParentReuse::RepairSyncFailure);
+                if fail_sync || matches!(case, ParentReuse::CorruptRepair) {
                     let corrected = receiver.generation.unwrap();
                     assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+                    // Only fail the repair checkpoint, after the correction was synced.
+                    receiver.store.journal.fail_sync = fail_sync;
                     let mut batch = receiver.batch(&manifest).unwrap();
                     let request = batch.request(current.attempt, 0).unwrap();
-                    assert!(matches!(
-                        batch.receive(request, b"wrong123"),
-                        Err(batch::Error::Digest)
-                    ));
-                    assert!(batch.finish().is_err());
-                    assert!(receiver.store.journal.appended.is_none());
+                    if fail_sync {
+                        batch.receive(request, b"partmore").unwrap();
+                        assert!(
+                            matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::StorageFull)
+                        );
+                        assert_eq!(receiver.store.journal.appended, Some(corrected + 1));
+                        assert_eq!(fs::read(&partial)?, b"partmore");
+                    } else {
+                        assert!(matches!(
+                            batch.receive(request, b"wrong123"),
+                            Err(batch::Error::Digest)
+                        ));
+                        assert!(batch.finish().is_err());
+                        assert!(receiver.store.journal.appended.is_none());
+                        assert_eq!(fs::read(&partial)?, b"partMORE");
+                    }
+                    assert!(receiver.bitmap().missing().eq([0]));
                     assert!(matches!(
                         receiver.commit(&manifest, Some(current), None),
                         Err(Error::Verification(readback::Error::Inactive))
@@ -3167,7 +3189,6 @@ mod tests {
                     assert!(!receiver.store.journal.receipt);
                     assert!(!moved.join("final").try_exists()?);
                     assert!(fs::read_dir(&path)?.next().is_none());
-                    assert_eq!(fs::read(&partial)?, b"partMORE");
                     drop(receiver);
 
                     // Replay the corrected empty bitmap under a fresh attempt.
