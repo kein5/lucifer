@@ -31,6 +31,8 @@ impl From<&std::fs::Metadata> for StageIdentity {
 
 /// Durable journal for one locked job. Intent includes the open stage identity.
 pub trait Journal {
+    /// Return the binding recorded by initialization or replay.
+    fn binding(&self) -> Binding<'_>;
     /// Return the identity recorded at initialization, independent of the live path.
     fn stage_identity(&self) -> io::Result<StageIdentity>;
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()>;
@@ -41,7 +43,6 @@ pub trait Journal {
 
 /// A replayed journal with an immutable snapshot of the last durable generation.
 pub trait ReplayJournal: Journal {
-    fn binding(&self) -> Binding<'_>;
     fn last_generation(&self) -> u64;
     fn recorded_indices(&self) -> &[u32];
     /// Write a replacement generation, including when no ranges survived.
@@ -314,6 +315,9 @@ mod tests {
     }
 
     impl Journal for Log {
+        fn binding(&self) -> Binding<'_> {
+            self.saved.unwrap()
+        }
         fn stage_identity(&self) -> io::Result<StageIdentity> {
             self.identity.ok_or(io::ErrorKind::UnexpectedEof.into())
         }
@@ -353,6 +357,111 @@ mod tests {
         }
     }
 
+    pub(super) fn create_fixture(
+        parent: File,
+        final_name: &'static str,
+        job: u128,
+        mut data: &[u8],
+        metadata_bytes: u64,
+        initialize: impl FnOnce(File, &str, &File) -> io::Result<Log>,
+    ) -> io::Result<LinuxStore<Log>> {
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let encoded = plan(&mut data, layout, None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let request = Binding {
+            job,
+            final_name,
+            ..fixture_binding(&manifest)
+        };
+        LinuxStore::create(
+            parent,
+            &request,
+            &manifest,
+            metadata_bytes,
+            |file, name, stage| {
+                let mut log = initialize(file, name, stage)?;
+                log.saved = Some(request);
+                Ok(log)
+            },
+        )
+    }
+
+    #[test]
+    fn invalid_creation_requests_leave_the_parent_empty() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-invalid-request-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let encoded = plan(&mut &b"x"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let valid = fixture_binding(&manifest);
+        for request in [
+            Binding {
+                no_replace: false,
+                ..valid
+            },
+            Binding {
+                manifest_id: [0; 32],
+                ..valid
+            },
+            Binding {
+                expected: Some([0; 32]),
+                ..valid
+            },
+        ] {
+            let result = LinuxStore::<Log>::create(
+                File::open(&dir)?,
+                &request,
+                &manifest,
+                4096,
+                |_, _, _| panic!(),
+            );
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        }
+        fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn creation_rejects_a_different_binding_even_with_the_right_inode() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-initial-binding-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let encoded = plan(&mut &b"x"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let mut errors = Vec::new();
+        for (job, final_name) in [(8, "final"), (7, "other")] {
+            let request = Binding {
+                job,
+                final_name,
+                ..saved
+            };
+            let mut partial = None;
+            let result = LinuxStore::create(
+                File::open(&dir)?,
+                &request,
+                &manifest,
+                4096,
+                |mut file, name, stage| {
+                    partial = Some(dir.join(name));
+                    file.write_all(b"evidence")?;
+                    let mut log = Log::recorded(stage)?;
+                    log.saved = Some(saved);
+                    Ok(log)
+                },
+            );
+            errors.push(result.err().map(|e| e.kind()));
+            assert_eq!(fs::read(partial.unwrap())?, b"");
+            assert_eq!(
+                fs::read(dir.join(format!(".lucifer/job-{job:032x}")))?,
+                b"evidence"
+            );
+            assert!(!dir.join(final_name).try_exists()?);
+        }
+        fs::remove_dir_all(dir)?;
+        assert_eq!(errors, [Some(io::ErrorKind::InvalidData); 2]);
+        Ok(())
+    }
+
     #[test]
     fn creation_preserves_the_stage_when_initial_evidence_is_wrong_or_missing() {
         let dir = std::env::temp_dir().join(format!("lucifer-initial-{}", std::process::id()));
@@ -360,11 +469,11 @@ mod tests {
         let mut errors = Vec::new();
         for missing in [false, true] {
             let mut created = None;
-            let result = LinuxStore::create(
+            let result = create_fixture(
                 File::open(&dir).unwrap(),
                 "final",
                 u128::from(missing),
-                Layout::new(1).unwrap(),
+                b"x",
                 4096,
                 |_, name, file| {
                     let identity = StageIdentity::from(&file.metadata()?);
@@ -419,11 +528,11 @@ mod tests {
     }
 
     fn synced_fixture(dir: &std::path::Path) -> io::Result<LinuxStore<Log>> {
-        let mut store = LinuxStore::create(
+        let mut store = create_fixture(
             File::open(dir)?,
             "final",
             7,
-            Layout::new(8).unwrap(),
+            b"partmore",
             4096,
             |mut file, name, stage| {
                 let meta = stage.metadata()?;
@@ -439,9 +548,6 @@ mod tests {
     }
 
     impl ReplayJournal for Log {
-        fn binding(&self) -> Binding<'_> {
-            self.saved.unwrap()
-        }
         fn last_generation(&self) -> u64 {
             self.replayed
         }

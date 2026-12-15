@@ -1,5 +1,4 @@
-use super::{Journal, LinuxStore, component};
-use crate::layout::Layout;
+use super::{Binding, Journal, LinuxStore, Manifest, component};
 use std::{
     fs::File,
     io,
@@ -92,7 +91,7 @@ pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
 
 impl<J: Journal> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
-    /// Supply the manifest layout and estimated additional metadata bytes.
+    /// Supply the authenticated request, manifest and estimated additional metadata bytes.
     /// This checks current filesystem space only. Later writes can still fail.
     /// The initializer receives the exclusive journal file, stage name and
     /// stage handle. Write the initial binding and flush any buffered output
@@ -100,16 +99,18 @@ impl<J: Journal> LinuxStore<J> {
     /// Leave the private file intact on any failure for later reconciliation.
     pub fn create(
         parent: File,
-        destination: &str,
-        job: u128,
-        layout: Layout,
+        request: &Binding<'_>,
+        manifest: &Manifest<'_>,
         metadata_bytes: u64,
         initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
-        let destination = destination_name(destination)?;
+        request
+            .validate_manifest(manifest)
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let destination = destination_name(request.final_name)?;
         let namespace = super::namespace::open(&parent)?;
         let lock = super::namespace::lock(&namespace, &destination)?;
-        let entry = super::journal_name(job)?;
+        let entry = super::journal_name(request.job)?;
         // Avoid an orphan stage on ordinary retries. Exclusive creation below
         // still handles a concurrent claim under another destination lock.
         match crate::linux::lookup(&namespace, &entry, libc::O_PATH | libc::O_NOFOLLOW) {
@@ -117,7 +118,7 @@ impl<J: Journal> LinuxStore<J> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        super::capacity::check(parent.as_raw_fd(), layout, metadata_bytes)?;
+        super::capacity::check(parent.as_raw_fd(), manifest.layout(), metadata_bytes)?;
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;
@@ -125,13 +126,16 @@ impl<J: Journal> LinuxStore<J> {
         let journal = initialize(file.try_clone()?, &name, &stage)?;
         file.sync_all()?;
         namespace.sync_all()?;
+        if journal.binding() != *request {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         Self::from_locked_stage(parent, stage, component(&name)?, destination, journal, lock)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::Log;
+    use super::super::tests::{Log, create_fixture};
     use super::*;
     use std::{
         fs,
@@ -151,11 +155,11 @@ mod tests {
         let target = state.join("other");
         fs::write(&entry, b"keep").unwrap();
         let create = || {
-            LinuxStore::create(
+            create_fixture(
                 root.try_clone().unwrap(),
                 "final",
                 7,
-                Layout::new(1).unwrap(),
+                b"x",
                 4096,
                 |_, _, stage| Log::recorded(stage),
             )
@@ -183,11 +187,11 @@ mod tests {
         for job in [7u128, 7 | (1 << 127)] {
             let path = dir.join(".lucifer").join(format!("job-{job:032x}"));
             let mut partial = None;
-            let result = LinuxStore::create(
+            let result = create_fixture(
                 File::open(&dir).unwrap(),
                 "final",
                 job,
-                Layout::new(1).unwrap(),
+                b"x",
                 4096,
                 |mut journal, name, stage| {
                     partial = Some(dir.join(name));
@@ -221,11 +225,11 @@ mod tests {
         let old = dir.join(format!("{PREFIX}old"));
         fs::write(&old, b"keep").unwrap();
         let mut initialized = false;
-        let result = LinuxStore::create(
+        let result = create_fixture(
             File::open(&dir).unwrap(),
             "final",
             1,
-            Layout::new(1).unwrap(),
+            b"x",
             u64::MAX,
             |_, _, _| {
                 initialized = true;
@@ -242,17 +246,10 @@ mod tests {
 
     fn create_small(
         parent: File,
-        name: &str,
+        name: &'static str,
         initialize: impl FnOnce(File, &str, &File) -> io::Result<Log>,
     ) -> io::Result<LinuxStore<Log>> {
-        LinuxStore::create(
-            parent,
-            name,
-            nonce()?,
-            Layout::new(1).unwrap(),
-            4096,
-            initialize,
-        )
+        create_fixture(parent, name, nonce()?, b"x", 4096, initialize)
     }
 
     #[test]
@@ -373,7 +370,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("lucifer-lock-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let create = |name: &str| {
+        let create = |name: &'static str| {
             create_small(File::open(&dir).unwrap(), name, |_, _, file| {
                 Log::recorded(file)
             })
