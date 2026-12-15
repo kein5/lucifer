@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <img alt="Status: design stage" src="https://img.shields.io/badge/status-design%20stage-A63F1D">
-  <a href="#development"><img alt="Rust toolchain" src="https://img.shields.io/badge/Rust-mise-221618"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-504043"></a>
+  <img alt="Status: design stage" src="https://img.shields.io/badge/status-design%20stage-B52430">
+  <a href="#development"><img alt="Rust toolchain" src="https://img.shields.io/badge/Rust-mise-24162D"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-514559"></a>
 </p>
 
 Lucifer is a standalone Rust CLI for copying one large, immutable file between
