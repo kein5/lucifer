@@ -1042,6 +1042,75 @@ mod tests {
         Ok(())
     }
 
+    fn recover_at_last_generation(
+        dir: &std::path::Path,
+        manifest: &Manifest<'_>,
+        nonce: u128,
+    ) -> io::Result<Coordinator<LinuxStore<Log>>> {
+        let saved = fixture_binding(manifest);
+        let receiver = LinuxStore::recover(File::open(dir)?, &saved, manifest, nonce, |file| {
+            let mut journal = load_fixture(file)?;
+            journal.saved = Some(saved);
+            journal.replayed = u64::MAX - 1;
+            Ok(journal)
+        })
+        .unwrap();
+        assert_eq!(receiver.generation, Some(u64::MAX));
+        Ok(receiver)
+    }
+
+    #[test]
+    fn incomplete_stage_stays_unpublished_at_the_last_correction_generation() -> io::Result<()> {
+        use crate::recovery::{
+            checkpoint::{
+                SourceConfirmation,
+                batch::{self, Attempt},
+            },
+            readback,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-incomplete-last-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let store = synced_fixture(&dir)?;
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let partial = dir.join(store.journal.stage_name());
+        let identity = store.journal.stage_identity()?;
+        drop(store);
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let attempt = Attempt {
+            job: fixture_binding(&manifest).job,
+            nonce: 91,
+        };
+        let mut receiver = recover_at_last_generation(&dir, &manifest, attempt.nonce)?;
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert!(matches!(
+            receiver.batch(&manifest).unwrap().request(attempt, 0),
+            Err(batch::Error::Inactive)
+        ));
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        assert!(matches!(
+            receiver.commit(&manifest, Some(confirmed), None),
+            Err(Error::Verification(readback::Error::Incomplete))
+        ));
+        assert!(receiver.store.journal.appended.is_none());
+        assert!(!receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        drop(receiver);
+
+        assert!(!dir.join("final").try_exists()?);
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+        assert_eq!(fs::read(partial)?, b"part");
+        assert_eq!(fs::read(entry)?, record);
+        fs::remove_dir_all(dir)
+    }
+
     #[test]
     fn complete_stage_publishes_at_the_last_correction_generation() -> io::Result<()> {
         use crate::recovery::{
@@ -1061,25 +1130,11 @@ mod tests {
 
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        let saved = fixture_binding(&manifest);
         let attempt = Attempt {
-            job: saved.job,
+            job: fixture_binding(&manifest).job,
             nonce: 91,
         };
-        let mut receiver = LinuxStore::recover(
-            File::open(&dir)?,
-            &saved,
-            &manifest,
-            attempt.nonce,
-            |file| {
-                let mut journal = load_fixture(file)?;
-                journal.saved = Some(saved);
-                journal.replayed = u64::MAX - 1;
-                Ok(journal)
-            },
-        )
-        .unwrap();
-        assert_eq!(receiver.generation, Some(u64::MAX));
+        let mut receiver = recover_at_last_generation(&dir, &manifest, attempt.nonce)?;
         assert!(receiver.bitmap().missing().next().is_none());
         assert!(matches!(
             receiver.commit(&manifest, None, None),
