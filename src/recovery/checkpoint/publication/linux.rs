@@ -372,6 +372,7 @@ mod tests {
     pub(super) struct Log {
         intent: bool,
         replace_on_intent: Option<std::path::PathBuf>,
+        create_on_intent: Option<std::path::PathBuf>,
         replace_on_receipt: Option<std::path::PathBuf>,
         create_on_receipt: Option<std::path::PathBuf>,
         receipt: bool,
@@ -428,6 +429,9 @@ mod tests {
             self.intent = true;
             if let Some(entry) = self.replace_on_intent.take() {
                 replace_with_copy(&entry)?;
+            }
+            if let Some(path) = self.create_on_intent.take() {
+                File::create_new(path)?.write_all(b"old")?;
             }
             Ok(())
         }
@@ -2013,6 +2017,7 @@ mod tests {
         let manifest = Manifest::parse(&encoded, None).unwrap();
         for case in [
             "existing",
+            "created_during_intent",
             "link",
             "swapped",
             "lost_record",
@@ -2049,6 +2054,7 @@ mod tests {
             match case {
                 "lost_record" => store.journal.identity = None,
                 "existing" => fs::write(&dest, b"old").unwrap(),
+                "created_during_intent" => store.journal.create_on_intent = Some(dest.clone()),
                 "link" => symlink("missing", &dest).unwrap(),
                 "swapped" => {
                     fs::rename(&stage, dir.join("original")).unwrap();
@@ -2085,6 +2091,8 @@ mod tests {
                 }
                 _ => {
                     assert!(matches!(result, Err(Error::Conflict(_))));
+                    assert!(receiver.store.journal.intent);
+                    assert_eq!(fs::metadata(&stage).unwrap().ino(), identity.inode);
                     assert_eq!(fs::read(&stage).unwrap(), b"new");
                     if case == "link" {
                         assert_eq!(
