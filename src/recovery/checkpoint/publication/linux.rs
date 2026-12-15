@@ -1200,8 +1200,19 @@ mod tests {
 
     #[test]
     fn destination_created_during_correction_sync_blocks_recovery_plan() -> io::Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("lucifer-late-conflict-{}", std::process::id()));
+        recover_with_destination_conflict(false)
+    }
+
+    #[test]
+    fn destination_created_during_replay_blocks_correction() -> io::Result<()> {
+        recover_with_destination_conflict(true)
+    }
+
+    fn recover_with_destination_conflict(during_replay: bool) -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-late-conflict-{during_replay}-{}",
+            std::process::id()
+        ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let store = synced_fixture(&dir)?;
         let partial = dir.join(store.journal.stage_name());
@@ -1213,12 +1224,19 @@ mod tests {
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
             let mut journal = load_fixture(file)?;
             journal.saved = Some(saved);
-            journal.create_on_sync = Some(destination.clone());
+            journal.corrected = correction.clone();
+            if during_replay {
+                File::create_new(&destination)?.write_all(b"other")?;
+            } else {
+                journal.create_on_sync = Some(destination.clone());
+            }
             Ok(journal)
         });
+        assert_eq!(correction.get().is_none(), during_replay);
         assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&partial)?, b"part");
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
