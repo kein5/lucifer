@@ -958,6 +958,12 @@ mod tests {
     }
 
     #[test]
+    fn replaced_lock_blocks_checkpoint_before_append_and_during_sync() -> io::Result<()> {
+        checkpoint_after_replacement("lock", false)?;
+        checkpoint_after_replacement("lock", true)
+    }
+
+    #[test]
     fn replacement_during_checkpoint_sync_blocks_ack() -> io::Result<()> {
         checkpoint_after_replacement("journal", true)?;
         checkpoint_after_replacement("stage", true)
@@ -993,7 +999,12 @@ mod tests {
         let partial = dir.join(receiver.store.journal.stage_name());
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
-        let target = if case == "journal" { &entry } else { &partial };
+        let target = match case {
+            "journal" => entry.clone(),
+            "stage" => partial.clone(),
+            "lock" => fixture_lock_path(&dir.join(".lucifer"))?,
+            _ => unreachable!(),
+        };
         let original = target.with_extension("original");
         if during_sync {
             receiver.store.journal.replace_on_sync = Some(target.clone());
@@ -1001,13 +1012,16 @@ mod tests {
         let mut batch = receiver.batch(&manifest).unwrap();
         let request = batch.request(attempt, 0).unwrap();
         batch.receive(request, b"partmore").unwrap();
-        let before = fs::read(target)?;
+        let before = fs::read(&target)?;
+        let inode = fs::metadata(&target)?.ino();
         if !during_sync {
-            replace_with_copy(target)?;
+            replace_with_copy(&target)?;
         }
 
         let result = batch.finish();
-        assert_ne!(fs::metadata(&original)?.ino(), fs::metadata(target)?.ino());
+        assert_eq!(fs::metadata(&original)?.ino(), inode);
+        assert_ne!(fs::metadata(&target)?.ino(), inode);
+        assert_eq!(fs::read(&target)?, before);
         assert_eq!(fs::read(&original)?, before);
         assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&partial)?, b"partmore");
