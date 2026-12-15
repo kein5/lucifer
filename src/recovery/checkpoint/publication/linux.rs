@@ -246,6 +246,7 @@ mod tests {
             let result = LinuxStore::create(
                 File::open(&dir).unwrap(),
                 "final",
+                u128::from(missing),
                 Layout::new(1).unwrap(),
                 4096,
                 |_, name, file| {
