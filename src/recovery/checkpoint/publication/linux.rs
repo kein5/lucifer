@@ -3066,6 +3066,11 @@ mod tests {
         check_publication_after_parent_reuse(ParentReuse::SurvivingRepair)
     }
 
+    #[test]
+    fn conflict_retry_resends_damaged_bytes_despite_a_complete_checkpoint() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::DamagedAfterSyncFailure)
+    }
+
     #[derive(Debug)]
     enum ParentReuse {
         Available,
@@ -3074,6 +3079,7 @@ mod tests {
         CorruptRepair,
         RepairSyncFailure,
         SurvivingRepair,
+        DamagedAfterSyncFailure,
     }
 
     fn check_publication_after_parent_reuse(case: ParentReuse) -> io::Result<()> {
@@ -3086,7 +3092,9 @@ mod tests {
         };
 
         let conflict = !matches!(case, ParentReuse::Available);
-        let survived = matches!(case, ParentReuse::SurvivingRepair);
+        let reusable = matches!(case, ParentReuse::SurvivingRepair);
+        let damaged_again = matches!(case, ParentReuse::DamagedAfterSyncFailure);
+        let survived = reusable || damaged_again;
         let fail_sync = survived || matches!(case, ParentReuse::RepairSyncFailure);
         let damaged = fail_sync
             || matches!(
@@ -3204,11 +3212,25 @@ mod tests {
                     } else {
                         (corrected, &[])
                     };
+                    if damaged_again {
+                        fs::write(&partial, b"PARTmore")?;
+                    }
                     let failed_confirmation = current;
                     current = confirm(11);
                     receiver =
                         recover(&moved, current.attempt.nonce, generation, recorded).unwrap();
-                    assert_eq!(receiver.store.journal.corrected.get().unwrap(), recorded);
+                    let retained = receiver.store.journal.corrected.get().unwrap();
+                    if damaged_again {
+                        assert!(retained.is_empty());
+                        assert!(matches!(
+                            receiver.commit(&manifest, Some(current), None),
+                            Err(Error::Verification(readback::Error::Incomplete))
+                        ));
+                        assert_eq!(fs::read(&partial)?, b"PARTmore");
+                        assert!(fs::read_dir(&path)?.next().is_none());
+                    } else {
+                        assert_eq!(retained, recorded);
+                    }
                     if survived {
                         assert!(matches!(
                             receiver.commit(&manifest, Some(failed_confirmation), None),
@@ -3219,7 +3241,7 @@ mod tests {
                         assert!(!moved.join("final").try_exists()?);
                     }
                 }
-                if !survived {
+                if !reusable {
                     assert!(receiver.bitmap().missing().eq([0]));
                     let mut batch = receiver.batch(&manifest).unwrap();
                     let request = batch.request(current.attempt, 0).unwrap();
@@ -3251,7 +3273,7 @@ mod tests {
         };
         assert_eq!(
             receiver.store.journal.appended.is_some(),
-            damaged && !survived
+            damaged && !reusable
         );
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
