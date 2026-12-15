@@ -88,3 +88,48 @@ fn invalid_or_conflicting_options_are_usage_errors() {
         check(&["pull", "--hash", &hash, "lab:secret", "b"], 2);
     }
 }
+
+#[test]
+fn remote_names_must_be_portable_root_relative_files() {
+    for remote in [
+        ".:secret",
+        "..:secret",
+        "user@lab:file",
+        "host name:file",
+        "lab:/file",
+        "lab:a//b",
+        "lab:.",
+        "lab:a/../b",
+        "lab:a/./b",
+        "lab:dir/",
+        "lab:C:/file",
+        "lab:a:b",
+        "lab:a\\b",
+        "lab:file.",
+        "lab:dir /file",
+        "lab:a\nb",
+        "lab:NUL",
+        "lab:aux.txt",
+        "lab:cOn .txt",
+        "lab:com1/file",
+        "lab:LPT².bin",
+        "lab:prn",
+        "lab:CONOUT$",
+        "lab:conin$.log",
+        "lab:*.bin",
+        "lab:file?",
+        "lab:.LuCiFeR/private",
+        "lab:a/.lucifer-partial-abc",
+    ] {
+        check(&["push", "secret", remote], 2);
+        check(&["pull", remote, "secret"], 2);
+    }
+    for remote in [
+        "lab:写真/冬 1.jpg",
+        "lab:COM10",
+        "lab:.config/a",
+        "lab:nulled",
+    ] {
+        check(&["pull", remote, "secret"], 8);
+    }
+}

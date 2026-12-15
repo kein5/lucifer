@@ -101,12 +101,43 @@ fn remote(value: &OsStr) -> bool {
         return false;
     };
     !drive_path(value.as_encoded_bytes())
-        && !alias.is_empty()
+        && alias.bytes().any(|b| b.is_ascii_alphanumeric())
         && !alias.starts_with('-')
         && alias
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && !name.is_empty()
+        && name.split('/').all(portable_component)
+}
+
+// Lexical checks only. The agent must still resolve beneath its trusted root.
+fn portable_component(component: &str) -> bool {
+    if component.is_empty()
+        || component.ends_with(['.', ' '])
+        || component.contains(['<', '>', ':', '"', '\\', '|', '?', '*'])
+        || component.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let folded = component.to_ascii_lowercase();
+    if folded == ".lucifer" || folded.starts_with(".lucifer-partial-") {
+        return false;
+    }
+
+    let stem = folded
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") {
+        return false;
+    }
+    let suffix = stem
+        .strip_prefix("com")
+        .or_else(|| stem.strip_prefix("lpt"));
+    !matches!(
+        suffix,
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
 }
 
 #[cfg(test)]
