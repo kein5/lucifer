@@ -1990,18 +1990,29 @@ mod tests {
 
     #[test]
     fn recovery_reuses_only_the_recorded_tail_of_an_intact_stage() -> io::Result<()> {
-        check_two_chunk_recovery("recorded-tail", &[1], 42, 0)
+        check_two_chunk_recovery("recorded-tail", &[1], None, 0)
     }
 
     #[test]
     fn recovery_resends_only_the_damaged_tail_before_publication() -> io::Result<()> {
-        check_two_chunk_recovery("damaged-tail", &[0, 1], 43, 1)
+        check_two_chunk_recovery("damaged-tail", &[0, 1], Some(crate::layout::CHUNK_SIZE), 1)
+    }
+
+    #[test]
+    fn recovery_resends_only_the_damaged_first_chunk_before_publication() -> io::Result<()> {
+        // Corrupt the last byte before the intact one-byte tail.
+        check_two_chunk_recovery(
+            "damaged-first",
+            &[0, 1],
+            Some(crate::layout::CHUNK_SIZE - 1),
+            0,
+        )
     }
 
     fn check_two_chunk_recovery(
         case: &str,
         recorded: &'static [u32],
-        staged_tail: u8,
+        damage_offset: Option<u32>,
         missing: u32,
     ) -> io::Result<()> {
         use crate::recovery::checkpoint::{
@@ -2025,8 +2036,13 @@ mod tests {
                 Log::recorded(stage)
             },
         )?;
-        store.stage().write_all(&bytes[..split])?;
-        store.stage().write_all(&[staged_tail])?;
+        store.stage().write_all(&bytes)?;
+        if let Some(offset) = damage_offset {
+            use std::os::unix::fs::FileExt;
+            store
+                .stage
+                .write_all_at(&[bytes[offset as usize] ^ 1], u64::from(offset))?;
+        }
         store.sync_data()?;
         let partial = dir.join(store.journal.stage_name());
         drop(store);
