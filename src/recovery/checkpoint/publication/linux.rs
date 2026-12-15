@@ -2268,7 +2268,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_requires_the_missing_journal_before_publication() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_requires_the_missing_journal_before_publication",
+            TailRestart::MissingJournal,
+        )
+    }
+
     enum TailRestart {
+        MissingJournal,
         PermissiveStage,
         LinkedStage,
         StageCopy,
@@ -2297,6 +2306,7 @@ mod tests {
                 | TailRestart::StageCopy
                 | TailRestart::LinkedStage
                 | TailRestart::PermissiveStage
+                | TailRestart::MissingJournal
         );
         let damaged_first = matches!(
             state,
@@ -2399,6 +2409,26 @@ mod tests {
             fs::rename(destination, dir.join("other"))?;
             attempt.nonce = 94;
         }
+        if matches!(state, TailRestart::MissingJournal) {
+            let entry = dir
+                .join(".lucifer")
+                .join(format!("job-{:032x}", attempt.job));
+            let backup = entry.with_extension("saved");
+            let record = fs::read(&entry)?;
+            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
+            fs::rename(&entry, &backup)?;
+            assert!(matches!(
+                recover(attempt, 4, &[0, 1]),
+                Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+            ));
+            assert!(!entry.try_exists()?);
+            assert!(!dir.join("final").try_exists()?);
+            assert_eq!(fs::read(&backup)?, record);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == stage_id);
+            assert_eq!(fs::read(&partial)?, bytes);
+            fs::rename(backup, entry)?;
+            attempt.nonce = 94;
+        }
         if matches!(state, TailRestart::PermissiveStage) {
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             fs::set_permissions(&partial, fs::Permissions::from_mode(0o644))?;
@@ -2463,7 +2493,8 @@ mod tests {
             | TailRestart::OccupiedDestination
             | TailRestart::StageCopy
             | TailRestart::LinkedStage
-            | TailRestart::PermissiveStage => (&[0, 1], &[]),
+            | TailRestart::PermissiveStage
+            | TailRestart::MissingJournal => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
             TailRestart::Pending => (&[0], &[1]),
             TailRestart::PendingWithDamagedFirst => (&[], &[0, 1]),
