@@ -1423,6 +1423,13 @@ mod tests {
         })
     }
 
+    #[test]
+    fn changing_the_final_name_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
+        check_binding_change_on_retry("final-name", |_, retry| {
+            retry.final_name = "other-final";
+        })
+    }
+
     fn check_binding_change_on_retry(
         case: &str,
         change: impl FnOnce(&mut Binding<'static>, &mut Binding<'static>),
@@ -1457,7 +1464,8 @@ mod tests {
         ));
         assert!(correction.get().is_none());
         assert_eq!(fs::read(&partial)?, b"partmore");
-        assert!(!dir.join("final").try_exists()?);
+        assert!(!dir.join(saved.final_name).try_exists()?);
+        assert!(!dir.join(retry.final_name).try_exists()?);
 
         let receiver = recover(&saved, 92).unwrap();
         assert_eq!(correction.get().unwrap(), &[0]);
