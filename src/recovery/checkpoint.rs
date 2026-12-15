@@ -3,7 +3,7 @@ use std::io;
 
 use crate::layout::CHUNK_SIZE;
 
-const MAX_BATCH: usize = (64 * 1024 * 1024 / CHUNK_SIZE) as usize;
+pub(super) const MAX_BATCH: usize = (64 * 1024 * 1024 / CHUNK_SIZE) as usize;
 
 /// Storage operations on the locked stage and its matching journal.
 pub trait CheckpointStore {
