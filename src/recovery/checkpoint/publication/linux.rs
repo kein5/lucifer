@@ -1372,6 +1372,52 @@ mod tests {
     }
 
     #[test]
+    fn omitting_the_saved_digest_blocks_recovery_but_allows_a_correct_retry() -> io::Result<()> {
+        use crate::recovery::reconcile::BindingError;
+
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-omitted-expectation-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        drop(store);
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let omitted = fixture_binding(&manifest);
+        let saved = Binding {
+            expected: Some(*blake3::hash(b"partmore").as_bytes()),
+            ..omitted
+        };
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+        let recover = |request, nonce| {
+            LinuxStore::recover(File::open(&dir)?, request, &manifest, nonce, |file| {
+                let mut journal = load_fixture(file)?;
+                journal.saved = Some(saved);
+                journal.corrected = correction.clone();
+                Ok(journal)
+            })
+        };
+        assert!(matches!(
+            recover(&omitted, 91),
+            Err(RecoveryError::Binding(BindingError::Conflict))
+        ));
+        assert!(correction.get().is_none());
+        assert_eq!(fs::read(&partial)?, b"partmore");
+        assert!(!dir.join("final").try_exists()?);
+
+        let receiver = recover(&saved, 92).unwrap();
+        assert_eq!(correction.get().unwrap(), &[0]);
+        assert!(receiver.bitmap().missing().next().is_none());
+        drop(receiver);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn binding_conflict_precedes_stage_lookup_size_and_generation_checks() -> io::Result<()> {
         use crate::recovery::reconcile::BindingError;
         let dir = std::env::temp_dir().join(format!("lucifer-binding-{}", std::process::id()));
