@@ -34,10 +34,20 @@ pub(super) fn open(parent: &File) -> io::Result<File> {
     Ok(directory)
 }
 
+pub(super) struct DestinationLock(File);
+
+impl Drop for DestinationLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        // Unlock explicitly. Closing the file still provides a fallback.
+        let _ = self.0.unlock();
+    }
+}
+
 // The namespace scopes locks to the held parent inode. Fold ASCII aliases
 // conservatively and bound the filename even for a maximum-length component.
 // Never unlink a released lock: a concurrent opener may already hold its inode.
-pub(super) fn lock(directory: &File, destination: &std::ffi::CStr) -> io::Result<File> {
+pub(super) fn lock(directory: &File, destination: &std::ffi::CStr) -> io::Result<DestinationLock> {
     let key = blake3::hash(&destination.to_bytes().to_ascii_lowercase());
     let name = super::component(&format!("lock-{key}"))?;
     let file = match super::stage::create_private(directory, &name) {
@@ -63,13 +73,30 @@ pub(super) fn lock(directory: &File, destination: &std::ffi::CStr) -> io::Result
         Err(e) => return Err(e),
     };
     file.try_lock()?;
-    Ok(file)
+    Ok(DestinationLock(file))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn dropping_owner_releases_lock_even_with_a_duplicate_descriptor() {
+        let dir = std::env::temp_dir().join(format!("lucifer-lock-dup-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let root = File::open(&dir).unwrap();
+        let owner = lock(&root, c"final").unwrap();
+        // Model a descriptor inherited between fork and exec without a timing race.
+        let duplicate = owner.0.try_clone().unwrap();
+        let busy = lock(&root, c"final").err().unwrap().kind();
+        drop(owner);
+        let retry = lock(&root, c"final");
+        drop(duplicate);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(busy, io::ErrorKind::WouldBlock);
+        retry.unwrap();
+    }
 
     #[test]
     fn reuse_the_private_directory_without_changing_unknown_entries() {
