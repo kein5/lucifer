@@ -22,18 +22,22 @@ pub fn plan(
 ) -> Result<Vec<u8>, Error> {
     let mut file = blake3::Hasher::new();
     let mut chunks = Vec::with_capacity(layout.count() as usize);
-    let mut buffer = vec![0; layout.size().min(u64::from(CHUNK_SIZE)) as usize];
+    let mut buffer = Vec::with_capacity(layout.size().min(u64::from(CHUNK_SIZE)) as usize);
     let mut remaining = layout.size();
     while remaining > 0 {
-        let len = remaining.min(u64::from(CHUNK_SIZE)) as usize;
-        let chunk = &mut buffer[..len];
-        source.read_exact(chunk).map_err(|e| match e.kind() {
-            io::ErrorKind::UnexpectedEof => Error::SourceChanged,
-            _ => Error::Io(e),
-        })?;
-        file.update(chunk);
-        chunks.push(*blake3::hash(chunk).as_bytes());
-        remaining -= len as u64;
+        let len = remaining.min(u64::from(CHUNK_SIZE));
+        buffer.clear();
+        // Only a clean early EOF indicates shrinkage. Preserve explicit read errors.
+        let read = source
+            .take(len)
+            .read_to_end(&mut buffer)
+            .map_err(Error::Io)?;
+        if read as u64 != len {
+            return Err(Error::SourceChanged);
+        }
+        file.update(&buffer);
+        chunks.push(*blake3::hash(&buffer).as_bytes());
+        remaining -= len;
     }
 
     // A successful read of the planned prefix alone cannot detect growth.
@@ -93,7 +97,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_fragmented_reads_and_preserve_probe_errors() {
+    fn handle_fragmented_reads_and_preserve_chunk_and_probe_errors() {
         let layout = Layout::new(3).unwrap();
         let mut input = (&b"a"[..]).chain(&b"bc"[..]);
         let hash = blake3::hash(b"abc");
@@ -110,10 +114,16 @@ mod tests {
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::UnexpectedEof,
         ] {
-            let mut input = (&b"abc"[..]).chain(Failure(kind));
-            assert!(
-                matches!(plan(&mut input, layout, None), Err(Error::Io(e)) if e.kind() == kind)
-            );
+            // Fail before the first byte, mid-chunk, or during the EOF probe.
+            for prefix in [b"".as_slice(), b"a", b"abc"] {
+                let mut input = prefix.chain(Failure(kind));
+                let result = plan(&mut input, layout, None);
+                assert!(
+                    matches!(result, Err(Error::Io(e)) if e.kind() == kind),
+                    "{kind:?} after {} bytes",
+                    prefix.len()
+                );
+            }
         }
     }
 }
