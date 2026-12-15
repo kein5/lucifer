@@ -2199,11 +2199,32 @@ mod tests {
         fs::remove_dir_all(dir)
     }
 
+    #[test]
+    fn damage_to_the_reused_tail_after_first_chunk_repair_blocks_publication() -> io::Result<()> {
+        check_two_chunk_publication(
+            "reused-tail-readback",
+            &[0, 1],
+            StageChange::FlipBit(crate::layout::CHUNK_SIZE - 1),
+            &[0],
+            Some(crate::layout::CHUNK_SIZE),
+        )
+    }
+
     fn check_two_chunk_recovery(
         case: &str,
         recorded: &'static [u32],
         change: StageChange,
         reply_order: &'static [u32],
+    ) -> io::Result<()> {
+        check_two_chunk_publication(case, recorded, change, reply_order, None)
+    }
+
+    fn check_two_chunk_publication(
+        case: &str,
+        recorded: &'static [u32],
+        change: StageChange,
+        reply_order: &'static [u32],
+        damage_after_ack: Option<u32>,
     ) -> io::Result<()> {
         use crate::recovery::checkpoint::{
             SourceConfirmation,
@@ -2212,7 +2233,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("lucifer-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let (bytes, partial) = two_chunk_stage(&dir, change)?;
+        let (mut bytes, partial) = two_chunk_stage(&dir, change)?;
         let encoded = plan(
             &mut bytes.as_slice(),
             Layout::new(bytes.len() as u64).unwrap(),
@@ -2273,6 +2294,28 @@ mod tests {
             attempt,
             manifest_id: manifest.id(),
         };
+        if let Some(offset) = damage_after_ack {
+            use crate::recovery::readback;
+            use std::os::unix::fs::FileExt;
+
+            let identity = receiver.store.journal.stage_identity()?;
+            bytes[offset as usize] ^= 1;
+            File::options()
+                .write(true)
+                .open(&partial)?
+                .write_all_at(&[bytes[offset as usize]], u64::from(offset))?;
+            assert!(matches!(
+                receiver.commit(&manifest, Some(confirmed), None),
+                Err(Error::Verification(readback::Error::Digest))
+            ));
+            assert!(!receiver.store.journal.intent);
+            assert!(!receiver.store.journal.receipt);
+            drop(receiver);
+            assert!(!dir.join("final").try_exists()?);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+            assert_eq!(fs::read(partial)?, bytes);
+            return fs::remove_dir_all(dir);
+        }
         receiver.commit(&manifest, Some(confirmed), None).unwrap();
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
