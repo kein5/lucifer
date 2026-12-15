@@ -2317,7 +2317,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_respects_ascii_case_alias_locks() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_respects_ascii_case_alias_locks",
+            TailRestart::CaseAlias,
+        )
+    }
+
     enum TailRestart {
+        CaseAlias,
         IndependentDestination,
         OtherJob,
         BusyDestination,
@@ -2349,6 +2358,7 @@ mod tests {
             TailRestart::Acknowledged
                 | TailRestart::AcknowledgedWithDamagedFirst
                 | TailRestart::IndependentDestination
+                | TailRestart::CaseAlias
                 | TailRestart::OtherJob
                 | TailRestart::BusyDestination
                 | TailRestart::OccupiedDestination
@@ -2470,13 +2480,18 @@ mod tests {
         } else {
             None
         };
-        if matches!(state, TailRestart::BusyDestination | TailRestart::OtherJob) {
+        if matches!(
+            state,
+            TailRestart::BusyDestination | TailRestart::CaseAlias | TailRestart::OtherJob
+        ) {
             let entry = dir
                 .join(".lucifer")
                 .join(format!("job-{:032x}", attempt.job));
             let record = fs::read(&entry)?;
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
-            let holder = if matches!(state, TailRestart::OtherJob) {
+            let holder = if matches!(state, TailRestart::CaseAlias) {
+                create_other("FiNaL")?
+            } else if matches!(state, TailRestart::OtherJob) {
                 create_other(saved.final_name)?
             } else {
                 LinuxStore::resume(File::open(&dir)?, "final", saved.job, load_fixture)?
@@ -2622,6 +2637,7 @@ mod tests {
         let (retained, missing): (&[u32], &'static [u32]) = match state {
             TailRestart::Acknowledged
             | TailRestart::IndependentDestination
+            | TailRestart::CaseAlias
             | TailRestart::OtherJob
             | TailRestart::BusyDestination
             | TailRestart::OccupiedDestination
