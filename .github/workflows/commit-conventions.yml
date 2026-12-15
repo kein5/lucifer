@@ -21,16 +21,10 @@ jobs:
           git -c http.extraHeader="Authorization: Basic $auth" fetch --no-tags \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$BASE_SHA" "$HEAD_SHA"
           git checkout --detach "$HEAD_SHA"
-      - name: Install Cocogitto
-        env:
-          VERSION: '7.0.0'
-          SHA256: e03938ff2c4c86d71c00c0f3284dbbe95c5ca76fe34a51f33e945c23010d59bb
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl -fsSL -o cog.tar.gz \
-            "https://github.com/cocogitto/cocogitto/releases/download/$VERSION/cocogitto-$VERSION-x86_64-unknown-linux-musl.tar.gz"
-          echo "$SHA256  cog.tar.gz" | sha256sum --check -
-          tar -xzf cog.tar.gz x86_64-unknown-linux-musl/cog
-          echo "$RUNNER_TEMP/x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          version: 2026.11.14
+          install_args: cocogitto
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
       - name: Check PR commits
         run: cog check --ignore-merge-commits "$BASE_SHA..$HEAD_SHA"

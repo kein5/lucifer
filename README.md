@@ -16,7 +16,7 @@
 
 <p align="center">
   <img alt="Status: design stage" src="https://img.shields.io/badge/status-design%20stage-A63F1D">
-  <a href="#development"><img alt="Rust 1.97.1" src="https://img.shields.io/badge/Rust-1.97.1-221618"></a>
+  <a href="#development"><img alt="Rust toolchain" src="https://img.shields.io/badge/Rust-mise-221618"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-504043"></a>
 </p>
 
@@ -50,16 +50,19 @@ after a lost reply, filesystem limits and the acceptance tests.
 
 ## Development
 
-With Rust 1.97.1, rustfmt, Clippy and cargo-deny 0.20.2, run the CI checks locally.
+With [mise](https://mise.jdx.dev/) activated in your shell, install the tools pinned in
+[`mise.toml`](mise.toml) and run the CI checks locally.
 
 ```sh
+mise trust
+mise install
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo deny --locked check
 ```
 
-Use Conventional Commits. CI checks the PR range with Cocogitto 7.0.0.
+Use Conventional Commits. CI checks the PR range with Cocogitto.
 
 ## License
 
