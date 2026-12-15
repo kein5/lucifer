@@ -3073,7 +3073,16 @@ mod tests {
 
     #[test]
     fn conflict_retry_preserves_both_conflicts_and_the_repaired_stage() -> io::Result<()> {
-        check_publication_after_parent_reuse(ParentReuse::SecondConflict)
+        check_publication_after_parent_reuse(ParentReuse::SecondConflict {
+            damage_after_block: false,
+        })
+    }
+
+    #[test]
+    fn blocked_retry_rehashes_and_resends_a_damaged_repair() -> io::Result<()> {
+        check_publication_after_parent_reuse(ParentReuse::SecondConflict {
+            damage_after_block: true,
+        })
     }
 
     #[derive(Debug)]
@@ -3081,7 +3090,7 @@ mod tests {
         Available,
         Conflict,
         ConflictWithDamage,
-        SecondConflict,
+        SecondConflict { damage_after_block: bool },
         CorruptRepair,
         RepairSyncFailure,
         SurvivingRepair,
@@ -3197,14 +3206,29 @@ mod tests {
         Ok(receiver)
     }
 
+    fn resend_parent_chunk(
+        receiver: &mut Coordinator<LinuxStore<Log>>,
+        manifest: &Manifest<'_>,
+        confirmation: crate::recovery::checkpoint::SourceConfirmation,
+    ) -> io::Result<()> {
+        assert!(receiver.bitmap().missing().eq([0]));
+        let mut batch = receiver.batch(manifest).unwrap();
+        let request = batch.request(confirmation.attempt, 0).unwrap();
+        batch.receive(request, b"partmore").unwrap();
+        let ack = batch.finish()?;
+        assert!(ack.requests().eq([request]));
+        assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+        Ok(())
+    }
+
     fn retry_second_conflict(
         mut receiver: Coordinator<LinuxStore<Log>>,
         manifest: &Manifest<'_>,
         moved: &std::path::Path,
         path: &std::path::Path,
         identity: StageIdentity,
-        current: crate::recovery::checkpoint::SourceConfirmation,
-        retry: crate::recovery::checkpoint::SourceConfirmation,
+        [current, retry]: [crate::recovery::checkpoint::SourceConfirmation; 2],
+        damage_after_block: bool,
     ) -> io::Result<Coordinator<LinuxStore<Log>>> {
         use crate::recovery::readback;
 
@@ -3248,11 +3272,29 @@ mod tests {
         assert!(StageIdentity::from(&fs::metadata(&destination)?) == second_id);
         assert_eq!(fs::read(&destination)?, b"old");
 
+        if damage_after_block {
+            fs::write(&partial, b"PARTmore")?;
+        }
         fs::rename(&destination, &second)?;
 
         receiver = recover_parent_fixture(moved, manifest, retry.attempt.nonce, acknowledged, &[0])
             .unwrap();
-        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0]);
+        let retained = receiver.store.journal.corrected.get().unwrap();
+        if damage_after_block {
+            assert!(retained.is_empty());
+            assert!(matches!(
+                receiver.commit(manifest, Some(retry), None),
+                Err(Error::Verification(readback::Error::Incomplete))
+            ));
+            assert!(!receiver.store.journal.intent);
+            assert!(!receiver.store.journal.receipt);
+            assert!(!destination.try_exists()?);
+            assert_eq!(fs::read(&partial)?, b"PARTmore");
+            resend_parent_chunk(&mut receiver, manifest, retry)?;
+            check_stage()?;
+        } else {
+            assert_eq!(retained, &[0]);
+        }
         assert!(receiver.bitmap().missing().next().is_none());
         assert!(matches!(
             receiver.commit(manifest, Some(current), None),
@@ -3274,7 +3316,6 @@ mod tests {
         };
 
         let conflict = !matches!(case, ParentReuse::Available);
-        let second_conflict = matches!(case, ParentReuse::SecondConflict);
         let reusable = matches!(case, ParentReuse::SurvivingRepair);
         let damaged = !matches!(case, ParentReuse::Available | ParentReuse::Conflict);
         let dir = std::env::temp_dir().join(format!(
@@ -3343,7 +3384,7 @@ mod tests {
 
                 if !matches!(
                     case,
-                    ParentReuse::ConflictWithDamage | ParentReuse::SecondConflict
+                    ParentReuse::ConflictWithDamage | ParentReuse::SecondConflict { .. }
                 ) {
                     let retry = confirm(11);
                     receiver = recover_after_failed_repair(
@@ -3352,13 +3393,7 @@ mod tests {
                     current = retry;
                 }
                 if !reusable {
-                    assert!(receiver.bitmap().missing().eq([0]));
-                    let mut batch = receiver.batch(&manifest).unwrap();
-                    let request = batch.request(current.attempt, 0).unwrap();
-                    batch.receive(request, b"partmore").unwrap();
-                    let ack = batch.finish()?;
-                    assert!(ack.requests().eq([request]));
-                    assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+                    resend_parent_chunk(&mut receiver, &manifest, current)?;
                 }
             }
             assert!(receiver.bitmap().missing().next().is_none());
@@ -3374,15 +3409,15 @@ mod tests {
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, b"partmore");
 
-            if second_conflict {
+            if let ParentReuse::SecondConflict { damage_after_block } = case {
                 receiver = retry_second_conflict(
                     receiver,
                     &manifest,
                     &moved,
                     &path,
                     identity,
-                    current,
-                    confirm(12),
+                    [current, confirm(12)],
+                    damage_after_block,
                 )?;
             } else {
                 receiver.commit(&manifest, Some(current), None).unwrap();
@@ -3395,7 +3430,10 @@ mod tests {
         };
         assert_eq!(
             receiver.store.journal.appended.is_some(),
-            damaged && !reusable && !second_conflict
+            match case {
+                ParentReuse::SecondConflict { damage_after_block } => damage_after_block,
+                _ => damaged && !reusable,
+            }
         );
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
