@@ -1,3 +1,5 @@
+pub mod reconcile;
+
 pub mod checkpoint;
 pub mod readback;
 
