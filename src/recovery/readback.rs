@@ -1,0 +1,145 @@
+use crate::manifest::{Digest, Manifest};
+use std::io::{self, Read, Seek};
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Size,
+    Digest,
+    Expectation,
+}
+
+/// Sync and verify the locked, identity-checked stage after all writers close.
+/// The coordinator still owns source confirmation, intent and publication.
+pub fn verify_stage(
+    stage: &mut std::fs::File,
+    manifest: &Manifest<'_>,
+    expected: Option<&Digest>,
+) -> Result<Digest, Error> {
+    stage.sync_all().map_err(Error::Io)?;
+    readback(stage, manifest, expected)
+}
+
+fn readback(
+    stage: &mut (impl Read + Seek),
+    manifest: &Manifest<'_>,
+    expected: Option<&Digest>,
+) -> Result<Digest, Error> {
+    stage.rewind().map_err(Error::Io)?;
+    let size = manifest.layout().size();
+    let mut hash = blake3::Hasher::new();
+    // Layout limits size to 1 TiB. One extra byte detects a stale suffix
+    // without reading an arbitrarily large oversized stage.
+    hash.update_reader(stage.take(size + 1))
+        .map_err(Error::Io)?;
+    if hash.count() != size {
+        return Err(Error::Size);
+    }
+    let digest = *hash.finalize().as_bytes();
+    if &digest != manifest.file_digest() {
+        return Err(Error::Digest);
+    }
+    if expected.is_some_and(|value| value != &digest) {
+        return Err(Error::Expectation);
+    }
+    Ok(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{layout::Layout, plan::plan};
+    use std::io::Cursor;
+
+    fn fixture(mut bytes: &[u8]) -> Vec<u8> {
+        let layout = Layout::new(bytes.len() as u64).unwrap();
+        plan(&mut bytes, layout, None).unwrap()
+    }
+
+    #[test]
+    fn check_the_last_byte_across_chunk_boundaries() {
+        let mut bytes = vec![3; 4_194_305];
+        let encoded = fixture(&bytes);
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        bytes[4_194_304] ^= 1;
+        assert!(matches!(
+            readback(&mut Cursor::new(bytes), &manifest, None),
+            Err(Error::Digest)
+        ));
+    }
+
+    #[test]
+    fn preserve_read_errors_during_the_eof_probe() {
+        struct Broken;
+        impl Seek for Broken {
+            fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        let encoded = fixture(b"");
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        assert!(
+            matches!(readback(&mut Broken, &manifest, None), Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+    }
+
+    #[test]
+    fn reject_damage_truncation_growth_and_wrong_expectation() {
+        let encoded = fixture(b"abc");
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        for bytes in [b"ab".as_slice(), b"abcd"] {
+            assert!(matches!(
+                readback(&mut Cursor::new(bytes), &manifest, None),
+                Err(Error::Size)
+            ));
+        }
+        assert!(matches!(
+            readback(&mut Cursor::new(b"axc"), &manifest, None),
+            Err(Error::Digest)
+        ));
+        assert!(matches!(
+            readback(&mut Cursor::new(b"abc"), &manifest, Some(&[0; 32])),
+            Err(Error::Expectation)
+        ));
+    }
+
+    #[test]
+    fn reread_from_zero_even_at_eof() {
+        for data in [b"".as_slice(), b"abc"] {
+            let encoded = fixture(data);
+            let manifest = Manifest::parse(&encoded, None).unwrap();
+            let mut stage = Cursor::new(data);
+            stage.set_position(data.len() as u64);
+            let digest = blake3::hash(data);
+            assert_eq!(
+                readback(&mut stage, &manifest, Some(digest.as_bytes())).unwrap(),
+                *digest.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn real_stage_is_preserved_after_a_failed_readback() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("lucifer-readback-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let encoded = fixture(b"abc");
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        file.write_all(b"abc").unwrap();
+        let good = verify_stage(&mut file, &manifest, None);
+        file.rewind().unwrap();
+        file.write_all(b"x").unwrap();
+        let damaged = verify_stage(&mut file, &manifest, None);
+        drop(file);
+        let remaining = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(good.unwrap(), *manifest.file_digest());
+        assert!(matches!(damaged, Err(Error::Digest)));
+        assert_eq!(remaining, b"xbc");
+    }
+}
