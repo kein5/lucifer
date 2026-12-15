@@ -3088,6 +3088,20 @@ mod tests {
         DamagedAfterSyncFailure,
     }
 
+    fn replay_parent_log(
+        file: File,
+        saved: Binding<'static>,
+        generation: u64,
+        recorded: &'static [u32],
+    ) -> io::Result<Log> {
+        Ok(Log {
+            saved: Some(saved),
+            replayed: generation,
+            recorded: Some(recorded),
+            ..load_fixture(file)?
+        })
+    }
+
     fn recover_parent_fixture(
         parent: &std::path::Path,
         manifest: &Manifest<'_>,
@@ -3097,11 +3111,7 @@ mod tests {
     ) -> Result<Coordinator<LinuxStore<Log>>, RecoveryError> {
         let saved = fixture_binding(manifest);
         LinuxStore::recover(File::open(parent)?, &saved, manifest, nonce, |file| {
-            let mut journal = load_fixture(file)?;
-            journal.saved = Some(saved);
-            journal.replayed = generation;
-            journal.recorded = Some(recorded);
-            Ok(journal)
+            replay_parent_log(file, saved, generation, recorded)
         })
     }
 
@@ -3225,10 +3235,7 @@ mod tests {
         // A retry while the second conflict remains must not advance the journal.
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let blocked = LinuxStore::recover(File::open(moved)?, &saved, manifest, 11, |file| {
-            let mut journal = load_fixture(file)?;
-            journal.saved = Some(saved);
-            journal.replayed = acknowledged;
-            journal.recorded = Some(&[0]);
+            let mut journal = replay_parent_log(file, saved, acknowledged, &[0])?;
             journal.corrected = correction.clone();
             Ok(journal)
         });
@@ -3245,6 +3252,7 @@ mod tests {
 
         receiver = recover_parent_fixture(moved, manifest, retry.attempt.nonce, acknowledged, &[0])
             .unwrap();
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0]);
         assert!(receiver.bitmap().missing().next().is_none());
         assert!(matches!(
             receiver.commit(manifest, Some(current), None),
