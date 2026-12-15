@@ -3082,25 +3082,114 @@ mod tests {
         DamagedAfterSyncFailure,
     }
 
+    fn recover_parent_fixture(
+        parent: &std::path::Path,
+        manifest: &Manifest<'_>,
+        nonce: u128,
+        generation: u64,
+        recorded: &'static [u32],
+    ) -> Result<Coordinator<LinuxStore<Log>>, RecoveryError> {
+        let saved = fixture_binding(manifest);
+        LinuxStore::recover(File::open(parent)?, &saved, manifest, nonce, |file| {
+            let mut journal = load_fixture(file)?;
+            journal.saved = Some(saved);
+            journal.replayed = generation;
+            journal.recorded = Some(recorded);
+            Ok(journal)
+        })
+    }
+
+    fn recover_after_failed_repair(
+        case: &ParentReuse,
+        mut receiver: Coordinator<LinuxStore<Log>>,
+        manifest: &Manifest<'_>,
+        moved: &std::path::Path,
+        path: &std::path::Path,
+        failed_confirmation: crate::recovery::checkpoint::SourceConfirmation,
+        current: crate::recovery::checkpoint::SourceConfirmation,
+    ) -> io::Result<Coordinator<LinuxStore<Log>>> {
+        use crate::recovery::{checkpoint::batch, readback};
+
+        let partial = moved.join(receiver.store.journal.stage_name());
+        let damaged_again = matches!(case, ParentReuse::DamagedAfterSyncFailure);
+        let survived = damaged_again || matches!(case, ParentReuse::SurvivingRepair);
+        let fail_sync = survived || matches!(case, ParentReuse::RepairSyncFailure);
+        let corrected = receiver.generation.unwrap();
+        assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+        // Only fail the repair checkpoint, after the correction was synced.
+        receiver.store.journal.fail_sync = fail_sync;
+        let mut batch = receiver.batch(manifest).unwrap();
+        let request = batch.request(failed_confirmation.attempt, 0).unwrap();
+        if fail_sync {
+            batch.receive(request, b"partmore").unwrap();
+            assert!(matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::StorageFull));
+            assert_eq!(receiver.store.journal.appended, Some(corrected + 1));
+            assert_eq!(fs::read(&partial)?, b"partmore");
+        } else {
+            assert!(matches!(
+                batch.receive(request, b"wrong123"),
+                Err(batch::Error::Digest)
+            ));
+            assert!(batch.finish().is_err());
+            assert!(receiver.store.journal.appended.is_none());
+            assert_eq!(fs::read(&partial)?, b"partMORE");
+        }
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert!(matches!(
+            receiver.commit(manifest, Some(failed_confirmation), None),
+            Err(Error::Verification(readback::Error::Inactive))
+        ));
+        assert!(!receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        assert!(!moved.join("final").try_exists()?);
+        assert!(fs::read_dir(path)?.next().is_none());
+        drop(receiver);
+
+        // A failed sync leaves persistence uncertain. Replay only complete records.
+        let (generation, recorded): (_, &'static [u32]) = if survived {
+            (corrected + 1, &[0])
+        } else {
+            (corrected, &[])
+        };
+        if damaged_again {
+            fs::write(&partial, b"PARTmore")?;
+        }
+        let mut receiver =
+            recover_parent_fixture(moved, manifest, current.attempt.nonce, generation, recorded)
+                .unwrap();
+        let retained = receiver.store.journal.corrected.get().unwrap();
+        if damaged_again {
+            assert!(retained.is_empty());
+            assert!(matches!(
+                receiver.commit(manifest, Some(current), None),
+                Err(Error::Verification(readback::Error::Incomplete))
+            ));
+            assert_eq!(fs::read(&partial)?, b"PARTmore");
+            assert!(fs::read_dir(path)?.next().is_none());
+        } else {
+            assert_eq!(retained, recorded);
+        }
+        if survived {
+            assert!(matches!(
+                receiver.commit(manifest, Some(failed_confirmation), None),
+                Err(Error::Verification(readback::Error::Unconfirmed))
+            ));
+            assert!(!receiver.store.journal.intent);
+            assert!(!receiver.store.journal.receipt);
+            assert!(!moved.join("final").try_exists()?);
+        }
+        Ok(receiver)
+    }
+
     fn check_publication_after_parent_reuse(case: ParentReuse) -> io::Result<()> {
         use crate::recovery::{
-            checkpoint::{
-                SourceConfirmation,
-                batch::{self, Attempt},
-            },
+            checkpoint::{SourceConfirmation, batch::Attempt},
             readback,
         };
 
         let conflict = !matches!(case, ParentReuse::Available);
         let reusable = matches!(case, ParentReuse::SurvivingRepair);
-        let damaged_again = matches!(case, ParentReuse::DamagedAfterSyncFailure);
-        let survived = reusable || damaged_again;
-        let fail_sync = survived || matches!(case, ParentReuse::RepairSyncFailure);
-        let damaged = fail_sync
-            || matches!(
-                case,
-                ParentReuse::ConflictWithDamage | ParentReuse::CorruptRepair
-            );
+        let damaged = !matches!(case, ParentReuse::Available | ParentReuse::Conflict);
         let dir = std::env::temp_dir().join(format!(
             "lucifer-publish-parent-{case:?}-{}",
             std::process::id()
@@ -3117,15 +3206,6 @@ mod tests {
         let manifest = Manifest::parse(&encoded, None).unwrap();
         drop(store);
         let saved = fixture_binding(&manifest);
-        let recover = |parent: &std::path::Path, nonce, generation, recorded: &'static [u32]| {
-            LinuxStore::recover(File::open(parent)?, &saved, &manifest, nonce, |file| {
-                let mut journal = load_fixture(file)?;
-                journal.saved = Some(saved);
-                journal.replayed = generation;
-                journal.recorded = Some(recorded);
-                Ok(journal)
-            })
-        };
         let confirm = |nonce| SourceConfirmation {
             attempt: Attempt {
                 job: saved.job,
@@ -3133,7 +3213,7 @@ mod tests {
             },
             manifest_id: manifest.id(),
         };
-        let mut receiver = recover(&path, 9, 1, &[0]).unwrap();
+        let mut receiver = recover_parent_fixture(&path, &manifest, 9, 1, &[0]).unwrap();
 
         fs::rename(&path, &moved)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -3159,7 +3239,9 @@ mod tests {
                 fs::write(&partial, b"partMORE")?;
             }
             let mut current = confirm(10);
-            receiver = recover(&moved, current.attempt.nonce, generation, &[0]).unwrap();
+            receiver =
+                recover_parent_fixture(&moved, &manifest, current.attempt.nonce, generation, &[0])
+                    .unwrap();
             if damaged {
                 assert!(receiver.bitmap().missing().eq([0]));
                 assert!(matches!(
@@ -3172,74 +3254,12 @@ mod tests {
                 assert!(fs::read_dir(&path)?.next().is_none());
                 assert_eq!(fs::read(&partial)?, b"partMORE");
 
-                if fail_sync || matches!(case, ParentReuse::CorruptRepair) {
-                    let corrected = receiver.generation.unwrap();
-                    assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
-                    // Only fail the repair checkpoint, after the correction was synced.
-                    receiver.store.journal.fail_sync = fail_sync;
-                    let mut batch = receiver.batch(&manifest).unwrap();
-                    let request = batch.request(current.attempt, 0).unwrap();
-                    if fail_sync {
-                        batch.receive(request, b"partmore").unwrap();
-                        assert!(
-                            matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::StorageFull)
-                        );
-                        assert_eq!(receiver.store.journal.appended, Some(corrected + 1));
-                        assert_eq!(fs::read(&partial)?, b"partmore");
-                    } else {
-                        assert!(matches!(
-                            batch.receive(request, b"wrong123"),
-                            Err(batch::Error::Digest)
-                        ));
-                        assert!(batch.finish().is_err());
-                        assert!(receiver.store.journal.appended.is_none());
-                        assert_eq!(fs::read(&partial)?, b"partMORE");
-                    }
-                    assert!(receiver.bitmap().missing().eq([0]));
-                    assert!(matches!(
-                        receiver.commit(&manifest, Some(current), None),
-                        Err(Error::Verification(readback::Error::Inactive))
-                    ));
-                    assert!(!receiver.store.journal.intent);
-                    assert!(!receiver.store.journal.receipt);
-                    assert!(!moved.join("final").try_exists()?);
-                    assert!(fs::read_dir(&path)?.next().is_none());
-                    drop(receiver);
-
-                    // A failed sync leaves persistence uncertain. Replay only complete records.
-                    let (generation, recorded): (_, &'static [u32]) = if survived {
-                        (corrected + 1, &[0])
-                    } else {
-                        (corrected, &[])
-                    };
-                    if damaged_again {
-                        fs::write(&partial, b"PARTmore")?;
-                    }
-                    let failed_confirmation = current;
-                    current = confirm(11);
-                    receiver =
-                        recover(&moved, current.attempt.nonce, generation, recorded).unwrap();
-                    let retained = receiver.store.journal.corrected.get().unwrap();
-                    if damaged_again {
-                        assert!(retained.is_empty());
-                        assert!(matches!(
-                            receiver.commit(&manifest, Some(current), None),
-                            Err(Error::Verification(readback::Error::Incomplete))
-                        ));
-                        assert_eq!(fs::read(&partial)?, b"PARTmore");
-                        assert!(fs::read_dir(&path)?.next().is_none());
-                    } else {
-                        assert_eq!(retained, recorded);
-                    }
-                    if survived {
-                        assert!(matches!(
-                            receiver.commit(&manifest, Some(failed_confirmation), None),
-                            Err(Error::Verification(readback::Error::Unconfirmed))
-                        ));
-                        assert!(!receiver.store.journal.intent);
-                        assert!(!receiver.store.journal.receipt);
-                        assert!(!moved.join("final").try_exists()?);
-                    }
+                if !matches!(case, ParentReuse::ConflictWithDamage) {
+                    let retry = confirm(11);
+                    receiver = recover_after_failed_repair(
+                        &case, receiver, &manifest, &moved, &path, current, retry,
+                    )?;
+                    current = retry;
                 }
                 if !reusable {
                     assert!(receiver.bitmap().missing().eq([0]));
