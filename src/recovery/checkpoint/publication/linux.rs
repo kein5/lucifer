@@ -52,7 +52,7 @@ fn component(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
 
-impl<J> LinuxStore<J> {
+impl<J: Journal> LinuxStore<J> {
     /// Requires a validated local filesystem and exclusive control of the
     /// private parent through receipt sync. Supply the authenticated job's journal.
     pub fn new(
@@ -61,10 +61,7 @@ impl<J> LinuxStore<J> {
         partial: &str,
         destination: &str,
         journal: J,
-    ) -> io::Result<Self>
-    where
-        J: Journal,
-    {
+    ) -> io::Result<Self> {
         if partial == destination || !parent.metadata()?.is_dir() || !stage.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -72,6 +69,17 @@ impl<J> LinuxStore<J> {
         let destination = stage::destination_name(destination)?;
         let namespace = namespace::open(&parent)?;
         let lock = namespace::lock(&namespace, &destination)?;
+        Self::from_locked_stage(parent, stage, partial, destination, journal, lock)
+    }
+
+    fn from_locked_stage(
+        parent: File,
+        stage: File,
+        partial: CString,
+        destination: CString,
+        journal: J,
+        lock: namespace::DestinationLock,
+    ) -> io::Result<Self> {
         let store = Self {
             parent,
             stage,
@@ -84,10 +92,7 @@ impl<J> LinuxStore<J> {
         Ok(store)
     }
 
-    fn check_recorded_stage(&self) -> io::Result<()>
-    where
-        J: Journal,
-    {
+    fn check_recorded_stage(&self) -> io::Result<()> {
         let recorded = self.journal.stage_identity()?;
         if self.check_stage()? != recorded {
             return Err(io::ErrorKind::InvalidData.into());
@@ -184,10 +189,19 @@ mod tests {
     };
 
     #[derive(Default)]
-    struct Log {
+    pub(super) struct Log {
         receipt: bool,
         identity: Option<StageIdentity>,
     }
+    impl Log {
+        pub(super) fn recorded(file: &File) -> io::Result<Self> {
+            Ok(Self {
+                identity: Some(StageIdentity::from(&file.metadata()?)),
+                ..Self::default()
+            })
+        }
+    }
+
     impl Journal for Log {
         fn stage_identity(&self) -> io::Result<StageIdentity> {
             self.identity.ok_or(io::ErrorKind::UnexpectedEof.into())
@@ -220,6 +234,49 @@ mod tests {
         ] {
             assert!(component(name).is_err());
         }
+    }
+
+    #[test]
+    fn creation_preserves_the_stage_when_initial_evidence_is_wrong_or_missing() {
+        let dir = std::env::temp_dir().join(format!("lucifer-initial-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut errors = Vec::new();
+        for missing in [false, true] {
+            let mut created = None;
+            let result = LinuxStore::create(
+                File::open(&dir).unwrap(),
+                "final",
+                Layout::new(1).unwrap(),
+                4096,
+                |_, name, file| {
+                    let identity = StageIdentity::from(&file.metadata()?);
+                    created = Some((dir.join(name), identity));
+                    let mut log = Log::default();
+                    if !missing {
+                        log.identity = Some(StageIdentity {
+                            inode: identity.inode ^ 1,
+                            ..identity
+                        });
+                    }
+                    Ok(log)
+                },
+            );
+            errors.push(result.err().map(|e| e.kind()));
+            let (path, identity) = created.unwrap();
+            let meta = fs::metadata(path).unwrap();
+            assert!(StageIdentity::from(&meta) == identity);
+            assert_eq!(meta.mode() & 0o7777, 0o600);
+            assert_eq!(meta.len(), 0);
+            assert!(!dir.join("final").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            errors,
+            [
+                Some(io::ErrorKind::InvalidData),
+                Some(io::ErrorKind::UnexpectedEof)
+            ]
+        );
     }
 
     const PARTIAL: &str = ".lucifer-partial-0123456789abcdef0123456789abcdef";

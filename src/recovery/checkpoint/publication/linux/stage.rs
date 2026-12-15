@@ -1,4 +1,4 @@
-use super::{LinuxStore, component};
+use super::{Journal, LinuxStore, component};
 use crate::layout::Layout;
 use std::{
     fs::File,
@@ -90,7 +90,7 @@ pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
     component(name)
 }
 
-impl<J> LinuxStore<J> {
+impl<J: Journal> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
     /// Supply the manifest layout and estimated additional metadata bytes.
     /// This checks current filesystem space only. Later writes can still fail.
@@ -112,19 +112,13 @@ impl<J> LinuxStore<J> {
         stage.sync_all()?;
         parent.sync_all()?;
         let journal = initialize(&namespace, &name, &stage)?;
-        Ok(Self {
-            parent,
-            stage,
-            partial: component(&name)?,
-            destination,
-            journal,
-            _lock: lock,
-        })
+        Self::from_locked_stage(parent, stage, component(&name)?, destination, journal, lock)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Log;
     use super::*;
     use std::{
         fs,
@@ -145,7 +139,7 @@ mod tests {
             u64::MAX,
             |_, _, _| {
                 initialized = true;
-                Ok(())
+                Ok(Log::default())
             },
         );
         let entries = fs::read_dir(&dir).unwrap().count();
@@ -156,11 +150,11 @@ mod tests {
         assert_eq!(entries, 2); // prior work and the private lock namespace
     }
 
-    fn create_small<J>(
+    fn create_small(
         parent: File,
         name: &str,
-        initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
-    ) -> io::Result<LinuxStore<J>> {
+        initialize: impl FnOnce(&File, &str, &File) -> io::Result<Log>,
+    ) -> io::Result<LinuxStore<Log>> {
         LinuxStore::create(parent, name, Layout::new(1).unwrap(), 4096, initialize)
     }
 
@@ -171,7 +165,9 @@ mod tests {
         let root = File::open(&dir).unwrap();
         let state = dir.join(".lucifer");
         let rejected = || {
-            let result = create_small::<()>(root.try_clone().unwrap(), "final", |_, _, _| Ok(()));
+            let result = create_small(root.try_clone().unwrap(), "final", |_, _, file| {
+                Log::recorded(file)
+            });
             assert!(result.is_err());
             assert!(!fs::read_dir(&dir).unwrap().any(|e| {
                 e.unwrap()
@@ -207,18 +203,17 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = File::open(&dir).unwrap();
         for name in ["../final", "sub/file", ".LUCIFER", ".Lucifer-Partial-123"] {
-            assert!(
-                create_small::<()>(root.try_clone().unwrap(), name, |_, _, _| panic!()).is_err()
-            );
+            assert!(create_small(root.try_clone().unwrap(), name, |_, _, _| panic!()).is_err());
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let mut recorded_name = String::new();
         let store = create_small(root, "final", |_, name, file| {
-            Ok((name.to_owned(), file.metadata()?.ino()))
+            recorded_name = name.to_owned();
+            Log::recorded(file)
         })
         .unwrap();
-        store.check_stage().unwrap();
-        assert_eq!(store.partial.to_bytes(), store.journal.0.as_bytes());
-        assert_eq!(store.stage.metadata().unwrap().ino(), store.journal.1);
+        assert_eq!(store.partial.to_bytes(), recorded_name.as_bytes());
+        assert!(store.check_stage().unwrap() == store.journal.stage_identity().unwrap());
         assert!(!dir.join("final").exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -253,7 +248,7 @@ mod tests {
         let root = File::open(&dir).unwrap();
         let mut names = Vec::new();
         for _ in 0..2 {
-            let result = create_small::<()>(root.try_clone().unwrap(), "final", |_, name, file| {
+            let result = create_small(root.try_clone().unwrap(), "final", |_, name, file| {
                 let meta = file.metadata()?;
                 assert_eq!(meta.mode() & 0o7777, 0o600);
                 assert_eq!(meta.nlink(), 1);
@@ -273,13 +268,19 @@ mod tests {
     fn destination_lock_precedes_staging_and_survives_initialization() {
         const CHILD: &str = "LUCIFER_TEST_LOCK_PARENT";
         if let Some(path) = std::env::var_os(CHILD) {
-            let result = create_small(File::open(path).unwrap(), "FINAL", |_, _, _| Ok(()));
+            let result = create_small(File::open(path).unwrap(), "FINAL", |_, _, file| {
+                Log::recorded(file)
+            });
             assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
             return;
         }
         let dir = std::env::temp_dir().join(format!("lucifer-lock-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let create = |name: &str| create_small(File::open(&dir).unwrap(), name, |_, _, _| Ok(()));
+        let create = |name: &str| {
+            create_small(File::open(&dir).unwrap(), name, |_, _, file| {
+                Log::recorded(file)
+            })
+        };
         let first = create("final").unwrap();
         let blocked = matches!(create("final"), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
