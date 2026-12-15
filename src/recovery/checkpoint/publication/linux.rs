@@ -25,6 +25,8 @@ pub struct LinuxStore<J> {
     partial: CString,
     destination: CString,
     journal: J,
+    // Drop last, after the journal and stage handles.
+    _lock: File,
 }
 
 fn component(name: &str) -> io::Result<CString> {
@@ -44,16 +46,20 @@ impl<J> LinuxStore<J> {
         destination: &str,
         journal: J,
     ) -> io::Result<Self> {
-        namespace::validate(&parent)?;
         if partial == destination || !parent.metadata()?.is_dir() || !stage.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let partial = component(partial)?;
+        let destination = stage::destination_name(destination)?;
+        let namespace = namespace::open(&parent)?;
+        let lock = namespace::lock(&namespace, &destination)?;
         Ok(Self {
             parent,
             stage,
-            partial: component(partial)?,
-            destination: component(destination)?,
+            partial,
+            destination,
             journal,
+            _lock: lock,
         })
     }
 
@@ -204,19 +210,18 @@ mod tests {
             file.write_all(b"new").unwrap();
             let inode = file.metadata().unwrap().ino();
             let map = recover(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
-            // O_PATH supports relative rename but cannot be synced.
-            use std::os::unix::fs::OpenOptionsExt;
-            let flags = if case == "sync_error" {
-                libc::O_PATH
-            } else {
-                0
-            };
-            let parent = File::options()
-                .read(true)
-                .custom_flags(flags)
-                .open(&dir)
-                .unwrap();
-            let store = LinuxStore::new(parent, file, "partial", "final", Log::default()).unwrap();
+            let parent = File::open(&dir).unwrap();
+            let mut store =
+                LinuxStore::new(parent, file, "partial", "final", Log::default()).unwrap();
+            if case == "sync_error" {
+                // Inject the sync failure after namespace setup. O_PATH permits rename.
+                use std::os::unix::fs::OpenOptionsExt;
+                store.parent = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_PATH)
+                    .open(&dir)
+                    .unwrap();
+            }
             match case {
                 "existing" => fs::write(&dest, b"old").unwrap(),
                 "link" => symlink("missing", &dest).unwrap(),

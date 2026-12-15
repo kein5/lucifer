@@ -34,6 +34,38 @@ pub(super) fn open(parent: &File) -> io::Result<File> {
     Ok(directory)
 }
 
+// The namespace scopes locks to the held parent inode. Fold ASCII aliases
+// conservatively and bound the filename even for a maximum-length component.
+// Never unlink a released lock: a concurrent opener may already hold its inode.
+pub(super) fn lock(directory: &File, destination: &std::ffi::CStr) -> io::Result<File> {
+    let key = blake3::hash(&destination.to_bytes().to_ascii_lowercase());
+    let name = super::component(&format!("lock-{key}"))?;
+    let file = match super::stage::create_private(directory, &name) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let entry = lookup(directory, &name, libc::O_PATH)?.metadata()?;
+            // Inspect before opening for I/O, including for FIFOs and devices.
+            if !entry.is_file()
+                || entry.nlink() != 1
+                || entry.len() != 0
+                || entry.mode() & 0o7777 != 0o600
+                || entry.uid() != directory.metadata()?.uid()
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let file = lookup(directory, &name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            let opened = file.metadata()?;
+            if opened.ino() != entry.ino() || opened.dev() != entry.dev() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            file
+        }
+        Err(e) => return Err(e),
+    };
+    file.try_lock()?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +84,26 @@ mod tests {
         let second = open(&parent).unwrap().metadata().unwrap();
         assert_eq!(first.ino(), second.ino());
         assert_eq!(fs::read(unknown).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_collisions_preserve_links_and_unknown_data() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("lucifer-lock-entry-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let root = File::open(&dir).unwrap();
+        drop(lock(&root, c"final").unwrap());
+        let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        fs::write(&path, b"keep").unwrap();
+        assert!(lock(&root, c"final").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::rename(&path, dir.join("target")).unwrap();
+        symlink("target", &path).unwrap();
+        assert!(lock(&root, c"final").is_err());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
     }
 }
