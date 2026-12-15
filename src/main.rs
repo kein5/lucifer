@@ -2,19 +2,87 @@ use std::{env, ffi::OsStr, process::ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [command, source, destination] = args.as_slice() {
-        let valid = match command.to_str() {
-            Some("push") => local(source) && remote(destination),
-            Some("pull") => remote(source) && local(destination),
-            _ => false,
-        };
-        if valid {
-            eprintln!("xfer: unpublished: file transfer is unavailable in this build");
-            return ExitCode::from(8);
+    if parse(&args).is_some() {
+        eprintln!("xfer: unpublished: file transfer is unavailable in this build");
+        return ExitCode::from(8);
+    }
+    eprintln!(
+        "xfer: unpublished: usage: xfer push [OPTIONS] LOCAL HOST:FILE | xfer pull [OPTIONS] HOST:FILE LOCAL\nOPTIONS: --dry-run --transport auto|ssh|quic --hash blake3:HEX"
+    );
+    ExitCode::from(2)
+}
+
+#[derive(Debug, PartialEq)]
+enum Transport {
+    Auto,
+    Ssh,
+    Quic,
+}
+
+#[derive(Debug, PartialEq)]
+struct Options {
+    dry_run: bool,
+    transport: Transport,
+    expected: Option<[u8; 32]>,
+}
+
+fn parse(args: &[std::ffi::OsString]) -> Option<Options> {
+    let (command, mut rest) = args.split_first()?;
+    let mut dry_run = false;
+    let mut transport = None;
+    let mut expected = None;
+    while rest.len() > 2 {
+        let (flag, tail) = rest.split_first()?;
+        rest = tail;
+        match flag.to_str()? {
+            "--dry-run" if !dry_run => dry_run = true,
+            "--transport" if transport.is_none() => {
+                let (value, tail) = rest.split_first()?;
+                transport = Some(match value.to_str()? {
+                    "auto" => Transport::Auto,
+                    "ssh" => Transport::Ssh,
+                    "quic" => Transport::Quic,
+                    _ => return None,
+                });
+                rest = tail;
+            }
+            "--hash" if expected.is_none() => {
+                let (value, tail) = rest.split_first()?;
+                expected = Some(parse_hash(value.to_str()?)?);
+                rest = tail;
+            }
+            _ => return None,
         }
     }
-    eprintln!("xfer: unpublished: usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL");
-    ExitCode::from(2)
+    let [source, destination] = rest else {
+        return None;
+    };
+    match command.to_str()? {
+        "push" if local(source) && remote(destination) => (),
+        "pull" if remote(source) && local(destination) => (),
+        _ => return None,
+    }
+    Some(Options {
+        dry_run,
+        transport: transport.unwrap_or(Transport::Auto),
+        expected,
+    })
+}
+
+fn parse_hash(value: &str) -> Option<[u8; 32]> {
+    let hex = value.strip_prefix("blake3:")?;
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(digest)
 }
 
 fn drive_path(bytes: &[u8]) -> bool {
@@ -39,4 +107,25 @@ fn remote(value: &OsStr) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && !name.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserve_expectation_and_default_route() {
+        let hash = format!("blake3:{}", "ab".repeat(32));
+        let args = ["push", "--hash", &hash, "--dry-run", "a", "lab:b"].map(Into::into);
+        assert_eq!(
+            parse(&args),
+            Some(Options {
+                dry_run: true,
+                transport: Transport::Auto,
+                expected: Some([0xab; 32])
+            })
+        );
+        let duplicate = ["push", "--hash", &hash, "--hash", &hash, "a", "lab:b"].map(Into::into);
+        assert_eq!(parse(&duplicate), None);
+    }
 }
