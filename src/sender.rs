@@ -1,0 +1,193 @@
+use crate::manifest::Manifest;
+use crate::recovery::checkpoint::batch::{Attempt, Request};
+use std::io::{self, Read, Seek, SeekFrom};
+
+#[derive(Debug)]
+pub enum Error {
+    Inactive,
+    WrongAttempt,
+    StaleRequest,
+    InvalidIndex,
+    Duplicate,
+    SourceChanged,
+    Io(io::Error),
+}
+
+/// One authenticated attempt on the authorized handle retained after planning.
+pub struct Sender<'a, R> {
+    source: &'a mut R,
+    manifest: &'a Manifest<'a>,
+    attempt: Attempt,
+    last_number: Option<u64>,
+    served: Vec<u8>,
+    buffer: Vec<u8>,
+}
+
+impl<'a, R: Read + Seek> Sender<'a, R> {
+    pub fn new(source: &'a mut R, manifest: &'a Manifest<'a>, attempt: Attempt) -> Self {
+        Self {
+            source,
+            manifest,
+            attempt,
+            last_number: Some(0),
+            served: vec![0; manifest.layout().count().div_ceil(8) as usize],
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Accept requests in control-channel order. Chunk indices may arrive in
+    /// any order. An error permanently closes this attempt.
+    pub fn serve(&mut self, request: Request) -> Result<&[u8], Error> {
+        let last = self.last_number.take().ok_or(Error::Inactive)?;
+        if request.attempt != self.attempt {
+            return Err(Error::WrongAttempt);
+        }
+        if request.number <= last {
+            return Err(Error::StaleRequest);
+        }
+        let index = request.index;
+        let range = self
+            .manifest
+            .layout()
+            .range(index)
+            .ok_or(Error::InvalidIndex)?;
+        let slot = &mut self.served[(index / 8) as usize];
+        let bit = 1 << (index % 8);
+        if *slot & bit != 0 {
+            return Err(Error::Duplicate);
+        }
+
+        self.buffer.resize((range.end - range.start) as usize, 0);
+        self.source
+            .seek(SeekFrom::Start(range.start))
+            .map_err(Error::Io)?;
+        self.source
+            .read_exact(&mut self.buffer)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::UnexpectedEof => Error::SourceChanged,
+                _ => Error::Io(error),
+            })?;
+        if Some(blake3::hash(&self.buffer).as_bytes()) != self.manifest.chunk_digest(index) {
+            return Err(Error::SourceChanged);
+        }
+        *slot |= bit;
+        self.last_number = Some(request.number);
+        Ok(&self.buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        layout::{CHUNK_SIZE, Layout},
+        plan::plan,
+    };
+    use std::io::Cursor;
+
+    const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
+
+    fn request(number: u64, index: u32) -> Request {
+        Request {
+            attempt: ATTEMPT,
+            number,
+            index,
+        }
+    }
+
+    fn fixture(mut data: &[u8]) -> Vec<u8> {
+        let layout = Layout::new(data.len() as u64).unwrap();
+        plan(&mut data, layout, None).unwrap()
+    }
+
+    #[test]
+    fn empty_source_has_no_ranges_and_seek_errors_are_preserved() {
+        struct Denied;
+        impl Seek for Denied {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        impl Read for Denied {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("read after failed seek")
+            }
+        }
+        let mut source = Denied;
+        let empty = fixture(b"");
+        let manifest = Manifest::parse(&empty, None).unwrap();
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+        assert!(matches!(
+            sender.serve(request(1, 0)),
+            Err(Error::InvalidIndex)
+        ));
+        let bytes = fixture(b"a");
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+        assert!(
+            matches!(sender.serve(request(1, 0)), Err(Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(matches!(sender.serve(request(2, 0)), Err(Error::Inactive)));
+    }
+
+    #[test]
+    fn changed_or_short_source_aborts_before_returning_payload() {
+        let bytes = fixture(b"abc");
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        for changed in [b"axc".as_slice(), b"ab"] {
+            let mut source = Cursor::new(changed);
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            assert!(matches!(
+                sender.serve(request(1, 0)),
+                Err(Error::SourceChanged)
+            ));
+            assert!(matches!(sender.serve(request(2, 0)), Err(Error::Inactive)));
+        }
+    }
+
+    #[test]
+    fn bad_requests_do_not_seek_or_read() {
+        let bytes = fixture(b"abc");
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        for bad in [
+            Request {
+                attempt: Attempt { job: 8, nonce: 9 },
+                ..request(1, 0)
+            },
+            Request {
+                attempt: Attempt { job: 7, nonce: 8 },
+                ..request(1, 0)
+            },
+            request(0, 0),
+            request(1, u32::MAX),
+        ] {
+            let mut source = Cursor::new(b"abc");
+            source.set_position(1);
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            assert!(sender.serve(bad).is_err());
+            assert_eq!(source.position(), 1);
+        }
+    }
+
+    #[test]
+    fn nonsequential_indices_are_served_once_and_only_with_fresh_numbers() {
+        let mut data = vec![3; CHUNK_SIZE as usize + 1];
+        data[CHUNK_SIZE as usize] = 9;
+        let bytes = fixture(&data);
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        for bad in [request(2, 1), request(1, 0)] {
+            let mut source = Cursor::new(&data);
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            assert_eq!(sender.serve(request(1, 1)).unwrap(), &[9]);
+            assert!(sender.serve(bad).is_err());
+            assert_eq!(source.position(), data.len() as u64);
+        }
+        let mut source = Cursor::new(&data);
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+        assert_eq!(sender.serve(request(1, 1)).unwrap(), &[9]);
+        assert_eq!(
+            sender.serve(request(2, 0)).unwrap(),
+            &data[..CHUNK_SIZE as usize]
+        );
+    }
+}
