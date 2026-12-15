@@ -385,7 +385,7 @@ mod tests {
         create_on_sync: Option<std::path::PathBuf>,
         replayed: u64,
         recorded: Option<&'static [u32]>,
-        expected_append_index: u32,
+        expected_append_indices: Option<&'static [u32]>,
         appended: Option<u64>,
         identity: Option<StageIdentity>,
     }
@@ -409,7 +409,7 @@ mod tests {
             self.identity.ok_or(io::ErrorKind::UnexpectedEof.into())
         }
         fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
-            assert_eq!(indices, &[self.expected_append_index]);
+            assert_eq!(indices, self.expected_append_indices.unwrap_or(&[0]));
             self.appended = Some(generation);
             Ok(())
         }
@@ -1990,7 +1990,7 @@ mod tests {
 
     #[test]
     fn recovery_reuses_only_the_recorded_tail_of_an_intact_stage() -> io::Result<()> {
-        check_two_chunk_recovery("recorded-tail", &[1], StageChange::Intact, 0)
+        check_two_chunk_recovery("recorded-tail", &[1], StageChange::Intact, &[0])
     }
 
     #[test]
@@ -1999,7 +1999,7 @@ mod tests {
             "damaged-tail",
             &[0, 1],
             StageChange::FlipBit(crate::layout::CHUNK_SIZE),
-            1,
+            &[1],
         )
     }
 
@@ -2010,16 +2010,22 @@ mod tests {
             "damaged-first",
             &[0, 1],
             StageChange::FlipBit(crate::layout::CHUNK_SIZE - 1),
-            0,
+            &[0],
         )
     }
 
     #[test]
     fn recovery_restores_only_the_truncated_tail_before_publication() -> io::Result<()> {
-        check_two_chunk_recovery("truncated-tail", &[0, 1], StageChange::TruncateTail, 1)
+        check_two_chunk_recovery("truncated-tail", &[0, 1], StageChange::TruncateTail, &[1])
+    }
+
+    #[test]
+    fn recovery_checkpoints_both_damaged_chunks_in_reverse_reply_order() -> io::Result<()> {
+        check_two_chunk_recovery("damaged-both", &[0, 1], StageChange::DamageBoth, &[1, 0])
     }
 
     enum StageChange {
+        DamageBoth,
         Intact,
         FlipBit(u32),
         TruncateTail,
@@ -2029,7 +2035,7 @@ mod tests {
         case: &str,
         recorded: &'static [u32],
         change: StageChange,
-        missing: u32,
+        reply_order: &'static [u32],
     ) -> io::Result<()> {
         use crate::recovery::checkpoint::{
             SourceConfirmation,
@@ -2055,6 +2061,11 @@ mod tests {
         store.stage().write_all(&bytes)?;
         match change {
             StageChange::Intact => {}
+            StageChange::DamageBoth => {
+                use std::os::unix::fs::FileExt;
+                // Overwrite one byte on each side of the chunk boundary.
+                store.stage.write_all_at(&[0, 0], (split - 1) as u64)?;
+            }
             StageChange::FlipBit(offset) => {
                 use std::os::unix::fs::FileExt;
                 store
@@ -2088,27 +2099,38 @@ mod tests {
                 let mut log = load_fixture(file)?;
                 log.saved = Some(saved);
                 log.recorded = Some(recorded);
-                log.expected_append_index = missing;
+                log.expected_append_indices = Some(reply_order);
                 Ok(log)
             },
         )
         .unwrap();
-        let reused = 1 - missing;
-        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[reused]);
-        assert!(receiver.bitmap().missing().eq([missing]));
+        let reused: Vec<_> = (0..2).filter(|i| !reply_order.contains(i)).collect();
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &reused);
+        let missing: Vec<_> = receiver.bitmap().missing().collect();
+        assert!(missing.iter().rev().eq(reply_order));
 
         let mut batch = receiver.batch(&manifest).unwrap();
-        assert!(matches!(
-            batch.request(attempt, reused),
-            Err(BatchError::Duplicate)
-        ));
-        let request = batch.request(attempt, missing).unwrap();
-        let range = manifest.layout().range(missing).unwrap();
-        batch
-            .receive(request, &bytes[range.start as usize..range.end as usize])
-            .unwrap();
+        for index in reused {
+            assert!(matches!(
+                batch.request(attempt, index),
+                Err(BatchError::Duplicate)
+            ));
+        }
+        let mut requests: Vec<_> = missing
+            .into_iter()
+            .map(|index| batch.request(attempt, index).unwrap())
+            .collect();
+        requests.reverse();
+        for &request in &requests {
+            let range = manifest.layout().range(request.index).unwrap();
+            batch
+                .receive(request, &bytes[range.start as usize..range.end as usize])
+                .unwrap();
+        }
         let ack = batch.finish()?;
-        assert!(ack.requests().eq([request]));
+        assert_eq!(ack.generation(), 2); // One correction and one checkpoint.
+        assert_eq!(ack.indices(), reply_order);
+        assert!(ack.requests().eq(requests));
         assert!(receiver.bitmap().missing().next().is_none());
         assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
         assert_eq!(fs::read(&partial)?, bytes);
