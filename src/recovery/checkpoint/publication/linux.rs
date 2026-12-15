@@ -2208,7 +2208,7 @@ mod tests {
     fn restart_after_tail_ack_publishes_without_retransmission() -> io::Result<()> {
         check_tail_restart(
             "restart_after_tail_ack_publishes_without_retransmission",
-            true,
+            TailRestart::Acknowledged,
         )
     }
 
@@ -2216,11 +2216,25 @@ mod tests {
     fn restart_before_tail_ack_requests_only_the_unrecorded_tail() -> io::Result<()> {
         check_tail_restart(
             "restart_before_tail_ack_requests_only_the_unrecorded_tail",
-            false,
+            TailRestart::Pending,
         )
     }
 
-    fn check_tail_restart(case: &str, acknowledged: bool) -> io::Result<()> {
+    #[test]
+    fn restart_before_tail_ack_requests_both_chunks_if_first_is_damaged() -> io::Result<()> {
+        check_tail_restart(
+            "restart_before_tail_ack_requests_both_chunks_if_first_is_damaged",
+            TailRestart::PendingWithDamagedFirst,
+        )
+    }
+
+    enum TailRestart {
+        Acknowledged,
+        Pending,
+        PendingWithDamagedFirst,
+    }
+
+    fn check_tail_restart(case: &str, state: TailRestart) -> io::Result<()> {
         use crate::recovery::checkpoint::{
             SourceConfirmation,
             batch::{Attempt, Error as BatchError},
@@ -2230,6 +2244,8 @@ mod tests {
         const CHILD: &str = "LUCIFER_TEST_TAIL_REPAIR";
         const WRITTEN: i32 = 41;
         const ACKED: i32 = 42;
+        let acknowledged = matches!(state, TailRestart::Acknowledged);
+        let damaged_first = matches!(state, TailRestart::PendingWithDamagedFirst);
         let child_dir = std::env::var_os(CHILD);
         let dir = child_dir
             .as_ref()
@@ -2301,6 +2317,13 @@ mod tests {
         assert!(!dir.join("final").try_exists()?);
         assert_eq!(fs::read(&partial)?, bytes);
 
+        if damaged_first {
+            use std::os::unix::fs::FileExt;
+            let file = File::options().write(true).open(&partial)?;
+            file.write_all_at(&[bytes[0] ^ 1], 0)?;
+            file.sync_data()?;
+        }
+
         let attempt = Attempt { nonce: 93, ..retry };
         // Generation 3 corrected the damaged tail. Only generation 4 records its repair.
         let mut receiver = if acknowledged {
@@ -2311,18 +2334,30 @@ mod tests {
         if acknowledged {
             assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0, 1]);
         } else {
-            assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[0]);
-            assert!(receiver.bitmap().missing().eq([1]));
+            let retained: &[u32] = if damaged_first { &[] } else { &[0] };
+            let missing: &'static [u32] = if damaged_first { &[0, 1] } else { &[1] };
+            assert_eq!(receiver.store.journal.corrected.get().unwrap(), retained);
+            assert!(receiver.bitmap().missing().eq(missing.iter().copied()));
+            receiver.store.journal.expected_append_indices = Some(missing);
             let mut batch = receiver.batch(&manifest).unwrap();
-            assert!(matches!(
-                batch.request(attempt, 0),
-                Err(BatchError::Duplicate)
-            ));
-            let tail = batch.request(attempt, 1).unwrap();
-            batch.receive(tail, &bytes[split as usize..]).unwrap();
+            if !damaged_first {
+                assert!(matches!(
+                    batch.request(attempt, 0),
+                    Err(BatchError::Duplicate)
+                ));
+            }
+            let mut requests = Vec::new();
+            for &index in missing {
+                let request = batch.request(attempt, index).unwrap();
+                let range = manifest.layout().range(index).unwrap();
+                batch
+                    .receive(request, &bytes[range.start as usize..range.end as usize])
+                    .unwrap();
+                requests.push(request);
+            }
             let ack = batch.finish()?;
             assert_eq!(ack.generation(), 5);
-            assert!(ack.requests().eq([tail]));
+            assert!(ack.requests().eq(requests));
         }
         assert!(receiver.bitmap().missing().next().is_none());
         let confirmed = SourceConfirmation {
