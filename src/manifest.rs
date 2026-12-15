@@ -38,6 +38,7 @@ pub fn encode(layout: Layout, file: &Digest, chunks: &[Digest]) -> Result<Vec<u8
 
 #[derive(Debug)]
 pub struct Manifest<'a> {
+    canonical: &'a [u8],
     layout: Layout,
     file: &'a Digest,
     chunks: &'a [Digest],
@@ -69,10 +70,19 @@ impl<'a> Manifest<'a> {
             return Err(Error::ExpectationMismatch);
         }
         Ok(Self {
+            canonical: bytes,
             layout,
             file,
             chunks,
         })
+    }
+
+    /// Identify the validated encoding independently of paths and attempts.
+    pub fn id(&self) -> Digest {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"lucifer/manifest/v1\0");
+        hasher.update(self.canonical);
+        *hasher.finalize().as_bytes()
     }
 
     pub fn layout(&self) -> Layout {
@@ -99,6 +109,19 @@ mod tests {
         bytes.extend([8; 32]);
         bytes.extend([9; 32]);
         bytes
+    }
+
+    #[test]
+    fn id_matches_portable_c_vector() {
+        // Portable BLAKE3 C implementation over the domain, NUL and fixture.
+        let mut bytes = fixture();
+        let id = Manifest::parse(&bytes, None).unwrap().id();
+        assert_eq!(
+            blake3::Hash::from(id).to_hex().as_str(),
+            "e98dc4301f7996994187437f1dd7bf339ec7be32b15bd0ccd2fdcae9f09358c5"
+        );
+        *bytes.last_mut().unwrap() ^= 1;
+        assert_ne!(Manifest::parse(&bytes, None).unwrap().id(), id);
     }
 
     #[test]
