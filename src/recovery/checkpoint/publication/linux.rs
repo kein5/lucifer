@@ -3060,6 +3060,12 @@ mod tests {
         check_publication_after_parent_reuse(ParentReuse::RepairSyncFailure)
     }
 
+    #[test]
+    fn conflict_retry_revalidates_a_complete_repair_checkpoint_after_sync_failure() -> io::Result<()>
+    {
+        check_publication_after_parent_reuse(ParentReuse::SurvivingRepair)
+    }
+
     #[derive(Debug)]
     enum ParentReuse {
         Available,
@@ -3067,6 +3073,7 @@ mod tests {
         ConflictWithDamage,
         CorruptRepair,
         RepairSyncFailure,
+        SurvivingRepair,
     }
 
     fn check_publication_after_parent_reuse(case: ParentReuse) -> io::Result<()> {
@@ -3079,12 +3086,13 @@ mod tests {
         };
 
         let conflict = !matches!(case, ParentReuse::Available);
-        let damaged = matches!(
-            case,
-            ParentReuse::ConflictWithDamage
-                | ParentReuse::CorruptRepair
-                | ParentReuse::RepairSyncFailure
-        );
+        let survived = matches!(case, ParentReuse::SurvivingRepair);
+        let fail_sync = survived || matches!(case, ParentReuse::RepairSyncFailure);
+        let damaged = fail_sync
+            || matches!(
+                case,
+                ParentReuse::ConflictWithDamage | ParentReuse::CorruptRepair
+            );
         let dir = std::env::temp_dir().join(format!(
             "lucifer-publish-parent-{case:?}-{}",
             std::process::id()
@@ -3156,7 +3164,6 @@ mod tests {
                 assert!(fs::read_dir(&path)?.next().is_none());
                 assert_eq!(fs::read(&partial)?, b"partMORE");
 
-                let fail_sync = matches!(case, ParentReuse::RepairSyncFailure);
                 if fail_sync || matches!(case, ParentReuse::CorruptRepair) {
                     let corrected = receiver.generation.unwrap();
                     assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
@@ -3191,17 +3198,36 @@ mod tests {
                     assert!(fs::read_dir(&path)?.next().is_none());
                     drop(receiver);
 
-                    // Replay the corrected empty bitmap under a fresh attempt.
+                    // A failed sync leaves persistence uncertain. Replay only complete records.
+                    let (generation, recorded): (_, &'static [u32]) = if survived {
+                        (corrected + 1, &[0])
+                    } else {
+                        (corrected, &[])
+                    };
+                    let failed_confirmation = current;
                     current = confirm(11);
-                    receiver = recover(&moved, current.attempt.nonce, corrected, &[]).unwrap();
-                    assert!(receiver.bitmap().missing().eq([0]));
+                    receiver =
+                        recover(&moved, current.attempt.nonce, generation, recorded).unwrap();
+                    assert_eq!(receiver.store.journal.corrected.get().unwrap(), recorded);
+                    if survived {
+                        assert!(matches!(
+                            receiver.commit(&manifest, Some(failed_confirmation), None),
+                            Err(Error::Verification(readback::Error::Unconfirmed))
+                        ));
+                        assert!(!receiver.store.journal.intent);
+                        assert!(!receiver.store.journal.receipt);
+                        assert!(!moved.join("final").try_exists()?);
+                    }
                 }
-                let mut batch = receiver.batch(&manifest).unwrap();
-                let request = batch.request(current.attempt, 0).unwrap();
-                batch.receive(request, b"partmore").unwrap();
-                let ack = batch.finish()?;
-                assert!(ack.requests().eq([request]));
-                assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+                if !survived {
+                    assert!(receiver.bitmap().missing().eq([0]));
+                    let mut batch = receiver.batch(&manifest).unwrap();
+                    let request = batch.request(current.attempt, 0).unwrap();
+                    batch.receive(request, b"partmore").unwrap();
+                    let ack = batch.finish()?;
+                    assert!(ack.requests().eq([request]));
+                    assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+                }
             }
             assert!(receiver.bitmap().missing().next().is_none());
             // The conflict was resolved, but the first attempt's confirmation is stale.
@@ -3223,7 +3249,10 @@ mod tests {
             result.unwrap();
             unrelated
         };
-        assert_eq!(receiver.store.journal.appended.is_some(), damaged);
+        assert_eq!(
+            receiver.store.journal.appended.is_some(),
+            damaged && !survived
+        );
         assert!(receiver.store.journal.receipt);
         assert!(!partial.try_exists()?);
         let published = moved.join("final");
