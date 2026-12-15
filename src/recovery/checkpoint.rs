@@ -18,13 +18,28 @@ pub trait CheckpointStore {
 }
 
 /// Only a successful journal sync releases these indices for acknowledgment.
-#[derive(Debug)]
+#[derive(PartialEq, Eq)]
 pub struct Ack {
+    attempt: batch::Attempt,
     generation: u64,
     indices: Vec<u32>,
 }
 
+// Keep the attempt nonce out of diagnostic output.
+impl std::fmt::Debug for Ack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ack")
+            .field("generation", &self.generation)
+            .field("indices", &self.indices)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Ack {
+    pub fn attempt(&self) -> batch::Attempt {
+        self.attempt
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -71,6 +86,13 @@ impl<S: CheckpointStore> Coordinator<S> {
         }
     }
 
+    fn attempt(&self) -> batch::Attempt {
+        batch::Attempt {
+            job: self.map.job,
+            nonce: self.attempt_nonce,
+        }
+    }
+
     pub fn bitmap(&self) -> &Bitmap {
         &self.map
     }
@@ -91,10 +113,7 @@ impl<S: CheckpointStore> Coordinator<S> {
             return Err(readback::Error::ManifestMismatch);
         }
         let required = SourceConfirmation {
-            attempt: batch::Attempt {
-                job: self.map.job,
-                nonce: self.attempt_nonce,
-            },
+            attempt: self.attempt(),
             manifest_id: self.map.manifest_id,
         };
         if confirmed != Some(required) {
@@ -135,6 +154,7 @@ impl<S: CheckpointStore> Coordinator<S> {
             self.map.set(index, true);
         }
         Ok(Ack {
+            attempt: self.attempt(),
             generation,
             indices: indices.to_vec(),
         })
@@ -298,6 +318,26 @@ mod tests {
             );
             assert_eq!(receiver.store.calls, steps[..=i]);
             assert!(receiver.bitmap().missing().eq(0..3));
+        }
+    }
+
+    #[test]
+    fn identical_progress_from_other_jobs_or_attempts_has_a_distinct_ack() {
+        let acknowledge = |job, nonce| {
+            let map = Bitmap::new(3, job, [0; 32]);
+            Coordinator::new(Store::default(), map, 7, nonce)
+                .checkpoint(&[2, 0])
+                .unwrap()
+        };
+        let current = acknowledge(7, 9);
+        assert_eq!(current, acknowledge(7, 9));
+        for other in [
+            acknowledge(7 ^ (1 << 127), 9),
+            acknowledge(7, 9 ^ (1 << 127)),
+        ] {
+            assert_eq!(current.generation(), other.generation());
+            assert_eq!(current.indices(), other.indices());
+            assert_ne!(current, other);
         }
     }
 
