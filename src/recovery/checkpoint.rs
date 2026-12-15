@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod publication;
 
 use super::{Bitmap, readback};
@@ -18,18 +19,18 @@ pub trait CheckpointStore {
 
 /// Only a successful journal sync releases these indices for acknowledgment.
 #[derive(Debug)]
-pub struct Ack<'a> {
+pub struct Ack {
     generation: u64,
-    indices: &'a [u32],
+    indices: Vec<u32>,
 }
 
-impl Ack<'_> {
+impl Ack {
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     pub fn indices(&self) -> &[u32] {
-        self.indices
+        &self.indices
     }
 }
 
@@ -84,7 +85,7 @@ impl<S: CheckpointStore> Coordinator<S> {
 
     /// Submit a closed batch after all verified writes have finished.
     /// A failed append may have reached disk. Replay the journal before retrying.
-    pub fn checkpoint<'a>(&mut self, indices: &'a [u32]) -> io::Result<Ack<'a>> {
+    fn checkpoint(&mut self, indices: &[u32]) -> io::Result<Ack> {
         let previous = self.generation.ok_or(io::ErrorKind::BrokenPipe)?;
         let generation = previous.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
         if indices.is_empty() || indices.len() > MAX_BATCH {
@@ -108,7 +109,7 @@ impl<S: CheckpointStore> Coordinator<S> {
         }
         Ok(Ack {
             generation,
-            indices,
+            indices: indices.to_vec(),
         })
     }
 }
