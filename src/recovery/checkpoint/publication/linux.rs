@@ -2260,7 +2260,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_requires_owner_only_stage_permissions() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_requires_owner_only_stage_permissions",
+            TailRestart::PermissiveStage,
+        )
+    }
+
     enum TailRestart {
+        PermissiveStage,
         LinkedStage,
         StageCopy,
         OccupiedDestination,
@@ -2287,6 +2296,7 @@ mod tests {
                 | TailRestart::OccupiedDestination
                 | TailRestart::StageCopy
                 | TailRestart::LinkedStage
+                | TailRestart::PermissiveStage
         );
         let damaged_first = matches!(
             state,
@@ -2389,6 +2399,21 @@ mod tests {
             fs::rename(destination, dir.join("other"))?;
             attempt.nonce = 94;
         }
+        if matches!(state, TailRestart::PermissiveStage) {
+            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
+            fs::set_permissions(&partial, fs::Permissions::from_mode(0o644))?;
+            assert!(matches!(
+                recover(attempt, 4, &[0, 1]),
+                Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(!dir.join("final").try_exists()?);
+            let meta = fs::symlink_metadata(&partial)?;
+            assert!(StageIdentity::from(&meta) == stage_id);
+            assert_eq!(meta.mode() & 0o7777, 0o644);
+            assert_eq!(fs::read(&partial)?, bytes);
+            fs::set_permissions(&partial, fs::Permissions::from_mode(0o600))?;
+            attempt.nonce = 94;
+        }
         if matches!(state, TailRestart::LinkedStage) {
             let alias = dir.join("alias");
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
@@ -2437,7 +2462,8 @@ mod tests {
             TailRestart::Acknowledged
             | TailRestart::OccupiedDestination
             | TailRestart::StageCopy
-            | TailRestart::LinkedStage => (&[0, 1], &[]),
+            | TailRestart::LinkedStage
+            | TailRestart::PermissiveStage => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
             TailRestart::Pending => (&[0], &[1]),
             TailRestart::PendingWithDamagedFirst => (&[], &[0, 1]),
