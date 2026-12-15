@@ -214,6 +214,7 @@ mod tests {
     struct Store {
         data: Cursor<Vec<u8>>,
         logged: Vec<u32>,
+        write_budget: Option<usize>,
     }
 
     impl CheckpointStore for Store {
@@ -230,7 +231,31 @@ mod tests {
     }
     impl StageStore for Store {
         fn stage(&mut self) -> &mut (impl Seek + Write) {
-            &mut self.data
+            self
+        }
+    }
+
+    impl Seek for Store {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.data.seek(pos)
+        }
+    }
+
+    impl Write for Store {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let Some(left) = &mut self.write_budget else {
+                return self.data.write(bytes);
+            };
+            if *left == 0 {
+                return Err(io::Error::from_raw_os_error(1234));
+            }
+            let written = self.data.write(&bytes[..bytes.len().min(*left)])?;
+            *left -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.data.flush()
         }
     }
 
@@ -413,6 +438,37 @@ mod tests {
         assert!(batch.finish().is_err());
         assert!(coordinator.store.logged.is_empty());
         assert!(coordinator.bitmap().missing().eq([0]));
+    }
+
+    #[test]
+    fn partial_stage_write_aborts_even_with_a_pending_chunk() {
+        let split = CHUNK_SIZE as usize;
+        let data = vec![b'a'; split + 1];
+        let encoded = plan(
+            &mut data.as_slice(),
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        // Allow the one-byte tail and just one byte of the first chunk.
+        coordinator.store.write_budget = Some(2);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let tail = batch.request(ATTEMPT, 1).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        batch.receive(tail, &data[split..]).unwrap();
+        let deadline = batch.deadline().unwrap();
+        assert!(matches!(
+            batch.receive(first, &data[..split]),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(1234)
+        ));
+        assert!(batch.flush_if_due(deadline, false).is_err());
+        assert!(batch.finish().is_err());
+        assert_eq!(&coordinator.store.data.get_ref()[..3], b"ald");
+        assert!(coordinator.store.logged.is_empty());
+        assert!(coordinator.bitmap().missing().eq([0, 1]));
+        assert!(matches!(coordinator.batch(&manifest), Err(Error::Inactive)));
     }
 
     #[test]
