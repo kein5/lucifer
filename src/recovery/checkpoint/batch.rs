@@ -653,6 +653,38 @@ mod tests {
     }
 
     #[test]
+    fn out_of_order_replies_keep_the_first_deadline_and_ack_in_completion_order() {
+        let split = CHUNK_SIZE as usize;
+        let data = vec![3; split + 1];
+        let encoded = plan(
+            &mut data.as_slice(),
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        let last = batch.request(ATTEMPT, 1).unwrap();
+
+        batch.receive(last, &data[split..]).unwrap();
+        let deadline = batch.deadline().unwrap();
+        batch.receive(first, &data[..split]).unwrap();
+        assert_eq!(batch.deadline(), Some(deadline));
+        assert!(
+            batch
+                .flush_if_due(deadline - Duration::from_nanos(1), false)
+                .unwrap()
+                .is_none()
+        );
+        let ack = batch.flush_if_due(deadline, false).unwrap().unwrap();
+        assert!(ack.requests().eq([last, first]));
+        assert_eq!(ack.indices(), &[1, 0]);
+        assert_eq!(batch.deadline(), None);
+    }
+
+    #[test]
     fn outstanding_requests_reserve_batch_capacity_until_checkpoint() {
         let layout = Layout::new(17 * u64::from(CHUNK_SIZE)).unwrap();
         let chunk = vec![3; CHUNK_SIZE as usize];
