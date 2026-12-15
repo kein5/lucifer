@@ -3037,8 +3037,19 @@ mod tests {
 
     #[test]
     fn publication_uses_the_held_parent_after_path_reuse() -> io::Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("lucifer-publish-parent-{}", std::process::id()));
+        check_publication_after_parent_reuse(false)
+    }
+
+    #[test]
+    fn conflict_in_held_parent_never_redirects_publication_to_reused_path() -> io::Result<()> {
+        check_publication_after_parent_reuse(true)
+    }
+
+    fn check_publication_after_parent_reuse(conflict: bool) -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-publish-parent-{conflict}-{}",
+            std::process::id()
+        ));
         let path = dir.join("current");
         let moved = dir.join("moved");
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -3053,23 +3064,26 @@ mod tests {
 
         fs::rename(&path, &moved)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let unrelated = path.join("final");
+        let unrelated = if conflict { &moved } else { &path }.join("final");
         File::create_new(&unrelated)?.write_all(b"unrelated")?;
         let unrelated_id = StageIdentity::from(&fs::metadata(&unrelated)?);
-
+        let partial = moved.join(store.journal.stage_name());
         let mut receiver = Coordinator::new(store, map, 1, 9);
-        receiver
-            .commit(&manifest, Some(confirmation(manifest.id())), None)
-            .unwrap();
-        assert!(receiver.store.journal.receipt);
-        assert!(
-            !moved
-                .join(receiver.store.journal.stage_name())
-                .try_exists()?
-        );
-        let published = moved.join("final");
-        assert!(StageIdentity::from(&fs::metadata(&published)?) == identity);
-        assert_eq!(fs::read(published)?, b"partmore");
+        let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
+        let verified = if conflict {
+            assert!(matches!(result, Err(Error::Conflict(_))));
+            assert!(receiver.store.journal.intent);
+            assert!(!receiver.store.journal.receipt);
+            assert!(fs::read_dir(&path)?.next().is_none());
+            partial
+        } else {
+            result.unwrap();
+            assert!(receiver.store.journal.receipt);
+            assert!(!partial.try_exists()?);
+            moved.join("final")
+        };
+        assert!(StageIdentity::from(&fs::metadata(&verified)?) == identity);
+        assert_eq!(fs::read(verified)?, b"partmore");
         assert!(StageIdentity::from(&fs::metadata(&unrelated)?) == unrelated_id);
         assert_eq!(fs::read(unrelated)?, b"unrelated");
         fs::remove_dir_all(dir)
