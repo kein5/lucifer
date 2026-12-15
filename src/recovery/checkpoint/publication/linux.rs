@@ -1043,6 +1043,65 @@ mod tests {
     }
 
     #[test]
+    fn complete_stage_publishes_at_the_last_correction_generation() -> io::Result<()> {
+        use crate::recovery::{
+            checkpoint::{SourceConfirmation, batch::Attempt},
+            readback,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-last-generation-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        let identity = store.journal.stage_identity()?;
+        drop(store);
+
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 91,
+        };
+        let mut receiver = LinuxStore::recover(
+            File::open(&dir)?,
+            &saved,
+            &manifest,
+            attempt.nonce,
+            |file| {
+                let mut journal = load_fixture(file)?;
+                journal.saved = Some(saved);
+                journal.replayed = u64::MAX - 1;
+                Ok(journal)
+            },
+        )
+        .unwrap();
+        assert_eq!(receiver.generation, Some(u64::MAX));
+        assert!(receiver.bitmap().missing().next().is_none());
+        assert!(matches!(
+            receiver.commit(&manifest, None, None),
+            Err(Error::Verification(readback::Error::Unconfirmed))
+        ));
+        assert!(!receiver.store.journal.intent);
+
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        receiver.commit(&manifest, Some(confirmed), None).unwrap();
+        assert!(receiver.store.journal.appended.is_none());
+        assert!(receiver.store.journal.receipt);
+        assert!(!partial.try_exists()?);
+        let destination = dir.join("final");
+        assert!(StageIdentity::from(&fs::metadata(&destination)?) == identity);
+        assert_eq!(fs::read(destination)?, b"partmore");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn first_ack_follows_the_synced_correction_generation() -> io::Result<()> {
         use crate::recovery::checkpoint::batch::Attempt;
         let dir = std::env::temp_dir().join(format!("lucifer-generation-{}", std::process::id()));
