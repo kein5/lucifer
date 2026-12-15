@@ -440,6 +440,37 @@ mod tests {
     }
 
     #[test]
+    fn replay_before_ack_aborts_pending_and_outstanding_work() {
+        // Both chunks have identical bytes, so only the request distinguishes them.
+        let layout = Layout::new(2 * u64::from(CHUNK_SIZE)).unwrap();
+        let chunk = vec![3; CHUNK_SIZE as usize];
+        let digests = [*blake3::hash(&chunk).as_bytes(); 2];
+        let encoded = crate::manifest::encode(layout, &[0; 32], &digests).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        coordinator.store.write_budget = Some(chunk.len() + 1);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        let second = batch.request(ATTEMPT, 1).unwrap();
+        batch.receive(first, &chunk).unwrap();
+        let deadline = batch.deadline().unwrap();
+
+        assert!(matches!(
+            batch.receive(first, &chunk),
+            Err(Error::Unsolicited)
+        ));
+        assert!(batch.flush_if_due(deadline, false).is_err());
+        assert!(matches!(
+            batch.receive(second, &chunk),
+            Err(Error::Inactive)
+        ));
+        assert!(batch.finish().is_err());
+        assert_eq!(coordinator.store.write_budget, Some(1));
+        assert!(coordinator.store.logged.is_empty());
+        assert!(coordinator.bitmap().missing().eq([0, 1]));
+    }
+
+    #[test]
     fn dropped_and_duplicate_writes_never_advance_progress() {
         let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
