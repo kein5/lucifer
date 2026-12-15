@@ -170,6 +170,7 @@ impl<J: ReplayJournal> LinuxStore<J> {
         )?;
         // Recheck the files after the correction sync before exposing the plan.
         store.check_locked_files()?;
+        require_absent(&store.parent, &store.destination)?;
         Ok(Coordinator::new(store, map, generation, attempt_nonce))
     }
 }
@@ -371,6 +372,7 @@ mod tests {
         corrected: std::rc::Rc<std::cell::OnceCell<Vec<u32>>>,
         fail_sync: bool,
         replace_on_sync: Option<std::path::PathBuf>,
+        create_on_sync: Option<std::path::PathBuf>,
         replayed: u64,
         appended: Option<u64>,
         identity: Option<StageIdentity>,
@@ -403,6 +405,9 @@ mod tests {
             assert!(self.corrected.get().is_some());
             if let Some(path) = &self.replace_on_sync {
                 replace_with_copy(path)?;
+            }
+            if let Some(path) = &self.create_on_sync {
+                File::create_new(path)?.write_all(b"other")?;
             }
             if self.fail_sync {
                 return Err(io::ErrorKind::StorageFull.into());
@@ -1098,6 +1103,38 @@ mod tests {
         assert!(correction.get().is_none());
         assert!(
             matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn destination_created_during_correction_sync_blocks_recovery_plan() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-late-conflict-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let store = synced_fixture(&dir)?;
+        let partial = dir.join(store.journal.stage_name());
+        let identity = store.journal.stage_identity()?;
+        drop(store);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let destination = dir.join("final");
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+            let mut journal = load_fixture(file)?;
+            journal.saved = Some(saved);
+            journal.create_on_sync = Some(destination.clone());
+            Ok(journal)
+        });
+        assert_eq!(fs::read(&entry)?, record);
+        assert_eq!(fs::read(&partial)?, b"part");
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+        assert_eq!(fs::read(&destination)?, b"other");
+        fs::remove_dir_all(dir)?;
+        assert!(
+            matches!(result, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
         );
         Ok(())
     }
