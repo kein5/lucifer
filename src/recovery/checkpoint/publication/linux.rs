@@ -2292,7 +2292,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_requires_the_destination_lock_before_replay() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_requires_the_destination_lock_before_replay",
+            TailRestart::BusyDestination,
+        )
+    }
+
     enum TailRestart {
+        BusyDestination,
         InvalidStageUtf8,
         TornIdentity,
         MissingJournal,
@@ -2320,6 +2329,7 @@ mod tests {
             state,
             TailRestart::Acknowledged
                 | TailRestart::AcknowledgedWithDamagedFirst
+                | TailRestart::BusyDestination
                 | TailRestart::OccupiedDestination
                 | TailRestart::StageCopy
                 | TailRestart::LinkedStage
@@ -2411,6 +2421,31 @@ mod tests {
         }
 
         let mut attempt = Attempt { nonce: 93, ..retry };
+        if matches!(state, TailRestart::BusyDestination) {
+            let entry = dir
+                .join(".lucifer")
+                .join(format!("job-{:032x}", attempt.job));
+            let record = fs::read(&entry)?;
+            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
+            let holder = LinuxStore::resume(File::open(&dir)?, "final", saved.job, load_fixture)?;
+            let blocked = LinuxStore::<Log>::recover(
+                File::open(&dir)?,
+                &saved,
+                &manifest,
+                attempt.nonce,
+                |_| panic!("journal replayed while another receiver holds the destination lock"),
+            );
+            assert!(matches!(
+                blocked,
+                Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
+            ));
+            assert!(!dir.join("final").try_exists()?);
+            assert_eq!(fs::read(&entry)?, record);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == stage_id);
+            assert_eq!(fs::read(&partial)?, bytes);
+            drop(holder);
+            attempt.nonce = 94;
+        }
         if matches!(state, TailRestart::OccupiedDestination) {
             let destination = dir.join("final");
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
@@ -2533,6 +2568,7 @@ mod tests {
         };
         let (retained, missing): (&[u32], &'static [u32]) = match state {
             TailRestart::Acknowledged
+            | TailRestart::BusyDestination
             | TailRestart::OccupiedDestination
             | TailRestart::StageCopy
             | TailRestart::LinkedStage
