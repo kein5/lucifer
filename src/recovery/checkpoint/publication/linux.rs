@@ -846,10 +846,13 @@ mod tests {
         assert!(ack.requests().eq([request]));
         assert!(receiver.bitmap().missing().next().is_none());
 
-        File::options()
-            .write(true)
-            .open(&partial)?
-            .write_all_at(b"X", 7)?;
+        let overwrite_tail = |byte| {
+            File::options()
+                .write(true)
+                .open(&partial)?
+                .write_all_at(&[byte], 7)
+        };
+        overwrite_tail(b'X')?;
         let confirmed = SourceConfirmation {
             attempt,
             manifest_id: manifest.id(),
@@ -863,6 +866,20 @@ mod tests {
         assert!(!dir.join("final").try_exists()?);
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
         assert_eq!(fs::read(&partial)?, b"partmorX");
+
+        // Repairing the bytes cannot revive the attempt that failed readback.
+        overwrite_tail(b'e')?;
+        assert!(matches!(
+            receiver.commit(&manifest, Some(confirmed), None),
+            Err(Error::Verification(readback::Error::Inactive))
+        ));
+        assert!(!receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        assert!(!dir.join("final").try_exists()?);
+        assert_eq!(fs::read(&partial)?, b"partmore");
+
+        // Leave the damaged tail for the next attempt to revalidate.
+        overwrite_tail(b'X')?;
         drop(receiver);
 
         let mut retry = recover(92, ack.generation());
