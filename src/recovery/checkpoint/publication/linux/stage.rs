@@ -110,6 +110,8 @@ impl<J: Journal> LinuxStore<J> {
         let destination = destination_name(request.final_name)?;
         let namespace = super::namespace::open(&parent)?;
         let lock = super::namespace::lock(&namespace, &destination)?;
+        // Reject known conflicts before staging. Publication still uses RENAME_NOREPLACE.
+        super::require_absent(&parent, &destination)?;
         let entry = super::journal_name(request.job)?;
         // Avoid an orphan stage on ordinary retries. Exclusive creation below
         // still handles a concurrent claim under another destination lock.
@@ -173,6 +175,45 @@ mod tests {
         assert!(!dir.join("final").try_exists()?);
         fs::remove_dir_all(dir)?;
         assert_eq!(error, Some(io::ErrorKind::InvalidData));
+        Ok(())
+    }
+
+    #[test]
+    fn occupied_destination_prevents_stage_and_journal_creation() -> io::Result<()> {
+        for case in ["file", "dangling", "directory"] {
+            let dir =
+                std::env::temp_dir().join(format!("lucifer-create-{case}-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            let dest = dir.join("final");
+            match case {
+                "file" => fs::write(&dest, b"keep")?,
+                "dangling" => symlink("missing", &dest)?,
+                _ => fs::create_dir(&dest)?,
+            }
+            let inode = fs::symlink_metadata(&dest)?.ino();
+            let mut initialized = false;
+            let result = create_small(File::open(&dir)?, "final", |_, _, stage| {
+                initialized = true;
+                Log::recorded(stage)
+            });
+            let error = result.err().map(|e| e.kind());
+            assert_eq!(fs::symlink_metadata(&dest)?.ino(), inode);
+            match case {
+                "file" => assert_eq!(fs::read(&dest)?, b"keep"),
+                "dangling" => assert_eq!(fs::read_link(&dest)?, std::path::Path::new("missing")),
+                _ => assert_eq!(fs::read_dir(&dest)?.count(), 0),
+            }
+            let entries = fs::read_dir(&dir)?.count();
+            let state = fs::read_dir(dir.join(".lucifer"))?.count();
+            fs::remove_dir_all(dir)?;
+            assert_eq!(
+                (entries, state),
+                (2, 1),
+                "{case}: only final, .lucifer and its lock"
+            );
+            assert!(!initialized);
+            assert_eq!(error, Some(io::ErrorKind::AlreadyExists));
+        }
         Ok(())
     }
 
