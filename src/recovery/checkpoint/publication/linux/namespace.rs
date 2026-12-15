@@ -41,6 +41,16 @@ pub(super) fn existing(parent: &File) -> io::Result<File> {
 
 pub(super) struct DestinationLock(File);
 
+impl DestinationLock {
+    pub(super) fn verify(&self, parent: &File, destination: &std::ffi::CStr) -> io::Result<()> {
+        // Resolve the current namespace again after the journal callback.
+        let directory = lookup(parent, c".lucifer", libc::O_DIRECTORY | libc::O_PATH)?;
+        validate(&directory)?;
+        super::check_named_private(&directory, &lock_name(destination)?, &self.0)?;
+        Ok(())
+    }
+}
+
 impl Drop for DestinationLock {
     fn drop(&mut self) {
         // A concurrent fork can retain the open file description until exec.
@@ -52,9 +62,13 @@ impl Drop for DestinationLock {
 // The namespace scopes locks to the held parent inode. Fold ASCII aliases
 // conservatively and bound the filename even for a maximum-length component.
 // Never unlink a released lock: a concurrent opener may already hold its inode.
-pub(super) fn lock(directory: &File, destination: &std::ffi::CStr) -> io::Result<DestinationLock> {
+fn lock_name(destination: &std::ffi::CStr) -> io::Result<std::ffi::CString> {
     let key = blake3::hash(&destination.to_bytes().to_ascii_lowercase());
-    let name = super::component(&format!("lock-{key}"))?;
+    super::component(&format!("lock-{key}"))
+}
+
+pub(super) fn lock(directory: &File, destination: &std::ffi::CStr) -> io::Result<DestinationLock> {
+    let name = lock_name(destination)?;
     let file = match super::stage::create_private(directory, &name) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
