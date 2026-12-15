@@ -2031,24 +2031,15 @@ mod tests {
         TruncateTail,
     }
 
-    fn check_two_chunk_recovery(
-        case: &str,
-        recorded: &'static [u32],
+    fn two_chunk_stage(
+        dir: &std::path::Path,
         change: StageChange,
-        reply_order: &'static [u32],
-    ) -> io::Result<()> {
-        use crate::recovery::checkpoint::{
-            SourceConfirmation,
-            batch::{Attempt, Error as BatchError},
-        };
-
-        let dir = std::env::temp_dir().join(format!("lucifer-{case}-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    ) -> io::Result<(Vec<u8>, std::path::PathBuf)> {
         let split = crate::layout::CHUNK_SIZE as usize;
         let mut bytes = vec![7; split];
         bytes.push(42);
         let mut store = create_fixture(
-            File::open(&dir)?,
+            File::open(dir)?,
             "final",
             7,
             &bytes,
@@ -2078,6 +2069,102 @@ mod tests {
         let partial = dir.join(store.journal.stage_name());
         drop(store);
 
+        Ok((bytes, partial))
+    }
+
+    #[test]
+    fn bad_first_chunk_leaves_the_pending_tail_unacknowledged_on_restart() -> io::Result<()> {
+        use crate::recovery::{
+            checkpoint::{
+                SourceConfirmation,
+                batch::{Attempt, Error as BatchError},
+            },
+            readback,
+        };
+
+        let dir = std::env::temp_dir().join(format!("lucifer-bad-first-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let (mut bytes, partial) = two_chunk_stage(&dir, StageChange::DamageBoth)?;
+        let split = crate::layout::CHUNK_SIZE as usize;
+        let encoded = plan(
+            &mut bytes.as_slice(),
+            Layout::new(bytes.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let recover = |nonce, generation, recorded: &'static [u32]| {
+            LinuxStore::recover(File::open(&dir)?, &saved, &manifest, nonce, |file| {
+                let mut log = load_fixture(file)?;
+                log.saved = Some(saved);
+                log.replayed = generation;
+                log.expected_append_indices = Some(&[1]);
+                log.recorded = Some(recorded);
+                Ok(log)
+            })
+        };
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 91,
+        };
+        let mut receiver = recover(attempt.nonce, 0, &[0, 1]).unwrap();
+        assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let first = batch.request(attempt, 0).unwrap();
+        let tail = batch.request(attempt, 1).unwrap();
+        batch.receive(tail, &bytes[split..]).unwrap();
+        bytes[0] ^= 1;
+        assert!(matches!(
+            batch.receive(first, &bytes[..split]),
+            Err(BatchError::Digest)
+        ));
+        assert!(matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
+        assert!(receiver.store.journal.appended.is_none());
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        assert!(matches!(
+            receiver.commit(&manifest, Some(confirmed), None),
+            Err(Error::Verification(readback::Error::Inactive))
+        ));
+        assert!(!receiver.store.journal.intent);
+        drop(receiver);
+
+        // Only the tail write reached disk. Replay the empty correction from generation 1.
+        bytes[0] ^= 1;
+        bytes[split - 1] = 0;
+        assert_eq!(fs::read(partial)?, bytes);
+        assert!(!dir.join("final").try_exists()?);
+        let retry = Attempt {
+            nonce: 92,
+            ..attempt
+        };
+        let mut receiver = recover(retry.nonce, 1, &[]).unwrap();
+        assert!(receiver.bitmap().missing().eq([0, 1]));
+        let mut batch = receiver.batch(&manifest).unwrap();
+        batch.request(retry, 0).unwrap();
+        batch.request(retry, 1).unwrap();
+        drop(batch);
+        drop(receiver);
+        fs::remove_dir_all(dir)
+    }
+
+    fn check_two_chunk_recovery(
+        case: &str,
+        recorded: &'static [u32],
+        change: StageChange,
+        reply_order: &'static [u32],
+    ) -> io::Result<()> {
+        use crate::recovery::checkpoint::{
+            SourceConfirmation,
+            batch::{Attempt, Error as BatchError},
+        };
+
+        let dir = std::env::temp_dir().join(format!("lucifer-{case}-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let (bytes, partial) = two_chunk_stage(&dir, change)?;
         let encoded = plan(
             &mut bytes.as_slice(),
             Layout::new(bytes.len() as u64).unwrap(),
