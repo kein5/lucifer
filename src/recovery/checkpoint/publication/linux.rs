@@ -63,7 +63,7 @@ pub struct LinuxStore<J> {
     destination: CString,
     journal: J,
     // Drop last, after the journal and stage handles.
-    _lock: namespace::DestinationLock,
+    lock: namespace::DestinationLock,
 }
 
 fn component(name: &str) -> io::Result<CString> {
@@ -221,9 +221,10 @@ impl<J: Journal> LinuxStore<J> {
             partial,
             destination,
             journal,
-            _lock: lock,
+            lock,
         };
         store.check_recorded_stage()?;
+        store.lock.verify(&store.parent, &store.destination)?;
         Ok(store)
     }
 

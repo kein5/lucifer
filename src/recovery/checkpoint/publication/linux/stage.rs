@@ -143,6 +143,51 @@ mod tests {
     };
 
     #[test]
+    fn replaced_lock_during_initialization_blocks_writes_and_preserves_work() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-lock-swap-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let state = dir.join(".lucifer");
+        let saved = state.join("saved-lock");
+        let mut rival = None;
+        let mut partial = None;
+        let result = create_fixture(
+            File::open(&dir)?,
+            "final",
+            7,
+            b"x",
+            4096,
+            |mut journal, name, stage| {
+                journal.write_all(b"record")?;
+                partial = Some(dir.join(name));
+                let lock = fs::read_dir(&state)?
+                    .filter_map(Result::ok)
+                    .find(|e| e.file_name().as_encoded_bytes().starts_with(b"lock-"))
+                    .unwrap();
+                fs::rename(lock.path(), &saved)?;
+                let namespace = File::open(&state)?;
+                rival = Some(super::super::namespace::lock(&namespace, c"final")?);
+                assert_ne!(
+                    fs::metadata(lock.path())?.ino(),
+                    fs::metadata(&saved)?.ino()
+                );
+                Log::recorded(stage)
+            },
+        );
+        let error = result.err().map(|e| e.kind());
+        assert!(rival.is_some());
+        assert_eq!(fs::read(partial.unwrap())?, b"");
+        assert_eq!(
+            fs::read(state.join("job-00000000000000000000000000000007"))?,
+            b"record"
+        );
+        assert!(!dir.join("final").try_exists()?);
+        drop(rival);
+        fs::remove_dir_all(dir)?;
+        assert_eq!(error, Some(io::ErrorKind::InvalidData));
+        Ok(())
+    }
+
+    #[test]
     fn journal_replacement_during_initialization_preserves_both_files_and_stage() -> io::Result<()>
     {
         let dir = std::env::temp_dir().join(format!("lucifer-journal-swap-{}", std::process::id()));
