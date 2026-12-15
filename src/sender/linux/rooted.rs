@@ -108,6 +108,28 @@ mod tests {
     }
 
     #[test]
+    fn replacing_parent_with_identical_file_blocks_confirmation() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-parent-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::create_dir(dir.join("sub"))?;
+        fs::write(dir.join("sub/data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let planned = RootedSource::plan(&root, "sub/data", None).unwrap();
+
+        // Moving the parent leaves the original file's stamp intact.
+        fs::rename(dir.join("sub"), dir.join("moved"))?;
+        fs::create_dir(dir.join("sub"))?;
+        fs::write(dir.join("sub/data"), b"abc")?;
+        let held = planned.source.file.metadata()?;
+        planned.source.before.check(&held).unwrap();
+
+        let result = planned.transfer(Attempt { job: 1, nonce: 2 }, |_| Ok(()));
+        fs::remove_dir_all(dir)?;
+        assert!(matches!(result, Err(Error::Changed)));
+        Ok(())
+    }
+
+    #[test]
     fn proc_mount_cannot_be_crossed_from_root() {
         let root = File::open("/").unwrap();
         let error = lookup(&root, c"proc/version", libc::O_PATH).unwrap_err();
