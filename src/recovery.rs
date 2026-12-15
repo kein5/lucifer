@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 /// Revalidated ranges for one receiver attempt.
 #[derive(Debug)]
 pub struct Bitmap {
+    manifest_id: crate::manifest::Digest,
     count: u32,
     bits: Vec<u8>,
 }
@@ -14,6 +15,7 @@ pub struct Bitmap {
 impl Bitmap {
     fn new(count: u32) -> Self {
         Self {
+            manifest_id: [0; 32],
             count,
             bits: vec![0; count.div_ceil(8) as usize],
         }
@@ -49,6 +51,7 @@ pub fn recover(
 ) -> io::Result<Bitmap> {
     let layout = manifest.layout();
     let mut map = Bitmap::new(layout.count());
+    map.manifest_id = manifest.id();
     if recorded.len() > layout.count() as usize {
         return Err(io::ErrorKind::InvalidData.into());
     }
