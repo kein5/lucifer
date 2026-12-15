@@ -1,0 +1,186 @@
+use super::{Attempt, Sender};
+use crate::{
+    layout::Layout,
+    manifest::{Digest, Manifest},
+    plan,
+};
+use std::{
+    fs::{File, Metadata},
+    io::{self, Seek},
+    os::unix::fs::MetadataExt,
+};
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Unsupported,
+    Changed,
+    Plan(plan::Error),
+    Send(super::Error),
+}
+
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn capture(meta: &Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+
+    fn check(&self, meta: &Metadata) -> Result<(), Error> {
+        if !meta.is_file() || *self != Self::capture(meta) {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+}
+
+/// Own the authorized regular file from planning through final confirmation.
+pub struct Source {
+    file: File,
+    before: Stamp,
+    encoded: Vec<u8>,
+}
+
+impl Source {
+    pub fn plan(mut file: File, expected: Option<&Digest>) -> Result<Self, Error> {
+        let meta = file.metadata().map_err(Error::Io)?;
+        if !meta.is_file() {
+            return Err(Error::Unsupported);
+        }
+        let before = Stamp::capture(&meta);
+        let layout = Layout::new(before.size).ok_or(Error::Unsupported)?;
+        file.rewind().map_err(Error::Io)?;
+        let encoded = plan::plan(&mut file, layout, expected).map_err(Error::Plan)?;
+        before.check(&file.metadata().map_err(Error::Io)?)?;
+        Ok(Self {
+            file,
+            before,
+            encoded,
+        })
+    }
+
+    pub fn canonical(&self) -> &[u8] {
+        &self.encoded
+    }
+
+    /// Supply a fresh no-follow lookup beneath the same trusted root.
+    /// Authenticate the returned manifest ID for this attempt before commit.
+    pub fn transfer(
+        mut self,
+        attempt: Attempt,
+        send: impl FnOnce(&mut Sender<'_, File>) -> Result<(), super::Error>,
+        lookup: impl FnOnce() -> io::Result<Metadata>,
+    ) -> Result<Digest, Error> {
+        let manifest = Manifest::parse(&self.encoded, None)
+            .map_err(|e| Error::Plan(plan::Error::Manifest(e)))?;
+        let mut sender = Sender::new(&mut self.file, &manifest, attempt);
+        send(&mut sender).map_err(Error::Send)?;
+        if sender.last_number.is_none() {
+            return Err(Error::Send(super::Error::Inactive));
+        }
+        self.before
+            .check(&self.file.metadata().map_err(Error::Io)?)?;
+        let fresh = lookup().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => Error::Changed,
+            _ => Error::Io(e),
+        })?;
+        self.before.check(&fresh)?;
+        Ok(manifest.id())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io::Write, os::unix::fs::symlink};
+
+    const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
+
+    #[test]
+    fn same_length_metadata_change_blocks_confirmation() {
+        let path = std::env::temp_dir().join(format!("lucifer-time-{}", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"abc").unwrap();
+        let planned = Source::plan(file.try_clone().unwrap(), None).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let result = planned.transfer(ATTEMPT, |_| Ok(()), || fs::symlink_metadata(&path));
+        fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(Error::Changed)));
+    }
+
+    #[test]
+    fn stable_source_confirms_the_planned_manifest_only_after_serving() {
+        use crate::recovery::checkpoint::batch::Request;
+        let path = std::env::temp_dir().join(format!("lucifer-stable-{}", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"abc").unwrap();
+        let planned = Source::plan(file, None).unwrap();
+        let id = Manifest::parse(planned.canonical(), None).unwrap().id();
+        let result = planned.transfer(
+            ATTEMPT,
+            |sender| {
+                assert_eq!(
+                    sender.serve(Request {
+                        attempt: ATTEMPT,
+                        number: 1,
+                        index: 0
+                    })?,
+                    b"abc"
+                );
+                Ok(())
+            },
+            || fs::symlink_metadata(&path),
+        );
+        fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), id);
+    }
+
+    #[test]
+    fn identical_replacement_and_symlink_block_confirmation() {
+        let dir = std::env::temp_dir().join(format!("lucifer-source-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("source");
+        let other = dir.join("other");
+        fs::write(&path, b"abc").unwrap();
+        fs::write(&other, b"abc").unwrap();
+        let source = File::open(&path).unwrap();
+        let planned = Source::plan(source, None).unwrap();
+        fs::rename(&other, &path).unwrap();
+        let result = planned.transfer(ATTEMPT, |_| Ok(()), || fs::symlink_metadata(&path));
+        assert!(matches!(result, Err(Error::Changed)));
+
+        let planned = Source::plan(File::open(&path).unwrap(), None).unwrap();
+        symlink(&path, &other).unwrap();
+        let result = planned.transfer(ATTEMPT, |_| Ok(()), || fs::symlink_metadata(&other));
+        assert!(matches!(result, Err(Error::Changed)));
+        fs::remove_file(other).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn changed_handle_blocks_confirmation_even_with_old_lookup_metadata() {
+        let path = std::env::temp_dir().join(format!("lucifer-length-{}", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"abc").unwrap();
+        let before = file.metadata().unwrap();
+        let planned = Source::plan(file.try_clone().unwrap(), None).unwrap();
+        file.set_len(2).unwrap();
+        let result = planned.transfer(ATTEMPT, |_| Ok(()), || Ok(before));
+        fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(Error::Changed)));
+    }
+}
