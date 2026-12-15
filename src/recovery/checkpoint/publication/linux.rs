@@ -2074,6 +2074,15 @@ mod tests {
 
     #[test]
     fn bad_first_chunk_leaves_the_pending_tail_unacknowledged_on_restart() -> io::Result<()> {
+        check_bad_first_chunk("bad-first", false)
+    }
+
+    #[test]
+    fn bad_first_chunk_preserves_the_acknowledged_tail_on_restart() -> io::Result<()> {
+        check_bad_first_chunk("bad-first-acked-tail", true)
+    }
+
+    fn check_bad_first_chunk(case: &str, checkpoint_tail: bool) -> io::Result<()> {
         use crate::recovery::{
             checkpoint::{
                 SourceConfirmation,
@@ -2082,7 +2091,7 @@ mod tests {
             readback,
         };
 
-        let dir = std::env::temp_dir().join(format!("lucifer-bad-first-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lucifer-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let (mut bytes, partial) = two_chunk_stage(&dir, StageChange::DamageBoth)?;
         let split = crate::layout::CHUNK_SIZE as usize;
@@ -2114,13 +2123,21 @@ mod tests {
         let first = batch.request(attempt, 0).unwrap();
         let tail = batch.request(attempt, 1).unwrap();
         batch.receive(tail, &bytes[split..]).unwrap();
+        if checkpoint_tail {
+            let ack = batch
+                .flush_if_due(batch.deadline().unwrap(), false)?
+                .unwrap();
+            assert_eq!(ack.generation(), 2);
+            assert!(ack.requests().eq([tail]));
+        }
         bytes[0] ^= 1;
         assert!(matches!(
             batch.receive(first, &bytes[..split]),
             Err(BatchError::Digest)
         ));
         assert!(matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
-        assert!(receiver.store.journal.appended.is_none());
+        let appended = receiver.store.journal.appended;
+        assert_eq!(appended, checkpoint_tail.then_some(2));
         let confirmed = SourceConfirmation {
             attempt,
             manifest_id: manifest.id(),
@@ -2132,7 +2149,7 @@ mod tests {
         assert!(!receiver.store.journal.intent);
         drop(receiver);
 
-        // Only the tail write reached disk. Replay the empty correction from generation 1.
+        // The stage is identical in both cases. Only the durable journal differs.
         bytes[0] ^= 1;
         bytes[split - 1] = 0;
         assert_eq!(fs::read(partial)?, bytes);
@@ -2141,11 +2158,21 @@ mod tests {
             nonce: 92,
             ..attempt
         };
-        let mut receiver = recover(retry.nonce, 1, &[]).unwrap();
-        assert!(receiver.bitmap().missing().eq([0, 1]));
+        let recorded: &[u32] = if checkpoint_tail { &[1] } else { &[] };
+        let mut receiver = recover(retry.nonce, appended.unwrap_or(1), recorded).unwrap();
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), recorded);
+        let missing: &[u32] = if checkpoint_tail { &[0] } else { &[0, 1] };
+        assert!(receiver.bitmap().missing().eq(missing.iter().copied()));
         let mut batch = receiver.batch(&manifest).unwrap();
         batch.request(retry, 0).unwrap();
-        batch.request(retry, 1).unwrap();
+        if checkpoint_tail {
+            assert!(matches!(
+                batch.request(retry, 1),
+                Err(BatchError::Duplicate)
+            ));
+        } else {
+            batch.request(retry, 1).unwrap();
+        }
         drop(batch);
         drop(receiver);
         fs::remove_dir_all(dir)
