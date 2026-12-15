@@ -60,17 +60,21 @@ impl<'a, R: Read + Seek> Sender<'a, R> {
             return Err(Error::Duplicate);
         }
 
-        self.buffer.resize((range.end - range.start) as usize, 0);
+        let len = range.end - range.start;
         self.source
             .seek(SeekFrom::Start(range.start))
             .map_err(Error::Io)?;
-        self.source
-            .read_exact(&mut self.buffer)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::UnexpectedEof => Error::SourceChanged,
-                _ => Error::Io(error),
-            })?;
-        if Some(blake3::hash(&self.buffer).as_bytes()) != self.manifest.chunk_digest(index) {
+        self.buffer.clear();
+        self.buffer.reserve_exact(len as usize);
+        // A clean short read indicates shrinkage. Preserve explicit reader errors.
+        let read = self
+            .source
+            .take(len)
+            .read_to_end(&mut self.buffer)
+            .map_err(Error::Io)?;
+        if read as u64 != len
+            || Some(blake3::hash(&self.buffer).as_bytes()) != self.manifest.chunk_digest(index)
+        {
             return Err(Error::SourceChanged);
         }
         *slot |= bit;
@@ -131,6 +135,45 @@ mod tests {
             matches!(sender.serve(request(1, 0)), Err(Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
         );
         assert!(matches!(sender.serve(request(2, 0)), Err(Error::Inactive)));
+    }
+
+    #[test]
+    fn partial_chunk_read_errors_preserve_the_cause_and_close_the_attempt() {
+        struct FailingSource {
+            prefix: Cursor<&'static [u8]>,
+            error: io::ErrorKind,
+        }
+        impl Seek for FailingSource {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.prefix.seek(pos)
+            }
+        }
+        impl Read for FailingSource {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.prefix.position() == 1 {
+                    return Err(self.error.into());
+                }
+                self.prefix.read(buf)
+            }
+        }
+
+        let bytes = fixture(b"abc");
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        for error in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let mut source = FailingSource {
+                prefix: Cursor::new(b"a"),
+                error,
+            };
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            assert!(
+                matches!(sender.serve(request(1, 0)), Err(Error::Io(e)) if e.kind() == error),
+                "{error:?}"
+            );
+            assert!(matches!(sender.serve(request(2, 0)), Err(Error::Inactive)));
+        }
     }
 
     #[test]
