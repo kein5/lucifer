@@ -127,6 +127,37 @@ then release the lock. A fresh invocation can change route after reauthenticatio
 and recovery. No live handoff, plaintext TCP or automatic speed inference from
 RTT. Revisit encrypted direct TCP only after an equal-guarantee LAN comparison.
 
+### Connection health and work progress (P-01)
+
+Keep SSH and any selected QUIC connection responsive through result delivery.
+Configure finite QUIC idle timeouts at both ends and keep-alive below both
+peers' effective limits. SSH traffic cannot keep QUIC alive. A 60-second idle
+timeout per peer and a 15-second keep-alive interval are trial candidates
+to confirm by measurement, with no availability guarantee. The attempt
+admission window above is independent. Retiring QUIC early would require
+an explicit negotiated transition and is deferred.
+
+Reserve execution time for timers and authenticated control responses even
+during hashing, writes and sync. Report the phase, monotonic work counters,
+current I/O operation and elapsed time over control. Track two clocks.
+
+- **Responsiveness.** Reset the channel deadline only on authenticated
+  responses or valid transport liveness evidence for that channel. On loss,
+  stop new requests and report the affected channel.
+- **Work.** Advance on bytes actually hashed or checked, new ranges received,
+  verified or written, and sync or publication milestones. Report slow I/O
+  from start through completion. Repeated reports, elapsed time and keep-alive
+  cannot renew a work deadline. Warn, then request cancellation at the phase
+  stall limit. Release requires measured limits and tuning guidance for each
+  phase, including healthy slow storage.
+
+Cancellation requests do not guarantee cancellation of blocked OS calls.
+Keep the lock until writers finish and local publication evidence is secured.
+After rename, finish local sync and receipt work where possible or preserve
+the uncertain result. Never report a known publication as unpublished.
+A caller missing the result must query before retrying. Negotiate required
+control features and reject unsupported versions before processing frames.
+
 ## 4. Manifest and transfer contract
 
 The sender opens the file once and computes independent BLAKE3-256 digests
@@ -180,13 +211,48 @@ binding and generation. Sync initial metadata before acknowledging progress.
 Check logical capacity and quota up front and handle later exhaustion. Keep
 partial work private on failure. Never use file length as a progress counter.
 
-**Checkpoints.** A single coordinator owns the bitmap. Workers move a range
-from missing to in-flight, verify its bytes against the authenticated manifest,
-then write at the derived offset and report it as pending. A bad incoming
-digest stops the attempt. Every 64 MiB, one second or end of input, close the
-batch and wait for its writes. Sync the data first. Append a generation-numbered,
-length-bounded, checksummed journal record of completed indices and sync the
-journal. Only then acknowledge those indices. A sync failure prevents the ACK.
+**Receive capacity and checkpoints (P-02).** One coordinator owns the bitmap.
+A range follows this path on success.
+
+```text
+Missing → Assigned → ReceivedAndVerified → WrittenPending → Checkpointed → DurableAckSent
+```
+
+A range request reserves capacity and authorizes one assignment. No extra
+credit frame is required. Verify the exact length and digest before writing
+at the derived offset. A bad digest stops the attempt. The sender may reuse
+the payload when the transport releases it. The receiver may reuse it after
+verification and write completion when no references remain. Keep pending
+range metadata without retaining payloads. Neither buffer reuse, transport
+ACKs nor new requests confer durable progress.
+
+Account for these limits separately.
+
+- Each endpoint has eight 4 MiB application payload slots (32 MiB). Track
+  transport windows, internally retained data and OS dirty pages separately.
+- Reserve each assigned range once through verification, writing and pending
+  sync. Release its reservation at checkpoint completion. Stop issuing new
+  requests at either capacity limit. Resume as capacity permits without
+  waiting for delivery of a durable ACK. Measure budget backpressure
+  separately from unnecessary ACK waits with free capacity.
+- The current coordinator allows eight outstanding requests and sixteen
+  total outstanding plus pending slots (at most 64 MiB). A larger 128 MiB
+  reservation budget is a candidate for measurement with multiple batches.
+  It neither changes the payload pool nor guarantees that capacity.
+
+Freeze completed writes at sixteen chunks (64 MiB for full chunks, possibly
+less with a short tail), one second from the first pending write, or end of
+input, whichever comes first. Later arrivals never postpone the timer.
+Poll independently of new arrivals. Flush a nonempty remainder and never
+ACK an empty batch. Outstanding replies stay in flight. Later work cannot
+extend the frozen set. These are the current batching settings to validate
+by measurement, with no guaranteed rate or sync latency.
+
+For that set, require completed writes, sync data, append a bounded checksummed
+delta with the next generation and completed indices, then sync the journal
+and recheck identities. Only then mark the set `Checkpointed` and send its
+durable ACK. A write or sync failure withholds the affected ACK and requires
+recovery. Even a lost ACK can leave a complete record eligible for revalidation.
 At 50 GiB the bitmap holds 12,800 bits (1,600 bytes).
 
 **Restart and repair (P-03).** Keep one append-only journal per job. Bound
@@ -354,6 +420,19 @@ before installation.
    state. Treat 256 MiB per endpoint as a measurement target. CI smoke tests
    cannot establish network or storage guarantees.
 
+### Liveness and flow acceptance (P-01, P-02)
+
+| Case | Exercise and required observation |
+| --- | --- |
+| LIV-01 | Verify for at least 120 seconds without QUIC payload traffic. Keep both channels alive, advance verification and complete. |
+| LIV-02 | Freeze the peer or cut a channel. Stop new requests by the configured deadline, classify the result correctly and retain locks while writers run. |
+| LIV-03 | Keep responding to probes while work stops. Warn and request cancellation on the independent phase deadline. |
+| LIV-04 | Cut control just before and just after rename. Preserve actual publication evidence and resolve by authenticated query. |
+| FLOW-01 | With fast mock I/O, reuse eight buffers to reach 64 MiB of full chunks before the one-second timer. |
+| FLOW-02 | Stop after buffer release before checkpoint. Withhold the ACK and resend unrecorded work after restart. |
+| FLOW-03 | Flood requests during slow writes and sync. Respect both limits, service control and withhold affected ACKs on injected failure. |
+| FLOW-04 | Exercise small files, slow input and empty input. The timer and end-of-input flush independently without hangs or spurious ACKs. |
+
 ### Recovery acceptance (P-03)
 
 Use a deterministic clock and fault-injectable I/O first, then process exits
@@ -387,6 +466,8 @@ evidence and consequences here.
 | Runtime | Rust and one binary on both hosts. Requires prior installation. | An SFTP-only wrapper reduces setup but cannot own remote checkpoints. |
 | Direct route | Quinn over UDP with SSH-bound mutual TLS. Requires reachable UDP. | Direct TCP won loopback but needs a secure equivalent and real-path evidence. |
 | Fallback | SSH stdio, also the first implementation milestone. Lower observed throughput. | Live switching adds overlapping writer and authorization risks. |
+| Liveness (P-01, 2026-12-16) | Maintain both active channels and time actual work separately. Costs probe traffic and tuning. | A single timer can interrupt long verification or let probes conceal a stall. |
+| Flow (P-02, 2026-12-16) | Recycle payloads while tracking unsynced ranges separately. Costs bounded metadata and accounting. | Holding eight buffers until ACK can stall at 32 MiB before a full batch. |
 | Integrity | Fixed 4 MiB BLAKE3 chunks and independent whole-file readback. Costs extra reads. | Prefix-only resume has smaller state but discards valid work after damage. |
 | Recovery | Receiver-owned bitmap, synced journal and queryable receipts. Requires private storage. | A length or success code cannot prove range integrity or resolve a lost reply. |
 | Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
