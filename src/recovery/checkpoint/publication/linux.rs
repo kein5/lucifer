@@ -107,6 +107,11 @@ impl<J: ReplayJournal> LinuxStore<J> {
     ) -> Result<Coordinator<Self>, RecoveryError> {
         let mut store = Self::resume(parent, request.final_name, request.job, load)
             .map_err(RecoveryError::Io)?;
+        // Rewriting missing chunks cannot remove a suffix outside the layout.
+        // Preserve the entire file for reconciliation instead of trimming it.
+        if store.stage.metadata().map_err(RecoveryError::Io)?.len() > manifest.layout().size() {
+            return Err(RecoveryError::Io(io::ErrorKind::InvalidData.into()));
+        }
         let journal = &store.journal;
         let generation = journal
             .last_generation()
@@ -287,7 +292,7 @@ mod tests {
     pub(super) struct Log {
         receipt: bool,
         saved: Option<Binding<'static>>,
-        corrected: std::cell::OnceCell<Vec<u32>>,
+        corrected: std::rc::Rc<std::cell::OnceCell<Vec<u32>>>,
         fail_sync: bool,
         replayed: u64,
         appended: Option<u64>,
@@ -661,6 +666,37 @@ mod tests {
         assert!(ack.attempt() == attempt);
         assert!(
             matches!(overflow, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_stage_preserves_the_suffix_without_recording_progress() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-oversize-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let (name, log) = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(name);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        fs::write(&partial, b"partmore!")?;
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+        let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+            let (name, mut journal) = load_fixture(file)?;
+            journal.saved = Some(saved);
+            journal.corrected = correction.clone();
+            Ok((name, journal))
+        });
+        let error = result.err();
+        assert_eq!(fs::read(&partial)?, b"partmore!");
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
+        assert!(!dir.join("final").try_exists()?);
+        fs::remove_dir_all(dir)?;
+        assert!(correction.get().is_none());
+        assert!(
+            matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
         );
         Ok(())
     }
