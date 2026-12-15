@@ -3,7 +3,11 @@ mod namespace;
 mod stage;
 
 use super::{CheckpointStore, Digest, File, PublicationStore, RenameError, io};
-use crate::{linux::lookup, recovery::checkpoint::batch::StageStore};
+use crate::{
+    linux::lookup,
+    manifest::Manifest,
+    recovery::{self, Bitmap, RecoveryError, checkpoint::batch::StageStore, reconcile::Binding},
+};
 use std::{
     ffi::CString,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -30,9 +34,18 @@ pub trait Journal {
     /// Return the identity recorded at initialization, independent of the live path.
     fn stage_identity(&self) -> io::Result<StageIdentity>;
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()>;
-    fn sync(&mut self) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
     fn sync_intent(&mut self, stage: &File, digest: Digest) -> io::Result<()>;
     fn sync_receipt(&mut self) -> io::Result<()>;
+}
+
+/// A replayed journal with an immutable snapshot of the last durable generation.
+pub trait ReplayJournal: Journal {
+    fn binding(&self) -> Binding<'_>;
+    fn recorded_indices(&self) -> &[u32];
+    /// Write a replacement generation, including when no ranges survived.
+    /// The caller syncs the journal before exposing the recovered bitmap.
+    fn write_correction(&self, good: &mut dyn Iterator<Item = u32>) -> io::Result<()>;
 }
 
 pub struct LinuxStore<J> {
@@ -74,12 +87,41 @@ fn reopen_private(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
     Ok(file)
 }
 
+impl<J: ReplayJournal> LinuxStore<J> {
+    /// Replay under the destination lock and rehash the reopened stage.
+    /// Supply the authenticated request and the validated private parent.
+    /// Load complete records without modifying the journal. Keep exclusive
+    /// control of the parent through receipt sync.
+    pub fn recover(
+        parent: File,
+        request: &Binding<'_>,
+        manifest: &Manifest<'_>,
+        load: impl FnOnce(File) -> io::Result<(String, J)>,
+    ) -> Result<(Self, Bitmap), RecoveryError> {
+        let mut store = Self::resume(parent, request.final_name, request.job, load)
+            .map_err(RecoveryError::Io)?;
+        let journal = &store.journal;
+        let map = recovery::recover(
+            &journal.binding(),
+            request,
+            manifest,
+            &mut store.stage,
+            journal.recorded_indices(),
+            |good| {
+                journal.write_correction(good)?;
+                journal.sync()
+            },
+        )?;
+        Ok((store, map))
+    }
+}
+
 impl<J: Journal> LinuxStore<J> {
     /// Reacquire the destination lock before loading the existing job.
     /// The loader must authenticate the binding and return the recorded stage
     /// name without modifying the journal. Keep exclusive control of the private
     /// parent through receipt sync, as for creation.
-    pub fn resume(
+    fn resume(
         parent: File,
         destination: &str,
         job: u128,
@@ -233,6 +275,9 @@ mod tests {
     #[derive(Default)]
     pub(super) struct Log {
         receipt: bool,
+        saved: Option<Binding<'static>>,
+        corrected: std::cell::OnceCell<Vec<u32>>,
+        fail_sync: bool,
         identity: Option<StageIdentity>,
     }
     impl Log {
@@ -251,8 +296,12 @@ mod tests {
         fn append(&mut self, _: u64, _: &[u32]) -> io::Result<()> {
             unreachable!()
         }
-        fn sync(&mut self) -> io::Result<()> {
-            unreachable!()
+        fn sync(&self) -> io::Result<()> {
+            assert!(self.corrected.get().is_some());
+            if self.fail_sync {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
         }
         fn sync_intent(&mut self, _: &File, _: Digest) -> io::Result<()> {
             Ok(())
@@ -361,6 +410,77 @@ mod tests {
         store.stage().write_all(b"part")?;
         store.sync_data()?;
         Ok(store)
+    }
+
+    impl ReplayJournal for Log {
+        fn binding(&self) -> Binding<'_> {
+            self.saved.unwrap()
+        }
+        fn recorded_indices(&self) -> &[u32] {
+            &[0]
+        }
+        fn write_correction(&self, good: &mut dyn Iterator<Item = u32>) -> io::Result<()> {
+            self.corrected.set(good.collect()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn restart_rehashes_the_locked_stage_before_returning_progress() -> io::Result<()> {
+        use crate::recovery::reconcile::{BindingError, Direction};
+        let dir = std::env::temp_dir().join(format!("lucifer-rehash-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = Binding {
+            job: 7,
+            initiator: b"client",
+            agent: b"server",
+            direction: Direction::Push,
+            source: b"source",
+            parent: b"parent",
+            final_name: "final",
+            manifest_id: manifest.id(),
+            expected: None,
+            no_replace: true,
+        };
+        let recover = |request, fail_sync| {
+            LinuxStore::recover(File::open(&dir).unwrap(), request, &manifest, |file| {
+                let (name, mut log) = load_fixture(file)?;
+                log.saved = Some(saved);
+                log.fail_sync = fail_sync;
+                Ok((name, log))
+            })
+        };
+        let wrong = Binding {
+            source: b"other",
+            ..saved
+        };
+        assert!(matches!(
+            recover(&wrong, false),
+            Err(RecoveryError::Binding(BindingError::Conflict))
+        ));
+        for bytes in [b"part".as_slice(), b"partMORE", b"partmore"] {
+            fs::write(&path, bytes)?;
+            assert!(
+                matches!(recover(&saved, true), Err(RecoveryError::Io(e)) if e.kind()==io::ErrorKind::StorageFull)
+            );
+            let (store, map) = recover(&saved, false).unwrap();
+            let intact = bytes == b"partmore";
+            assert_eq!(map.missing().next(), (!intact).then_some(0));
+            assert_eq!(
+                store.journal.corrected.get().unwrap(),
+                &if intact { vec![0] } else { vec![] }
+            );
+            assert!(
+                matches!(recover(&saved, false), Err(RecoveryError::Io(e)) if e.kind()==io::ErrorKind::WouldBlock)
+            );
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        fs::remove_dir_all(dir)
     }
 
     #[test]
