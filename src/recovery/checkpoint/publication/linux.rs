@@ -3111,6 +3111,16 @@ mod tests {
         DamagedAfterSyncFailure,
     }
 
+    #[track_caller]
+    fn assert_entry_absent(path: &std::path::Path) {
+        // A dangling symlink still occupies the name.
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => panic!("cannot inspect {path:?}: {e}"),
+            Ok(meta) => panic!("unexpected entry at {path:?}: {:?}", meta.file_type()),
+        }
+    }
+
     fn replay_parent_log(
         file: File,
         saved: Binding<'static>,
@@ -3180,7 +3190,7 @@ mod tests {
         ));
         assert!(!receiver.store.journal.intent);
         assert!(!receiver.store.journal.receipt);
-        assert!(!moved.join("final").try_exists()?);
+        assert_entry_absent(&moved.join("final"));
         assert!(fs::read_dir(path)?.next().is_none());
         drop(receiver);
 
@@ -3215,7 +3225,7 @@ mod tests {
             ));
             assert!(!receiver.store.journal.intent);
             assert!(!receiver.store.journal.receipt);
-            assert!(!moved.join("final").try_exists()?);
+            assert_entry_absent(&moved.join("final"));
         }
         Ok(receiver)
     }
@@ -3308,8 +3318,8 @@ mod tests {
 
         if matches!(stage, BlockedStage::Moved) {
             assert_blocked(12, io::ErrorKind::NotFound)?;
-            assert!(!destination.try_exists()?);
-            assert!(!partial.try_exists()?);
+            assert_entry_absent(&destination);
+            assert_entry_absent(&partial);
             assert!(StageIdentity::from(&fs::metadata(&relocated)?) == identity);
             assert_eq!(fs::read(&relocated)?, b"partmore");
             fs::rename(&relocated, &partial)?;
@@ -3318,7 +3328,7 @@ mod tests {
             let copy_id = StageIdentity::from(&fs::metadata(&partial)?);
             assert!(copy_id != identity);
             assert_blocked(12, io::ErrorKind::InvalidData)?;
-            assert!(!destination.try_exists()?);
+            assert_entry_absent(&destination);
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == copy_id);
             assert_eq!(fs::read(&partial)?, b"partmore");
             fs::rename(&partial, moved.join("preserved-copy"))?;
@@ -3337,7 +3347,7 @@ mod tests {
             ));
             assert!(!receiver.store.journal.intent);
             assert!(!receiver.store.journal.receipt);
-            assert!(!destination.try_exists()?);
+            assert_entry_absent(&destination);
             assert_eq!(fs::read(&partial)?, b"PARTmore");
             resend_parent_chunk(&mut receiver, manifest, retry)?;
             check_stage()?;
@@ -3351,7 +3361,7 @@ mod tests {
         ));
         assert!(!receiver.store.journal.intent);
         assert!(!receiver.store.journal.receipt);
-        assert!(!destination.try_exists()?);
+        assert_entry_absent(&destination);
         receiver.commit(manifest, Some(retry), None).unwrap();
         assert!(StageIdentity::from(&fs::metadata(&second)?) == second_id);
         assert_eq!(fs::read(second)?, b"old");
@@ -3427,7 +3437,7 @@ mod tests {
                 ));
                 assert!(!receiver.store.journal.intent);
                 assert!(!receiver.store.journal.receipt);
-                assert!(!moved.join("final").try_exists()?);
+                assert_entry_absent(&moved.join("final"));
                 assert!(fs::read_dir(&path)?.next().is_none());
                 assert_eq!(fs::read(&partial)?, b"partMORE");
 
@@ -3453,7 +3463,7 @@ mod tests {
             ));
             assert!(!receiver.store.journal.intent);
             assert!(!receiver.store.journal.receipt);
-            assert!(!moved.join("final").try_exists()?);
+            assert_entry_absent(&moved.join("final"));
             assert!(fs::read_dir(&path)?.next().is_none());
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, b"partmore");
@@ -3485,7 +3495,7 @@ mod tests {
             }
         );
         assert!(receiver.store.journal.receipt);
-        assert!(!partial.try_exists()?);
+        assert_entry_absent(&partial);
         let verified = moved.join("final");
         assert!(StageIdentity::from(&fs::metadata(&verified)?) == identity);
         assert_eq!(fs::read(verified)?, b"partmore");
