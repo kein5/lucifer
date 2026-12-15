@@ -477,6 +477,15 @@ mod tests {
 
     #[test]
     fn restart_after_partial_write_retries_only_the_unlogged_chunk() {
+        check_partial_write_restart(false);
+    }
+
+    #[test]
+    fn restart_retries_both_damaged_tail_and_matching_unlogged_chunk() {
+        check_partial_write_restart(true);
+    }
+
+    fn check_partial_write_restart(damage_tail: bool) {
         let split = CHUNK_SIZE as usize;
         let mut data = vec![0; split + 1];
         data[..3].copy_from_slice(b"abc");
@@ -509,8 +518,11 @@ mod tests {
         assert_eq!(store.data.get_ref(), &data);
         assert_eq!(store.logged, [1]);
 
+        if damage_tail {
+            store.data.get_mut()[split] ^= 1;
+        }
         let saved = binding(&manifest);
-        let mut corrected = Vec::new();
+        let mut corrected = None;
         let map = recover(
             &saved,
             &saved,
@@ -518,25 +530,35 @@ mod tests {
             &mut store.data,
             &store.logged,
             |indices| {
-                corrected.extend(indices);
+                corrected = Some(indices.collect::<Vec<_>>());
                 Ok(())
             },
         )
         .unwrap();
-        assert_eq!(corrected, [1]);
-        store.logged = corrected;
+        store.logged = corrected.expect("recovery must persist even an empty checkpoint");
+        assert_eq!(store.logged, if damage_tail { vec![] } else { vec![1] });
         store.write_budget = None;
         let retry = Attempt {
             nonce: ATTEMPT.nonce + 1,
             ..ATTEMPT
         };
         let mut resumed = Coordinator::new(store, map, ack.generation() + 1, retry.nonce);
-        assert!(resumed.bitmap().missing().eq([0]));
+        let missing: &[u32] = if damage_tail { &[0, 1] } else { &[0] };
+        assert!(resumed.bitmap().missing().eq(missing.iter().copied()));
         let mut batch = resumed.batch(&manifest).unwrap();
-        assert!(matches!(batch.request(retry, 1), Err(Error::Duplicate)));
-        let request = batch.request(retry, 0).unwrap();
-        batch.receive(request, &data[..split]).unwrap();
-        assert!(batch.finish().unwrap().requests().eq([request]));
+        let tail = if damage_tail {
+            let tail = batch.request(retry, 1).unwrap();
+            batch.receive(tail, &data[split..]).unwrap();
+            Some(tail)
+        } else {
+            assert!(matches!(batch.request(retry, 1), Err(Error::Duplicate)));
+            None
+        };
+        let first = batch.request(retry, 0).unwrap();
+        batch.receive(first, &data[..split]).unwrap();
+        let ack = batch.finish().unwrap();
+        assert!(ack.requests().eq(tail.into_iter().chain([first])));
+        assert_eq!(resumed.store.data.get_ref(), &data);
         assert!(resumed.bitmap().missing().next().is_none());
     }
 
