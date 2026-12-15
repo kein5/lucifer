@@ -2252,7 +2252,16 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restart_after_tail_ack_requires_a_single_stage_link() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_requires_a_single_stage_link",
+            TailRestart::LinkedStage,
+        )
+    }
+
     enum TailRestart {
+        LinkedStage,
         StageCopy,
         OccupiedDestination,
         Acknowledged,
@@ -2277,6 +2286,7 @@ mod tests {
                 | TailRestart::AcknowledgedWithDamagedFirst
                 | TailRestart::OccupiedDestination
                 | TailRestart::StageCopy
+                | TailRestart::LinkedStage
         );
         let damaged_first = matches!(
             state,
@@ -2379,6 +2389,24 @@ mod tests {
             fs::rename(destination, dir.join("other"))?;
             attempt.nonce = 94;
         }
+        if matches!(state, TailRestart::LinkedStage) {
+            let alias = dir.join("alias");
+            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
+            fs::hard_link(&partial, &alias)?;
+            assert!(matches!(
+                recover(attempt, 4, &[0, 1]),
+                Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(!dir.join("final").try_exists()?);
+            for path in [&partial, &alias] {
+                let meta = fs::symlink_metadata(path)?;
+                assert!(StageIdentity::from(&meta) == stage_id);
+                assert_eq!(meta.nlink(), 2);
+            }
+            assert_eq!(fs::read(&partial)?, bytes);
+            fs::remove_file(alias)?;
+            attempt.nonce = 94;
+        }
         if matches!(state, TailRestart::StageCopy) {
             let original = partial.with_extension("original");
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
@@ -2408,7 +2436,8 @@ mod tests {
         let (retained, missing): (&[u32], &'static [u32]) = match state {
             TailRestart::Acknowledged
             | TailRestart::OccupiedDestination
-            | TailRestart::StageCopy => (&[0, 1], &[]),
+            | TailRestart::StageCopy
+            | TailRestart::LinkedStage => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
             TailRestart::Pending => (&[0], &[1]),
             TailRestart::PendingWithDamagedFirst => (&[], &[0, 1]),
