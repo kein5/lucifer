@@ -72,7 +72,7 @@ pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
 impl<J> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
     /// Supply the manifest layout and estimated additional metadata bytes.
-    /// This checks current filesystem space only. Later writes can still fail.
+    /// Check current filesystem space and user quota. Later writes can still fail.
     /// The initializer receives the private namespace handle, stage name and
     /// stage handle. It must durably bind the stage identity to the job.
     /// Leave the private file intact on any failure for later reconciliation.
@@ -83,10 +83,32 @@ impl<J> LinuxStore<J> {
         metadata_bytes: u64,
         initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
+        Self::create_checked(
+            parent,
+            destination,
+            layout,
+            metadata_bytes,
+            super::quota::check,
+            initialize,
+        )
+    }
+
+    fn create_checked(
+        parent: File,
+        destination: &str,
+        layout: Layout,
+        metadata_bytes: u64,
+        quota: impl FnOnce(&File, u128) -> io::Result<()>,
+        initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
+    ) -> io::Result<Self> {
         let destination = destination_name(destination)?;
         let namespace = super::namespace::open(&parent)?;
         let lock = super::namespace::lock(&namespace, &destination)?;
         super::capacity::check(parent.as_raw_fd(), layout, metadata_bytes)?;
+        quota(
+            &parent,
+            u128::from(layout.size()) + u128::from(metadata_bytes),
+        )?;
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;
@@ -135,12 +157,72 @@ mod tests {
         assert_eq!(entries, 2); // prior work and the private lock namespace
     }
 
+    #[test]
+    fn quota_errors_stop_before_staging_and_preserve_prior_work() {
+        let dir = std::env::temp_dir().join(format!("lucifer-quota-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let old = dir.join(format!("{PREFIX}old"));
+        fs::write(&old, b"keep").unwrap();
+        let errors = [libc::EDQUOT, libc::ENOSYS, libc::EPERM].map(|code| {
+            let result = LinuxStore::create_checked(
+                File::open(&dir).unwrap(),
+                &format!("final-{code}"),
+                Layout::new(1).unwrap(),
+                4096,
+                |_, bytes| {
+                    assert_eq!(bytes, 4097);
+                    Err(io::Error::from_raw_os_error(code))
+                },
+                |_, _, _| Ok(()),
+            );
+            result.err().and_then(|e| e.raw_os_error())
+        });
+        let entries = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(fs::read(old).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            errors,
+            [Some(libc::EDQUOT), Some(libc::ENOSYS), Some(libc::EPERM)]
+        );
+        assert_eq!(entries, 2);
+    }
+
+    #[test]
+    fn public_create_propagates_unavailable_user_quota() {
+        let dir = std::env::temp_dir().join(format!("lucifer-quota-probe-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let parent = File::open(&dir).unwrap();
+        let probe = super::super::quota::check(&parent, 4097);
+        let result =
+            LinuxStore::create(parent, "final", Layout::new(1).unwrap(), 4096, |_, _, _| {
+                Ok(())
+            });
+        let entries = fs::read_dir(&dir).unwrap().count();
+        fs::remove_dir_all(dir).unwrap();
+        match probe {
+            Err(e) => {
+                assert_eq!(result.err().unwrap().kind(), e.kind());
+                assert_eq!(entries, 1);
+            }
+            Ok(()) => {
+                result.unwrap();
+            }
+        }
+    }
+
     fn create_small<J>(
         parent: File,
         name: &str,
         initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
     ) -> io::Result<LinuxStore<J>> {
-        LinuxStore::create(parent, name, Layout::new(1).unwrap(), 4096, initialize)
+        LinuxStore::create_checked(
+            parent,
+            name,
+            Layout::new(1).unwrap(),
+            4096,
+            |_, _| Ok(()),
+            initialize,
+        )
     }
 
     #[test]
