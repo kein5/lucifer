@@ -1988,6 +1988,75 @@ mod tests {
     }
 
     #[test]
+    fn recovery_reuses_only_the_recorded_tail_of_an_intact_stage() -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::{Attempt, Error as BatchError};
+
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-recorded-tail-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let split = crate::layout::CHUNK_SIZE as usize;
+        let mut bytes = vec![7; split];
+        bytes.push(42);
+        let mut store = create_fixture(
+            File::open(&dir)?,
+            "final",
+            7,
+            &bytes,
+            4096,
+            |mut file, name, stage| {
+                write_fixture(&mut file, name, stage)?;
+                Log::recorded(stage)
+            },
+        )?;
+        store.stage().write_all(&bytes)?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        drop(store);
+
+        let encoded = plan(
+            &mut bytes.as_slice(),
+            Layout::new(bytes.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 91,
+        };
+        let mut receiver = LinuxStore::recover(
+            File::open(&dir)?,
+            &saved,
+            &manifest,
+            attempt.nonce,
+            |file| {
+                let mut log = load_fixture(file)?;
+                log.saved = Some(saved);
+                log.recorded = Some(&[1]);
+                Ok(log)
+            },
+        )
+        .unwrap();
+        assert_eq!(receiver.store.journal.corrected.get().unwrap(), &[1]);
+        assert!(receiver.bitmap().missing().eq([0]));
+
+        let mut batch = receiver.batch(&manifest).unwrap();
+        assert!(matches!(
+            batch.request(attempt, 1),
+            Err(BatchError::Duplicate)
+        ));
+        let request = batch.request(attempt, 0).unwrap();
+        batch.receive(request, &bytes[..split]).unwrap();
+        let ack = batch.finish()?;
+        assert!(ack.requests().eq([request]));
+        assert!(receiver.bitmap().missing().next().is_none());
+        drop(receiver);
+        assert_eq!(fs::read(partial)?, bytes);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn failed_correction_sync_requires_fresh_validation_of_both_ranges() -> io::Result<()> {
         use std::{cell::OnceCell, rc::Rc};
 
