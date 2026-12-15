@@ -377,6 +377,7 @@ mod tests {
         name: String,
         saved: Option<Binding<'static>>,
         corrected: std::rc::Rc<std::cell::OnceCell<Vec<u32>>>,
+        fail_correction_write: bool,
         fail_sync: bool,
         replace_on_sync: Option<std::path::PathBuf>,
         create_on_sync: Option<std::path::PathBuf>,
@@ -699,6 +700,9 @@ mod tests {
             good: &mut dyn Iterator<Item = u32>,
         ) -> io::Result<()> {
             assert_eq!(Some(generation), self.replayed.checked_add(1));
+            if self.fail_correction_write {
+                return Err(io::Error::from_raw_os_error(libc::EDQUOT));
+            }
             self.corrected.set(good.collect()).unwrap();
             Ok(())
         }
@@ -1232,6 +1236,45 @@ mod tests {
             matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
         );
         Ok(())
+    }
+
+    #[test]
+    fn failed_correction_write_skips_sync_and_releases_the_lock() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-correction-write-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let recover = |nonce, fail_correction_write| {
+            LinuxStore::recover(
+                File::open(&dir).unwrap(),
+                &saved,
+                &manifest,
+                nonce,
+                |file| {
+                    let mut log = load_fixture(file)?;
+                    log.saved = Some(saved);
+                    log.fail_correction_write = fail_correction_write;
+                    Ok(log)
+                },
+            )
+        };
+
+        // Log::sync asserts that write_correction completed successfully.
+        assert!(matches!(
+            recover(91, true),
+            Err(RecoveryError::Io(e)) if e.raw_os_error() == Some(libc::EDQUOT)
+        ));
+        let receiver = recover(92, false).unwrap();
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert_eq!(
+            fs::read(dir.join(receiver.store.journal.stage_name()))?,
+            b"part"
+        );
+        drop(receiver);
+        fs::remove_dir_all(dir)
     }
 
     #[test]
