@@ -2980,6 +2980,53 @@ mod tests {
     }
 
     #[test]
+    fn reused_parent_path_isolates_locks_and_recovery_files() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-reuse-parent-{}", std::process::id()));
+        let path = dir.join("current");
+        let moved = dir.join("moved");
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let old = synced_fixture(&path)?;
+        let entry = ".lucifer/job-00000000000000000000000000000007";
+        let old_record = fs::read(path.join(entry))?;
+        fs::rename(&path, &moved)?;
+
+        // Reuse both the job ID and destination name in a new directory at the old path.
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let mut new = synced_fixture(&path)?;
+        new.stage().write_all(b"more")?;
+        new.sync_data()?;
+        let new_record = fs::read(path.join(entry))?;
+        assert_ne!(old_record, new_record);
+        let resume = |parent: &std::path::Path| {
+            LinuxStore::resume(File::open(parent)?, "final", 7, load_fixture)
+        };
+        for parent in [&moved, &path] {
+            assert!(matches!(resume(parent), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        }
+
+        drop(old);
+        let original = resume(&moved)?;
+        assert!(matches!(resume(&path), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(new);
+        let replacement = resume(&path)?;
+        assert_eq!(
+            fs::read(moved.join(original.journal.stage_name()))?,
+            b"part"
+        );
+        assert_eq!(
+            fs::read(path.join(replacement.journal.stage_name()))?,
+            b"partmore"
+        );
+        assert_eq!(fs::read(moved.join(entry))?, old_record);
+        assert_eq!(fs::read(path.join(entry))?, new_record);
+        assert!(!moved.join("final").try_exists()?);
+        assert!(!path.join("final").try_exists()?);
+        drop((original, replacement));
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn restart_rehashes_the_locked_stage_before_returning_progress() -> io::Result<()> {
         use crate::recovery::reconcile::BindingError;
         let dir = std::env::temp_dir().join(format!("lucifer-rehash-{}", std::process::id()));
