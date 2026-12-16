@@ -140,6 +140,7 @@ fn usage_errors() {
         &["pull", "lab:secret"],
         &["pull", "lab:secret", ""],
         &["push", "a", "lab:b", "c"],
+        &["pull", "lab:b", "a", "secret"],
         &["cp", "a", "lab:b"],
         &["status", "lab", "secret"],
         &["verify", "a"],
