@@ -4056,12 +4056,38 @@ mod tests {
 
     #[test]
     fn parent_error_after_sync_reaps_the_writer() -> io::Result<()> {
+        check_parent_failure(|writer| {
+            let check = |_writer: SyncedWriter<'_>| -> io::Result<()> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            };
+            assert_eq!(
+                check(writer).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        })
+    }
+
+    #[test]
+    fn parent_panic_after_sync_reaps_the_writer() -> io::Result<()> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        check_parent_failure(|writer| {
+            let payload = catch_unwind(AssertUnwindSafe(move || {
+                let _writer = writer;
+                panic!("parent check failed");
+            }))
+            .unwrap_err();
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"parent check failed"));
+        })
+    }
+
+    fn check_parent_failure(check: impl FnOnce(SyncedWriter<'_>)) -> io::Result<()> {
         use std::{
             io::Read,
             os::unix::process::ExitStatusExt,
             process::{Command, Stdio},
         };
-        const CHILD: &str = "LUCIFER_TEST_PARENT_ERROR";
+        const CHILD: &str = "LUCIFER_TEST_PARENT_FAILURE";
         if std::env::var_os(CHILD).is_some() {
             writeln!(io::stdout(), "\n{WRITER_READY}")?;
             return io::stdin().read_exact(&mut [0]);
@@ -4074,14 +4100,8 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let check = |child: &mut std::process::Child| -> io::Result<()> {
-            let _writer = wait_for_writer_sync(child, std::time::Duration::from_secs(30))?;
-            Err(io::ErrorKind::PermissionDenied.into())
-        };
-        assert_eq!(
-            check(&mut child).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        let writer = wait_for_writer_sync(&mut child, std::time::Duration::from_secs(30))?;
+        check(writer);
         assert_eq!(child.try_wait()?.unwrap().signal(), Some(libc::SIGKILL));
         Ok(())
     }
