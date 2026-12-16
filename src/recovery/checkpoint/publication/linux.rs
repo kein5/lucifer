@@ -1364,9 +1364,10 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let store = synced_fixture(&dir)?;
         let partial = dir.join(store.journal.stage_name());
-        let identity = store.journal.stage_identity()?;
+        let stage_id = store.journal.stage_identity()?;
         drop(store);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
         let record = fs::read(&entry)?;
 
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
@@ -1386,7 +1387,14 @@ mod tests {
         ));
         assert!(correction.get().is_none());
         assert_entry_absent(&dir.join("final"));
-        assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
+        assert!(
+            StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id,
+            "{case} replaced the stage"
+        );
+        assert!(
+            StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id,
+            "{case} replaced the journal"
+        );
         assert_eq!(fs::read(partial)?, b"part");
         assert_eq!(fs::read(entry)?, record);
         fs::remove_dir_all(dir)
