@@ -94,19 +94,22 @@ impl<J: Journal> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
     /// Supply the manifest layout and estimated additional metadata bytes.
     /// Check free space and the effective user quota where supported. Later writes can still fail.
-    /// The initializer receives the private namespace handle, stage name and
-    /// stage handle. It must durably bind the stage identity to the job.
+    /// The initializer receives the exclusive journal file, stage name and
+    /// stage handle. Write the initial binding and flush any buffered output
+    /// before returning. Creation syncs the file and its directory.
     /// Leave the private file intact on any failure for later reconciliation.
     pub fn create(
         parent: File,
         destination: &str,
+        job: u128,
         layout: Layout,
         metadata_bytes: u64,
-        initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
+        initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
         Self::create_checked(
             parent,
             destination,
+            job,
             layout,
             metadata_bytes,
             super::quota::query,
@@ -117,14 +120,23 @@ impl<J: Journal> LinuxStore<J> {
     pub(super) fn create_checked(
         parent: File,
         destination: &str,
+        job: u128,
         layout: Layout,
         metadata_bytes: u64,
         quota: impl FnOnce(&File, u128) -> io::Result<()>,
-        initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
+        initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
         let destination = destination_name(destination)?;
         let namespace = super::namespace::open(&parent)?;
         let lock = super::namespace::lock(&namespace, &destination)?;
+        let entry = component(&format!("job-{job:032x}"))?;
+        // Avoid an orphan stage on ordinary retries. Exclusive creation below
+        // still handles a concurrent claim under another destination lock.
+        match crate::linux::lookup(&namespace, &entry, libc::O_PATH | libc::O_NOFOLLOW) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         super::capacity::check(parent.as_raw_fd(), layout, metadata_bytes)?;
         quota(
             &parent,
@@ -134,7 +146,10 @@ impl<J: Journal> LinuxStore<J> {
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;
-        let journal = initialize(&namespace, &name, &stage)?;
+        let file = create_private(&namespace, &entry)?;
+        let journal = initialize(file.try_clone()?, &name, &stage)?;
+        file.sync_all()?;
+        namespace.sync_all()?;
         Self::from_locked_stage(parent, stage, component(&name)?, destination, journal, lock)
     }
 }
@@ -145,6 +160,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
+        io::Write,
         os::unix::fs::{DirBuilderExt, symlink},
     };
 
@@ -170,6 +186,103 @@ mod tests {
     }
 
     #[test]
+    fn journal_collisions_never_initialize_over_existing_evidence() {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-job-collision-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let root = File::open(&dir).unwrap();
+        let state = dir.join(".lucifer");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let entry = state.join("job-00000000000000000000000000000007");
+        let target = state.join("other");
+        fs::write(&entry, b"keep").unwrap();
+        let create = || {
+            LinuxStore::create(
+                root.try_clone().unwrap(),
+                "final",
+                7,
+                Layout::new(1).unwrap(),
+                4096,
+                |_, _, stage| Log::recorded(stage),
+            )
+            .err()
+            .map(|e| e.kind())
+        };
+        let existing = create();
+        fs::rename(&entry, &target).unwrap();
+        symlink("other", &entry).unwrap();
+        let link = create();
+        let entries = fs::read_dir(&dir).unwrap().count();
+        assert!(entry.is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert!(!dir.join("final").exists());
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(entries, 1); // Only the state directory remains.
+        assert_eq!(existing, Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(link, Some(io::ErrorKind::AlreadyExists));
+    }
+
+    #[test]
+    fn journal_claimed_after_lookup_is_never_reopened_for_initialization() {
+        let dir = std::env::temp_dir().join(format!("lucifer-job-race-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let result = LinuxStore::<Log>::create_checked(
+            File::open(&dir).unwrap(),
+            "final",
+            7,
+            Layout::new(1).unwrap(),
+            4096,
+            // Another destination claims the same job between lookup and creation.
+            |_, _| File::create_new(&entry)?.write_all(b"keep"),
+            |_, _, _| panic!("initialized an existing journal"),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(entry).unwrap(), b"keep");
+        assert!(!dir.join("final").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn separate_jobs_keep_private_journals_and_failed_initialization_preserves_both_files() {
+        let dir = std::env::temp_dir().join(format!("lucifer-job-files-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        for job in [7u128, 7 | (1 << 127)] {
+            let path = dir.join(".lucifer").join(format!("job-{job:032x}"));
+            let mut partial = None;
+            let result = LinuxStore::create_checked(
+                File::open(&dir).unwrap(),
+                "final",
+                job,
+                Layout::new(1).unwrap(),
+                4096,
+                |_, _| Ok(()),
+                |mut journal, name, stage| {
+                    partial = Some(dir.join(name));
+                    let meta = journal.metadata()?;
+                    assert_eq!(meta.mode() & 0o7777, 0o600);
+                    assert_eq!(meta.nlink(), 1);
+                    assert_eq!(meta.ino(), fs::metadata(&path)?.ino());
+                    journal.write_all(&job.to_be_bytes())?;
+                    if job == 7 {
+                        return Err(io::ErrorKind::StorageFull.into());
+                    }
+                    Log::recorded(stage)
+                },
+            );
+            if job == 7 {
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
+            } else {
+                drop(result.unwrap());
+            }
+            assert!(partial.unwrap().is_file());
+            assert_eq!(fs::read(path).unwrap(), job.to_be_bytes());
+        }
+        assert!(!dir.join("final").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn insufficient_capacity_preserves_existing_work_and_skips_initialization() {
         let dir = std::env::temp_dir().join(format!("lucifer-capacity-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -179,6 +292,7 @@ mod tests {
         let result = LinuxStore::create(
             File::open(&dir).unwrap(),
             "final",
+            1,
             Layout::new(1).unwrap(),
             u64::MAX,
             |_, _, _| {
@@ -211,6 +325,7 @@ mod tests {
             let result = LinuxStore::create_checked(
                 File::open(&dir).unwrap(),
                 &format!("final-{code}"),
+                code as u128,
                 Layout::new(1).unwrap(),
                 4096,
                 |_, bytes| {
@@ -239,6 +354,7 @@ mod tests {
             let result = LinuxStore::create_checked(
                 File::open(&dir)?,
                 &format!("final-{code}"),
+                code as u128,
                 Layout::new(1).unwrap(),
                 4096,
                 |_, _| Err(io::Error::from_raw_os_error(code)),
@@ -259,6 +375,7 @@ mod tests {
         let result = LinuxStore::create(
             parent,
             "final",
+            1,
             Layout::new(1).unwrap(),
             4096,
             |_, _, file| Log::recorded(file),
@@ -279,11 +396,12 @@ mod tests {
     fn create_small(
         parent: File,
         name: &str,
-        initialize: impl FnOnce(&File, &str, &File) -> io::Result<Log>,
+        initialize: impl FnOnce(File, &str, &File) -> io::Result<Log>,
     ) -> io::Result<LinuxStore<Log>> {
         LinuxStore::create_checked(
             parent,
             name,
+            nonce()?,
             Layout::new(1).unwrap(),
             4096,
             |_, _| Ok(()),
