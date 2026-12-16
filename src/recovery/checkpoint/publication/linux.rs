@@ -327,6 +327,85 @@ mod tests {
     const PARTIAL: &str = ".lucifer-partial-0123456789abcdef0123456789abcdef";
 
     #[test]
+    fn restart_retries_only_the_original_stage_after_load_and_identity_failures() -> io::Result<()>
+    {
+        use std::io::{Read, Seek, SeekFrom};
+
+        // Test fixture only. Reconstruct the binding from disk after dropping the store.
+        fn load(mut file: File) -> io::Result<(String, Log)> {
+            let mut word = [0; 8];
+            file.read_exact(&mut word)?;
+            let device = u64::from_be_bytes(word);
+            file.read_exact(&mut word)?;
+            let inode = u64::from_be_bytes(word);
+            let mut name = String::new();
+            file.read_to_string(&mut name)?;
+            Ok((
+                name,
+                Log {
+                    identity: Some(StageIdentity { device, inode }),
+                    ..Log::default()
+                },
+            ))
+        }
+
+        let dir = std::env::temp_dir().join(format!("lucifer-restart-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = LinuxStore::create_checked(
+            File::open(&dir)?,
+            "final",
+            7,
+            Layout::new(8).unwrap(),
+            4096,
+            |_, _| Ok(()),
+            |mut file, name, stage| {
+                let meta = stage.metadata()?;
+                file.write_all(&meta.dev().to_be_bytes())?;
+                file.write_all(&meta.ino().to_be_bytes())?;
+                file.write_all(name.as_bytes())?;
+                Log::recorded(stage)
+            },
+        )?;
+        store.stage().write_all(b"part")?;
+        store.sync_data()?;
+        drop(store);
+
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let path = dir.join(load(File::open(&entry)?)?.0);
+        let saved = dir.join("saved");
+        let other = dir.join("other");
+        // Cut the fixture inside the inode field and exercise the real read error.
+        let truncated = &record[..15];
+        fs::write(&entry, truncated)?;
+        let failed = LinuxStore::resume(File::open(&dir)?, "final", 7, load);
+        assert!(matches!(failed, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert_eq!(fs::read(&path)?, b"part");
+        assert_eq!(fs::read(&entry)?, truncated);
+        fs::write(&entry, &record)?;
+
+        fs::rename(&path, &saved)?;
+        fs::write(&path, b"part")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load);
+        let swapped = resume().err().map(|e| e.kind());
+        fs::rename(&path, &other)?;
+        fs::rename(&saved, &path)?;
+        let mut retry = resume()?;
+        retry.stage().seek(SeekFrom::Start(4))?;
+        retry.stage().write_all(b"more")?;
+        retry.sync_data()?;
+        drop(retry);
+        assert_eq!(fs::read(&path)?, b"partmore");
+        assert_eq!(fs::read(&other)?, b"part");
+        assert_eq!(fs::read(&entry)?, record);
+        assert!(!dir.join("final").exists());
+        fs::remove_dir_all(dir)?;
+        assert_eq!(swapped, Some(io::ErrorKind::InvalidData));
+        Ok(())
+    }
+
+    #[test]
     fn resume_preserves_missing_linked_and_permissive_journals() {
         let dir = std::env::temp_dir().join(format!("lucifer-reopen-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
