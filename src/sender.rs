@@ -192,6 +192,41 @@ mod tests {
     }
 
     #[test]
+    fn served_indices_remain_distinct_across_bitmap_bytes() {
+        let chunk = CHUNK_SIZE as usize;
+        let mut data = vec![0; 8 * chunk + 1];
+        data[7 * chunk] = 7;
+        data[8 * chunk] = 8;
+
+        // Only chunk digests are checked by serve. Hash the repeated chunk once.
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let mut digests = [*blake3::hash(&data[..chunk]).as_bytes(); 9];
+        digests[7] = *blake3::hash(&data[7 * chunk..8 * chunk]).as_bytes();
+        digests[8] = *blake3::hash(&data[8 * chunk..]).as_bytes();
+        let bytes = crate::manifest::encode(layout, &[0; 32], &digests).unwrap();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+
+        for duplicate in [0, 7, 8] {
+            let mut source = Cursor::new(&data);
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            assert_eq!(sender.serve(request(1, 0)).unwrap(), &data[..chunk]);
+            assert_eq!(sender.serve(request(2, 8)).unwrap(), &[8]);
+            assert_eq!(
+                sender.serve(request(3, 7)).unwrap(),
+                &data[7 * chunk..8 * chunk]
+            );
+
+            sender.source.set_position(1);
+            assert!(matches!(
+                sender.serve(request(4, duplicate)),
+                Err(Error::Duplicate)
+            ));
+            assert!(matches!(sender.serve(request(5, 1)), Err(Error::Inactive)));
+            assert_eq!(source.position(), 1);
+        }
+    }
+
+    #[test]
     fn bad_requests_do_not_seek_or_read() {
         let bytes = fixture(b"abc");
         let manifest = Manifest::parse(&bytes, None).unwrap();
