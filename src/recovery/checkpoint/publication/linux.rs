@@ -3,11 +3,11 @@ mod namespace;
 mod quota;
 mod stage;
 
-use super::{CheckpointStore, Digest, File, PublicationStore, RenameError, io};
+use super::{CheckpointStore, Coordinator, Digest, File, PublicationStore, RenameError, io};
 use crate::{
     linux::lookup,
     manifest::Manifest,
-    recovery::{self, Bitmap, RecoveryError, checkpoint::batch::StageStore, reconcile::Binding},
+    recovery::{self, RecoveryError, checkpoint::batch::StageStore, reconcile::Binding},
 };
 use std::{
     ffi::CString,
@@ -43,10 +43,15 @@ pub trait Journal {
 /// A replayed journal with an immutable snapshot of the last durable generation.
 pub trait ReplayJournal: Journal {
     fn binding(&self) -> Binding<'_>;
+    fn last_generation(&self) -> u64;
     fn recorded_indices(&self) -> &[u32];
     /// Write a replacement generation, including when no ranges survived.
     /// The caller syncs the journal before exposing the recovered bitmap.
-    fn write_correction(&self, good: &mut dyn Iterator<Item = u32>) -> io::Result<()>;
+    fn write_correction(
+        &self,
+        generation: u64,
+        good: &mut dyn Iterator<Item = u32>,
+    ) -> io::Result<()>;
 }
 
 pub struct LinuxStore<J> {
@@ -92,13 +97,15 @@ impl<J: ReplayJournal> LinuxStore<J> {
     /// Replay under the destination lock and rehash the reopened stage.
     /// Supply the authenticated request and the validated private parent.
     /// Load complete records without modifying the journal. Keep exclusive
-    /// control of the parent through receipt sync.
+    /// control of the parent through receipt sync. Supply a fresh authenticated
+    /// attempt nonce. Only a synced correction can start the coordinator.
     pub fn recover(
         parent: File,
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
+        attempt_nonce: u128,
         load: impl FnOnce(File) -> io::Result<(String, J)>,
-    ) -> Result<(Self, Bitmap), RecoveryError> {
+    ) -> Result<Coordinator<Self>, RecoveryError> {
         let mut store = Self::resume(parent, request.final_name, request.job, load)
             .map_err(RecoveryError::Io)?;
         // Rewriting missing chunks cannot remove a suffix outside the layout.
@@ -106,6 +113,10 @@ impl<J: ReplayJournal> LinuxStore<J> {
             return Err(RecoveryError::Io(io::ErrorKind::InvalidData.into()));
         }
         let journal = &store.journal;
+        let generation = journal
+            .last_generation()
+            .checked_add(1)
+            .ok_or_else(|| RecoveryError::Io(io::ErrorKind::InvalidInput.into()))?;
         let map = recovery::recover(
             &journal.binding(),
             request,
@@ -113,11 +124,11 @@ impl<J: ReplayJournal> LinuxStore<J> {
             &mut store.stage,
             journal.recorded_indices(),
             |good| {
-                journal.write_correction(good)?;
+                journal.write_correction(generation, good)?;
                 journal.sync()
             },
         )?;
-        Ok((store, map))
+        Ok(Coordinator::new(store, map, generation, attempt_nonce))
     }
 }
 
@@ -267,7 +278,7 @@ mod tests {
         manifest::Manifest,
         plan::plan,
         recovery::{
-            checkpoint::{Coordinator, confirmation, publication::Error},
+            checkpoint::{confirmation, publication::Error},
             revalidate,
         },
     };
@@ -284,6 +295,8 @@ mod tests {
         corrected: std::cell::OnceCell<Vec<u32>>,
         fail_sync: bool,
         recorded: &'static [u32],
+        replayed: u64,
+        appended: Option<u64>,
         identity: Option<StageIdentity>,
     }
     impl Log {
@@ -299,8 +312,10 @@ mod tests {
         fn stage_identity(&self) -> io::Result<StageIdentity> {
             self.identity.ok_or(io::ErrorKind::UnexpectedEof.into())
         }
-        fn append(&mut self, _: u64, _: &[u32]) -> io::Result<()> {
-            unreachable!()
+        fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
+            assert_eq!(indices, &[0]);
+            self.appended = Some(generation);
+            Ok(())
         }
         fn sync(&self) -> io::Result<()> {
             assert!(self.corrected.get().is_some());
@@ -424,26 +439,26 @@ mod tests {
         fn binding(&self) -> Binding<'_> {
             self.saved.unwrap()
         }
+        fn last_generation(&self) -> u64 {
+            self.replayed
+        }
         fn recorded_indices(&self) -> &[u32] {
             self.recorded
         }
-        fn write_correction(&self, good: &mut dyn Iterator<Item = u32>) -> io::Result<()> {
+        fn write_correction(
+            &self,
+            generation: u64,
+            good: &mut dyn Iterator<Item = u32>,
+        ) -> io::Result<()> {
+            assert_eq!(Some(generation), self.replayed.checked_add(1));
             self.corrected.set(good.collect()).unwrap();
             Ok(())
         }
     }
 
-    #[test]
-    fn restart_rehashes_the_locked_stage_before_returning_progress() -> io::Result<()> {
-        use crate::recovery::reconcile::{BindingError, Direction};
-        let dir = std::env::temp_dir().join(format!("lucifer-rehash-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        drop(synced_fixture(&dir)?);
-        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
-        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
-        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
-        let manifest = Manifest::parse(&encoded, None).unwrap();
-        let saved = Binding {
+    fn fixture_binding(manifest: &Manifest<'_>) -> Binding<'static> {
+        use crate::recovery::reconcile::Direction;
+        Binding {
             job: 7,
             initiator: b"client",
             agent: b"server",
@@ -454,9 +469,67 @@ mod tests {
             manifest_id: manifest.id(),
             expected: None,
             no_replace: true,
+        }
+    }
+
+    #[test]
+    fn first_ack_follows_the_synced_correction_generation() -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::Attempt;
+        let dir = std::env::temp_dir().join(format!("lucifer-generation-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 91,
         };
+        let recover = |replayed| {
+            LinuxStore::recover(
+                File::open(&dir).unwrap(),
+                &saved,
+                &manifest,
+                attempt.nonce,
+                |file| {
+                    let (name, mut log) = load_fixture(file)?;
+                    log.saved = Some(saved);
+                    log.replayed = replayed;
+                    Ok((name, log))
+                },
+            )
+        };
+        let overflow = recover(u64::MAX).err();
+        for replayed in [41, u64::MAX - 2] {
+            let mut receiver = recover(replayed).unwrap();
+            let mut batch = receiver.batch(&manifest).unwrap();
+            let request = batch.request(attempt, 0).unwrap();
+            batch.receive(request, b"partmore").unwrap();
+            let ack = batch.finish()?;
+            assert_eq!(ack.generation(), replayed + 2);
+            assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+            assert!(ack.attempt() == attempt);
+        }
+        fs::remove_dir_all(dir)?;
+        assert!(
+            matches!(overflow, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_rehashes_the_locked_stage_before_returning_progress() -> io::Result<()> {
+        use crate::recovery::reconcile::BindingError;
+        let dir = std::env::temp_dir().join(format!("lucifer-rehash-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
         let recover = |request, fail_sync, recorded| {
-            LinuxStore::recover(File::open(&dir).unwrap(), request, &manifest, |file| {
+            LinuxStore::recover(File::open(&dir).unwrap(), request, &manifest, 91, |file| {
                 let (name, mut log) = load_fixture(file)?;
                 log.saved = Some(saved);
                 log.fail_sync = fail_sync;
@@ -478,20 +551,20 @@ mod tests {
         );
         assert_eq!(fs::read(&path)?, b"partmore!");
         fs::write(&path, b"partmore")?;
-        let (store, map) = recover(&saved, false, &[]).unwrap();
-        assert_eq!(map.missing().next(), Some(0));
-        assert!(store.journal.corrected.get().unwrap().is_empty());
-        drop(store);
+        let receiver = recover(&saved, false, &[]).unwrap();
+        assert_eq!(receiver.bitmap().missing().next(), Some(0));
+        assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+        drop(receiver);
         for bytes in [b"part".as_slice(), b"partMORE", b"partmore"] {
             fs::write(&path, bytes)?;
             assert!(
                 matches!(recover(&saved, true, &[0]), Err(RecoveryError::Io(e)) if e.kind()==io::ErrorKind::StorageFull)
             );
-            let (store, map) = recover(&saved, false, &[0]).unwrap();
+            let receiver = recover(&saved, false, &[0]).unwrap();
             let intact = bytes == b"partmore";
-            assert_eq!(map.missing().next(), (!intact).then_some(0));
+            assert_eq!(receiver.bitmap().missing().next(), (!intact).then_some(0));
             assert_eq!(
-                store.journal.corrected.get().unwrap(),
+                receiver.store.journal.corrected.get().unwrap(),
                 &if intact { vec![0] } else { vec![] }
             );
             assert!(
