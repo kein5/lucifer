@@ -246,6 +246,7 @@ mod tests {
             source.set_position(1);
             let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
             assert!(sender.serve(bad).is_err());
+            assert!(matches!(sender.serve(request(2, 0)), Err(Error::Inactive)));
             assert_eq!(source.position(), 1);
         }
     }
