@@ -345,6 +345,8 @@ mod tests {
         let meta = fs::symlink_metadata(path).unwrap();
         assert!(meta.is_file(), "expected a regular file at {path:?}");
         assert_eq!(meta.ino(), inode, "file replaced at {path:?}");
+        assert_eq!(meta.mode() & 0o7777, 0o600, "unexpected mode at {path:?}");
+        assert_eq!(meta.nlink(), 1, "unexpected link count at {path:?}");
     }
 
     #[test]
