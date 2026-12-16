@@ -1972,7 +1972,10 @@ mod tests {
     }
 
     fn replay_with_replacement(case: &str) -> io::Result<()> {
-        use crate::recovery::checkpoint::batch::Attempt;
+        use crate::recovery::{
+            checkpoint::{SourceConfirmation, batch::Attempt},
+            readback,
+        };
         let dir =
             std::env::temp_dir().join(format!("lucifer-replay-swap-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -2000,14 +2003,19 @@ mod tests {
             journal.corrected = correction.clone();
             Ok(journal)
         };
+        let first = Attempt {
+            job: saved.job,
+            nonce: 91,
+        };
         let mut replacement = None;
-        let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
-            let journal = load(file)?;
-            replace_with_copy(&target)?;
-            // Keep the copy alive so unlinking it cannot recycle its inode.
-            replacement = Some(File::open(&target)?);
-            Ok(journal)
-        });
+        let result =
+            LinuxStore::recover(File::open(&dir)?, &saved, &manifest, first.nonce, |file| {
+                let journal = load(file)?;
+                replace_with_copy(&target)?;
+                // Keep the copy alive so unlinking it cannot recycle its inode.
+                replacement = Some(File::open(&target)?);
+                Ok(journal)
+            });
         let error = result.err();
         let copy = StageIdentity::from(&replacement.as_ref().unwrap().metadata()?);
         assert!(copy != original);
@@ -2061,6 +2069,31 @@ mod tests {
         assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
         assert_eq!(fs::read(&rejected)?, before, "{case}");
         assert_entry_absent(&dir.join("final"));
+
+        let confirm = |attempt| SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        let destination = dir.join("final");
+        assert!(matches!(
+            receiver.commit(&manifest, Some(confirm(first)), None),
+            Err(Error::Verification(readback::Error::Unconfirmed))
+        ));
+        assert!(!receiver.store.journal.intent);
+        assert!(!receiver.store.journal.receipt);
+        assert_entry_absent(&destination);
+        assert_eq!(fs::read(&partial)?, b"partmore");
+
+        receiver
+            .commit(&manifest, Some(confirm(retry)), None)
+            .unwrap();
+        assert!(receiver.store.journal.intent);
+        assert!(receiver.store.journal.receipt);
+        assert_entry_absent(&partial);
+        assert!(StageIdentity::from(&fs::symlink_metadata(&destination)?) == log.stage_identity()?);
+        assert_eq!(fs::read(&destination)?, b"partmore");
+        assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
+        assert_eq!(fs::read(&rejected)?, before, "{case}");
         drop(receiver);
         fs::remove_dir_all(dir)
     }
