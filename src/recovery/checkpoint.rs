@@ -1,3 +1,5 @@
+pub mod publication;
+
 use super::{Bitmap, readback};
 use crate::manifest::{Digest, Manifest};
 use std::io;
