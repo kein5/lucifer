@@ -2020,11 +2020,15 @@ mod tests {
         let copy = StageIdentity::from(&replacement.as_ref().unwrap().metadata()?);
         assert!(copy != original);
         assert!(StageIdentity::from(&fs::symlink_metadata(&moved)?) == original);
-        assert!(
-            StageIdentity::from(&fs::symlink_metadata(&target)?) == copy,
-            "{case}"
-        );
-        assert_eq!(fs::read(&target)?, before);
+        let assert_copy = |path: &std::path::Path, phase: &str| -> io::Result<()> {
+            assert!(
+                StageIdentity::from(&fs::symlink_metadata(path)?) == copy,
+                "{case} after {phase}"
+            );
+            assert_eq!(fs::read(path)?, before, "{case} after {phase}");
+            Ok(())
+        };
+        assert_copy(&target, "replay rejection")?;
         assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&moved)?, before);
         assert_eq!(fs::read(&partial)?, b"part");
@@ -2051,8 +2055,7 @@ mod tests {
         assert!(correction.get().unwrap().is_empty());
         assert!(receiver.bitmap().missing().eq([0]));
         assert_eq!(fs::read(&partial)?, b"part");
-        assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
-        assert_eq!(fs::read(&rejected)?, before);
+        assert_copy(&rejected, "recovery")?;
         assert_entry_absent(&dir.join("final"));
 
         let mut batch = receiver.batch(&manifest).unwrap();
@@ -2066,8 +2069,7 @@ mod tests {
         assert!(receiver.bitmap().missing().next().is_none());
         assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == log.stage_identity()?);
         assert_eq!(fs::read(&partial)?, b"partmore");
-        assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
-        assert_eq!(fs::read(&rejected)?, before, "{case}");
+        assert_copy(&rejected, "checkpoint")?;
         assert_entry_absent(&dir.join("final"));
 
         let confirm = |attempt| SourceConfirmation {
@@ -2082,6 +2084,7 @@ mod tests {
         assert!(!receiver.store.journal.intent);
         assert!(!receiver.store.journal.receipt);
         assert_entry_absent(&destination);
+        assert_copy(&rejected, "stale confirmation rejection")?;
         assert_eq!(fs::read(&partial)?, b"partmore");
 
         receiver
@@ -2092,8 +2095,7 @@ mod tests {
         assert_entry_absent(&partial);
         assert!(StageIdentity::from(&fs::symlink_metadata(&destination)?) == log.stage_identity()?);
         assert_eq!(fs::read(&destination)?, b"partmore");
-        assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
-        assert_eq!(fs::read(&rejected)?, before, "{case}");
+        assert_copy(&rejected, "publication")?;
         drop(receiver);
         fs::remove_dir_all(dir)
     }
