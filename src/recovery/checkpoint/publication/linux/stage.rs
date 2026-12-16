@@ -782,20 +782,45 @@ mod tests {
         let count = fs::read_dir(&dir).unwrap().count();
         let other = create_small(File::open(&dir).unwrap(), "other", |_, _, file| {
             assert_blocked(&dir, "other");
-            let mut initialized = false;
-            let failed = create_small(File::open(&dir)?, "nested", |_, _, _| {
-                assert_blocked(&dir, "nested");
-                initialized = true;
-                Err(io::ErrorKind::StorageFull.into())
-            });
-            assert!(initialized);
+            let job = nonce()?;
+            let journal_path = dir.join(".lucifer").join(format!("job-{job:032x}"));
+            let mut created = None;
+            let failed = create_fixture(
+                File::open(&dir)?,
+                "nested",
+                job,
+                b"x",
+                4096,
+                |mut journal, name, mut stage| {
+                    assert_blocked(&dir, "nested");
+                    stage.write_all(b"x")?;
+                    journal.write_all(b"record")?;
+                    created = Some((
+                        dir.join(name),
+                        stage.metadata()?.ino(),
+                        journal.metadata()?.ino(),
+                    ));
+                    Err(io::ErrorKind::StorageFull.into())
+                },
+            );
             assert!(matches!(failed, Err(e) if e.kind() == io::ErrorKind::StorageFull));
+            let (partial, stage_inode, journal_inode) =
+                created.expect("nested initializer did not finish writing");
+            let check_failed_job = || -> io::Result<()> {
+                assert_preserved_file(&partial, stage_inode);
+                assert_eq!(fs::read(&partial)?, b"x");
+                assert_preserved_file(&journal_path, journal_inode);
+                assert_eq!(fs::read(&journal_path)?, b"record");
+                Ok(())
+            };
+            check_failed_job()?;
             assert_blocked(&dir, "other");
             assert_blocked(&dir, "final");
 
             let nested = create("nested")?;
             assert_blocked(&dir, "other");
             drop(nested);
+            check_failed_job()?;
             assert_blocked(&dir, "other");
             Log::recorded(file)
         })
