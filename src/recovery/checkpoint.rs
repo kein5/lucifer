@@ -1,4 +1,5 @@
-use super::Bitmap;
+use super::{Bitmap, readback};
+use crate::manifest::{Digest, Manifest};
 use std::io;
 
 use crate::layout::CHUNK_SIZE;
@@ -50,6 +51,35 @@ impl<S: CheckpointStore> Coordinator<S> {
         &self.map
     }
 
+    /// Pass the manifest ID from an authenticated source-stable message for
+    /// this job and attempt. The transport must reject stale attempts first.
+    /// The callback joins writers and returns the locked stage from the store.
+    pub fn verify(
+        &mut self,
+        manifest: &Manifest<'_>,
+        confirmed: Option<Digest>,
+        expected: Option<&Digest>,
+        finish_writes: impl FnOnce(&mut S) -> io::Result<&mut std::fs::File>,
+    ) -> Result<Digest, readback::Error> {
+        if self.generation.is_none() {
+            return Err(readback::Error::Inactive);
+        }
+        if self.map.manifest_id != manifest.id() {
+            return Err(readback::Error::ManifestMismatch);
+        }
+        if confirmed != Some(self.map.manifest_id) {
+            return Err(readback::Error::Unconfirmed);
+        }
+        if self.map.missing().next().is_some() {
+            return Err(readback::Error::Incomplete);
+        }
+
+        // No more checkpoints or repeated verification in this attempt.
+        self.generation = None;
+        let stage = finish_writes(&mut self.store).map_err(readback::Error::Io)?;
+        readback::verify_stage(stage, manifest, expected)
+    }
+
     /// Submit a closed batch after all verified writes have finished.
     /// A failed append may have reached disk. Replay the journal before retrying.
     pub fn checkpoint<'a>(&mut self, indices: &'a [u32]) -> io::Result<Ack<'a>> {
@@ -89,6 +119,7 @@ mod tests {
     struct Store {
         calls: Vec<&'static str>,
         fail: Option<&'static str>,
+        file: Option<std::fs::File>,
     }
 
     impl Store {
@@ -118,6 +149,89 @@ mod tests {
         fn sync_journal(&mut self) -> io::Result<()> {
             self.step("journal")
         }
+    }
+
+    #[test]
+    fn completed_attempt_reads_the_locked_stage_once() {
+        use crate::{layout::Layout, plan::plan, recovery::recover};
+        use std::io::Write;
+        let bytes = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let path = std::env::temp_dir().join(format!("lucifer-gate-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(b"a").unwrap();
+        let map = recover(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
+        let mut receiver = Coordinator::new(
+            Store {
+                file: Some(file),
+                ..Store::default()
+            },
+            map,
+            1,
+        );
+        let result = receiver.verify(&manifest, Some(manifest.id()), None, |store| {
+            Ok(store.file.as_mut().unwrap())
+        });
+        assert!(
+            receiver
+                .verify(&manifest, Some(manifest.id()), None, |_| panic!())
+                .is_err()
+        );
+        drop(receiver);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), *manifest.file_digest());
+    }
+
+    #[test]
+    fn incomplete_or_unconfirmed_attempts_cannot_open_the_stage_for_readback() {
+        use crate::{layout::Layout, plan::plan, recovery::recover};
+        use std::io::Cursor;
+        let bytes = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let id = manifest.id();
+        for (recorded, confirmation) in [(&[][..], Some(id)), (&[0], None), (&[0], Some([0; 32]))] {
+            let map = recover(&manifest, &mut Cursor::new(b"a"), recorded, |_| Ok(())).unwrap();
+            let mut receiver = Coordinator::new(Store::default(), map, 0);
+            assert!(
+                receiver
+                    .verify(&manifest, confirmation, None, |_| panic!())
+                    .is_err()
+            );
+        }
+        let other = plan(&mut &b"b"[..], Layout::new(1).unwrap(), None).unwrap();
+        let other = Manifest::parse(&other, None).unwrap();
+        let map = recover(&manifest, &mut Cursor::new(b"a"), &[0], |_| Ok(())).unwrap();
+        let mut receiver = Coordinator::new(Store::default(), map, 0);
+        // Confirm the original ID so the confirmation check cannot mask a missing
+        // comparison between the revalidated bitmap and the supplied manifest.
+        assert!(matches!(
+            receiver.verify(&other, Some(id), None, |_| panic!("unexpected readback")),
+            Err(readback::Error::ManifestMismatch)
+        ));
+    }
+
+    #[test]
+    fn empty_input_still_requires_confirmation_and_successful_worker_shutdown() {
+        use crate::{layout::Layout, plan::plan, recovery::recover};
+        use std::io::Cursor;
+        let bytes = plan(&mut &b""[..], Layout::new(0).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let map = recover(&manifest, &mut Cursor::new(b""), &[], |_| Ok(())).unwrap();
+        let mut receiver = Coordinator::new(Store::default(), map, 0);
+        assert!(
+            receiver
+                .verify(&manifest, None, None, |_| panic!())
+                .is_err()
+        );
+        let result = receiver.verify(&manifest, Some(manifest.id()), None, |_| {
+            Err(io::ErrorKind::Other.into())
+        });
+        assert!(matches!(result, Err(readback::Error::Io(_))));
+        assert!(
+            receiver
+                .verify(&manifest, Some(manifest.id()), None, |_| panic!())
+                .is_err()
+        );
     }
 
     #[test]

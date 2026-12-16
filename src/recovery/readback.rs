@@ -3,6 +3,10 @@ use std::io::{self, Read, Seek};
 
 #[derive(Debug)]
 pub enum Error {
+    Inactive,
+    Incomplete,
+    ManifestMismatch,
+    Unconfirmed,
     Io(io::Error),
     Size,
     Digest,
@@ -11,7 +15,7 @@ pub enum Error {
 
 /// Sync and verify the locked, identity-checked stage after all writers close.
 /// The coordinator still owns source confirmation, intent and publication.
-pub fn verify_stage(
+pub(super) fn verify_stage(
     stage: &mut std::fs::File,
     manifest: &Manifest<'_>,
     expected: Option<&Digest>,
