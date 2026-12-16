@@ -8,3 +8,6 @@ publish = false
 [[bin]]
 name = "xfer"
 path = "src/main.rs"
+
+[dependencies]
+blake3 = { version = "=1.8.9", features = ["pure"] }

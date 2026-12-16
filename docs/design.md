@@ -364,8 +364,8 @@ protected publication must work together on a single push or pull.
 
 At 2026-12-14 20:22 UTC (December 15 JST), the inclusive 14-day cutoff was
 November 30 20:22 UTC. The table uses non-yanked stable crates.io releases.
-Dates are UTC in 2026. Eligibility measures age only. The scaffold has zero
-third-party Cargo dependencies.
+Dates are UTC in 2026. Eligibility measures age only. The scaffold had zero
+third-party Cargo dependencies at survey time.
 
 | Implementation | Age-eligible version and publication | Decision |
 | --- | --- | --- |
@@ -387,6 +387,14 @@ meets the cutoff. Review the Dec 11 patch before locking the runtime.
   cutoff but predates the [SIMD overread fix](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.9).
   Reassess 1.8.9 after Dec 15 00:24:01 UTC. Keep the algorithm decision
   independent of the implementation version.
+
+The December 15 09:24 UTC review selected blake3 1.8.9 with std and pure
+for both x86-64 targets. This keeps hashing in Rust. The build still depends
+on cc. The latest cc, find-msvc-tools and cpufeatures releases were under
+14 days old, so Cargo.lock uses 1.12.0, 0.1.16 and 0.3.1 respectively.
+All ten registry packages passed the age and yank checks and offered
+Apache-2.0. The isolated library built for Linux GNU and Windows MSVC.
+Native Windows execution remains a CI check.
 
 Recheck publication timestamps, yanks, advisories, features, licenses and
 both target builds for the entire resolved graph before adding dependencies.
