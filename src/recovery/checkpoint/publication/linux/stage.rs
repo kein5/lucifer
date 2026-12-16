@@ -641,17 +641,28 @@ mod tests {
         fs::rename(&path, &target).unwrap();
         symlink("target", &path).unwrap();
         let link_inode = fs::symlink_metadata(&path).unwrap().ino();
-        assert_eq!(
-            create_stage(&root, 1).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), link_inode);
-        assert_eq!(
-            fs::read_link(&path).unwrap(),
-            std::path::Path::new("target")
-        );
+        let reject_link = || {
+            assert_eq!(
+                create_stage(&root, 1).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), link_inode);
+            assert_eq!(
+                fs::read_link(&path).unwrap(),
+                std::path::Path::new("target")
+            );
+        };
+        reject_link();
         assert_preserved_file(&target, inode);
         assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+        // Retry with the same symlink after moving its target aside.
+        let saved = dir.join("saved");
+        fs::rename(&target, &saved).unwrap();
+        reject_link();
+        assert_entry_absent(&target);
+        assert_preserved_file(&saved, inode);
+        assert_eq!(fs::read(&saved).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
     }
 
