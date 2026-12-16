@@ -1,5 +1,6 @@
 use super::{CheckpointStore, Coordinator, MAX_BATCH, Manifest};
 use std::io::{self, Seek, SeekFrom, Write};
+use std::time::{Duration, Instant};
 
 /// Provide exclusive access to the same locked stage that sync_data flushes.
 pub trait StageStore: CheckpointStore {
@@ -44,6 +45,7 @@ pub struct Batch<'a, S> {
     receiver: &'a mut Coordinator<S>,
     manifest: &'a Manifest<'a>,
     pending: Vec<(u64, u32)>,
+    deadline: Option<Instant>,
 }
 
 impl<S: StageStore> Coordinator<S> {
@@ -58,6 +60,7 @@ impl<S: StageStore> Coordinator<S> {
             receiver: self,
             manifest,
             pending: Vec::with_capacity(MAX_BATCH),
+            deadline: None,
         })
     }
 }
@@ -134,15 +137,48 @@ impl<S: StageStore> Batch<'_, S> {
             .seek(SeekFrom::Start(range.start))
             .map_err(Error::Io)?;
         stage.write_all(bytes).map_err(Error::Io)?;
+        self.deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
         self.pending.push((number, index));
         self.receiver.generation = Some(generation);
         Ok(())
     }
 
+    /// Arm the input loop's timer after the first completed write. Later
+    /// arrivals must not postpone the oldest pending acknowledgment.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Poll after each receive, on timer expiry and at end of input.
+    /// Only completed writes are synced. Outstanding requests stay in flight.
+    pub fn flush_if_due(
+        &mut self,
+        now: Instant,
+        end_of_input: bool,
+    ) -> io::Result<Option<super::Ack>> {
+        if self.receiver.generation.is_none() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        // Sixteen slots bound the batch even if the short final chunk arrived early.
+        if !end_of_input && self.pending.len() < MAX_BATCH && now < deadline {
+            return Ok(None);
+        }
+        self.flush().map(Some)
+    }
+
     /// Dropping a batch without finishing leaves its writes unacknowledged.
     pub fn finish(mut self) -> io::Result<super::Ack> {
+        self.flush()
+    }
+
+    fn flush(&mut self) -> io::Result<super::Ack> {
         let ack = self.receiver.checkpoint(&self.pending)?;
         self.pending.clear();
+        self.deadline = None;
         Ok(ack)
     }
 }
@@ -400,10 +436,57 @@ mod tests {
         let first = batch.request(ATTEMPT, 0).unwrap();
         let second = batch.request(ATTEMPT, 1).unwrap();
         batch.receive(second, b"x").unwrap();
+        // Simulate elapsed time without depending on the system clock resolution.
+        let original = batch.deadline().unwrap() - Duration::from_millis(500);
+        batch.deadline = Some(original);
         batch.receive(first, &data).unwrap();
+        assert_eq!(batch.deadline(), Some(original));
         let ack = batch.finish().unwrap();
         assert!(ack.requests().eq([second, first]));
         assert_eq!(coordinator.store.logged, [1, 0]);
+    }
+
+    #[test]
+    fn stalled_input_still_checkpoints_the_completed_range() {
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let request = batch.request(ATTEMPT, 0).unwrap();
+        assert!(batch.deadline().is_none());
+        let before = Instant::now();
+        batch.receive(request, b"abc").unwrap();
+        let deadline = batch.deadline().unwrap();
+        assert!(deadline >= before + Duration::from_secs(1));
+        assert!(deadline <= Instant::now() + Duration::from_secs(1));
+        assert!(
+            batch
+                .flush_if_due(deadline - Duration::from_nanos(1), false)
+                .unwrap()
+                .is_none()
+        );
+        let ack = batch.flush_if_due(deadline, false).unwrap().unwrap();
+        assert!(ack.requests().eq([request]));
+        assert_eq!(batch.deadline(), None);
+        assert!(batch.flush_if_due(deadline, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn full_batch_syncs_before_the_timer() {
+        let layout = Layout::new(64 * 1024 * 1024).unwrap();
+        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 16]).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        // Model completed writes without allocating a 64 MiB stage.
+        let now = Instant::now();
+        batch.deadline = Some(now + Duration::from_secs(1));
+        batch.pending.extend((0..15).map(|i| (u64::from(i) + 1, i)));
+        assert!(batch.flush_if_due(now, false).unwrap().is_none());
+        batch.pending.push((16, 15));
+        let ack = batch.flush_if_due(now, false).unwrap().unwrap();
+        assert!(ack.indices().iter().copied().eq(0..16));
+        assert!(batch.flush_if_due(now, true).unwrap().is_none());
     }
 
     #[test]
@@ -422,7 +505,9 @@ mod tests {
         let first = batch.request(ATTEMPT, 0).unwrap();
         let last = batch.request(ATTEMPT, 1).unwrap();
         batch.receive(last, &[9]).unwrap();
-        let ack = batch.finish().unwrap();
+        let deadline = batch.deadline().unwrap();
+        let ack = batch.flush_if_due(deadline, false).unwrap().unwrap();
+        drop(batch);
         assert!(ack.requests().eq([last]));
         assert_eq!(ack.indices(), &[1]);
         assert_eq!(coordinator.store.data.get_ref()[CHUNK_SIZE as usize], 9);
@@ -431,7 +516,9 @@ mod tests {
         let mut batch = coordinator.batch(&manifest).unwrap();
         assert!(matches!(batch.request(ATTEMPT, 1), Err(Error::Duplicate)));
         batch.receive(first, &data[..CHUNK_SIZE as usize]).unwrap();
-        let ack = batch.finish().unwrap();
+        let early = batch.deadline().unwrap() - Duration::from_millis(500);
+        let ack = batch.flush_if_due(early, true).unwrap().unwrap();
+        drop(batch);
         assert!(ack.requests().eq([first]));
         assert_eq!(ack.indices(), &[0]);
         let mut batch = coordinator.batch(&manifest).unwrap();
