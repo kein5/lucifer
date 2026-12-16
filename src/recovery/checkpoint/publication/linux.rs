@@ -1986,11 +1986,21 @@ mod tests {
         Ok(())
     }
 
+    fn fixture_lock_path(state: &std::path::Path) -> io::Result<std::path::PathBuf> {
+        for entry in fs::read_dir(state)? {
+            let entry = entry?;
+            if entry.file_name().as_encoded_bytes().starts_with(b"lock-") {
+                return Ok(entry.path());
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+
     #[test]
     fn replacement_during_receipt_sync_reports_uncertain_publication() -> io::Result<()> {
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        for case in ["journal", "destination"] {
+        for case in ["journal", "destination", "lock"] {
             let dir = std::env::temp_dir().join(format!(
                 "lucifer-receipt-sync-{case}-{}",
                 std::process::id()
@@ -2003,17 +2013,17 @@ mod tests {
             let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
             let destination = dir.join("final");
             let record = fs::read(&entry)?;
-            let target = if case == "journal" {
-                &entry
-            } else {
-                &destination
+            let (target, original_inode) = match case {
+                "journal" => (entry.clone(), store.entry.file.metadata()?.ino()),
+                "destination" => (destination.clone(), store.stage.metadata()?.ino()),
+                "lock" => {
+                    let lock = fixture_lock_path(&dir.join(".lucifer"))?;
+                    let inode = fs::metadata(&lock)?.ino();
+                    (lock, inode)
+                }
+                _ => unreachable!(),
             };
             let original = target.with_extension("original");
-            let original_inode = if case == "journal" {
-                store.entry.file.metadata()?.ino()
-            } else {
-                store.stage.metadata()?.ino()
-            };
             store.journal.replace_on_receipt = Some(target.clone());
             let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
             let mut receiver = Coordinator::new(store, map, 1, 9);
@@ -2021,7 +2031,7 @@ mod tests {
             assert!(receiver.store.journal.receipt);
             assert!(!partial.try_exists()?);
             assert_eq!(fs::metadata(&original)?.ino(), original_inode);
-            assert_ne!(fs::metadata(target)?.ino(), original_inode);
+            assert_ne!(fs::metadata(&target)?.ino(), original_inode);
             assert_eq!(fs::read(&original)?, fs::read(target)?);
             assert_eq!(fs::read(&entry)?, record);
             assert_eq!(fs::read(&destination)?, b"partmore");
@@ -2108,14 +2118,11 @@ mod tests {
         let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
         let mut receiver = Coordinator::new(store, map, 1, 9);
 
-        let lock = fs::read_dir(&state)?
-            .filter_map(Result::ok)
-            .find(|e| e.file_name().as_encoded_bytes().starts_with(b"lock-"))
-            .unwrap();
-        fs::rename(lock.path(), state.join("old-lock"))?;
+        let lock = fixture_lock_path(&state)?;
+        fs::rename(&lock, state.join("old-lock"))?;
         let rival = namespace::lock(&File::open(&state)?, c"final")?;
         assert_ne!(
-            fs::metadata(lock.path())?.ino(),
+            fs::metadata(&lock)?.ino(),
             fs::metadata(state.join("old-lock"))?.ino()
         );
         let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
