@@ -8,7 +8,15 @@ fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
     assert_eq!(output.status.code(), Some(code), "{args:?}");
     assert!(output.stdout.is_empty());
     let message = String::from_utf8(output.stderr).unwrap();
-    assert!(message.contains("unpublished"));
+    let prefix = match code {
+        2 => "xfer: unpublished: usage:",
+        8 => "xfer: unpublished: file transfer is unavailable",
+        _ => panic!("missing diagnostic expectation for exit {code}"),
+    };
+    assert!(
+        message.starts_with(prefix),
+        "expected {prefix} for {args:?}"
+    );
     assert!(!message.contains("secret"));
 }
 
