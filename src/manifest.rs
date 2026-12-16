@@ -193,6 +193,10 @@ mod tests {
         bytes[2..10].fill(0);
         bytes[46..50].fill(0);
         assert_eq!(
+            Manifest::parse(&bytes[..50], Some(&[8; 32])).unwrap_err(),
+            Error::ExpectationMismatch
+        );
+        assert_eq!(
             Manifest::parse(&bytes[..50], None).unwrap().chunk_digest(0),
             None
         );
