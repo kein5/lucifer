@@ -1,4 +1,5 @@
 use super::{LinuxStore, component};
+use crate::layout::Layout;
 use std::{
     fs::File,
     io,
@@ -70,17 +71,22 @@ pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
 
 impl<J> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
+    /// Supply the manifest layout and estimated additional metadata bytes.
+    /// This checks current filesystem space only. Later writes can still fail.
     /// The initializer receives the private namespace handle, stage name and
     /// stage handle. It must durably bind the stage identity to the job.
     /// Leave the private file intact on any failure for later reconciliation.
     pub fn create(
         parent: File,
         destination: &str,
+        layout: Layout,
+        metadata_bytes: u64,
         initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
         let destination = destination_name(destination)?;
         let namespace = super::namespace::open(&parent)?;
         let lock = super::namespace::lock(&namespace, &destination)?;
+        super::capacity::check(parent.as_raw_fd(), layout, metadata_bytes)?;
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;
@@ -105,14 +111,50 @@ mod tests {
     };
 
     #[test]
+    fn insufficient_capacity_preserves_existing_work_and_skips_initialization() {
+        let dir = std::env::temp_dir().join(format!("lucifer-capacity-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let old = dir.join(format!("{PREFIX}old"));
+        fs::write(&old, b"keep").unwrap();
+        let mut initialized = false;
+        let result = LinuxStore::create(
+            File::open(&dir).unwrap(),
+            "final",
+            Layout::new(1).unwrap(),
+            u64::MAX,
+            |_, _, _| {
+                initialized = true;
+                Ok(())
+            },
+        );
+        let entries = fs::read_dir(&dir).unwrap().count();
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
+        assert!(!initialized);
+        assert_eq!(entries, 2); // prior work and the private lock namespace
+        // A failed capacity check must release the destination for a smaller retry.
+        let retry = create_small(File::open(&dir).unwrap(), "final", |_, _, _| Ok(())).unwrap();
+        retry.check_stage().unwrap();
+        assert_eq!(fs::read(old).unwrap(), b"keep");
+        drop(retry);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn create_small<J>(
+        parent: File,
+        name: &str,
+        initialize: impl FnOnce(&File, &str, &File) -> io::Result<J>,
+    ) -> io::Result<LinuxStore<J>> {
+        LinuxStore::create(parent, name, Layout::new(1).unwrap(), 4096, initialize)
+    }
+
+    #[test]
     fn unsafe_parent_or_namespace_blocks_staging_without_repairs() {
         let dir = std::env::temp_dir().join(format!("lucifer-unsafe-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = File::open(&dir).unwrap();
         let state = dir.join(".lucifer");
         let rejected = || {
-            let result =
-                LinuxStore::<()>::create(root.try_clone().unwrap(), "final", |_, _, _| Ok(()));
+            let result = create_small::<()>(root.try_clone().unwrap(), "final", |_, _, _| Ok(()));
             assert!(result.is_err());
             assert!(!fs::read_dir(&dir).unwrap().any(|e| {
                 e.unwrap()
@@ -149,12 +191,11 @@ mod tests {
         let root = File::open(&dir).unwrap();
         for name in ["../final", "sub/file", ".LUCIFER", ".Lucifer-Partial-123"] {
             assert!(
-                LinuxStore::<()>::create(root.try_clone().unwrap(), name, |_, _, _| panic!())
-                    .is_err()
+                create_small::<()>(root.try_clone().unwrap(), name, |_, _, _| panic!()).is_err()
             );
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        let store = LinuxStore::create(root, "final", |_, name, file| {
+        let store = create_small(root, "final", |_, name, file| {
             Ok((name.to_owned(), file.metadata()?.ino()))
         })
         .unwrap();
@@ -195,16 +236,15 @@ mod tests {
         let root = File::open(&dir).unwrap();
         let mut stages = Vec::new();
         for _ in 0..2 {
-            let result =
-                LinuxStore::<()>::create(root.try_clone().unwrap(), "final", |_, name, file| {
-                    let meta = file.metadata()?;
-                    assert_eq!(meta.mode() & 0o7777, 0o600);
-                    assert_eq!(meta.nlink(), 1);
-                    assert!(name.starts_with(".lucifer-partial-"));
-                    assert_eq!(meta.ino(), fs::metadata(dir.join(name))?.ino());
-                    stages.push((name.to_owned(), file.try_clone()?));
-                    Err(io::ErrorKind::StorageFull.into())
-                });
+            let result = create_small::<()>(root.try_clone().unwrap(), "final", |_, name, file| {
+                let meta = file.metadata()?;
+                assert_eq!(meta.mode() & 0o7777, 0o600);
+                assert_eq!(meta.nlink(), 1);
+                assert!(name.starts_with(".lucifer-partial-"));
+                assert_eq!(meta.ino(), fs::metadata(dir.join(name))?.ino());
+                stages.push((name.to_owned(), file.try_clone()?));
+                Err(io::ErrorKind::StorageFull.into())
+            });
             assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
         }
         assert_ne!(stages[0].0, stages[1].0);
@@ -221,14 +261,13 @@ mod tests {
     fn destination_lock_precedes_staging_and_survives_initialization() {
         const CHILD: &str = "LUCIFER_TEST_LOCK_PARENT";
         if let Some(path) = std::env::var_os(CHILD) {
-            let result = LinuxStore::create(File::open(path).unwrap(), "FINAL", |_, _, _| Ok(()));
+            let result = create_small(File::open(path).unwrap(), "FINAL", |_, _, _| Ok(()));
             assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
             return;
         }
         let dir = std::env::temp_dir().join(format!("lucifer-lock-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let create =
-            |name: &str| LinuxStore::create(File::open(&dir).unwrap(), name, |_, _, _| Ok(()));
+        let create = |name: &str| create_small(File::open(&dir).unwrap(), name, |_, _, _| Ok(()));
         let first = create("final").unwrap();
         let blocked = matches!(create("final"), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
