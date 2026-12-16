@@ -1729,6 +1729,17 @@ mod tests {
     }
 
     #[test]
+    fn shorter_manifest_conflicts_before_stage_size_check() -> io::Result<()> {
+        // The replacement describes only the first half of the staged "partmore".
+        let encoded = plan(&mut &b"part"[..], Layout::new(4).unwrap(), None).unwrap();
+        let shorter = Manifest::parse(&encoded, None).unwrap();
+        check_retry_conflict("shorter-manifest", Some(&shorter), |saved, retry| {
+            assert!(saved == retry);
+            assert_ne!(shorter.id(), saved.manifest_id);
+        })
+    }
+
+    #[test]
     fn a_valid_replacement_manifest_cannot_reuse_an_existing_job() -> io::Result<()> {
         let encoded = plan(&mut &b"partMORE"[..], Layout::new(8).unwrap(), None).unwrap();
         let replacement = Manifest::parse(&encoded, None).unwrap();
