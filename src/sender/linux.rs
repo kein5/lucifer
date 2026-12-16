@@ -185,4 +185,32 @@ mod tests {
         fs::remove_file(path).unwrap();
         assert!(matches!(result, Err(Error::Changed)));
     }
+
+    #[test]
+    fn final_lookup_distinguishes_missing_source_from_io_failures() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("lucifer-final-lookup-{}", std::process::id()));
+        let mut file = File::create_new(&path)?;
+        file.write_all(b"abc")?;
+        for errno in [libc::ENOENT, libc::EACCES, libc::EIO] {
+            let planned = Source::plan(file.try_clone()?, None).unwrap();
+            // Inject only the final lookup failure so the open file stamp stays stable.
+            let mut looked_up = false;
+            let result = planned.transfer(
+                ATTEMPT,
+                |_| Ok(()),
+                || {
+                    looked_up = true;
+                    Err(io::Error::from_raw_os_error(errno))
+                },
+            );
+            assert!(looked_up);
+            if errno == libc::ENOENT {
+                assert!(matches!(result, Err(Error::Changed)));
+            } else {
+                assert!(matches!(result, Err(Error::Io(e)) if e.raw_os_error() == Some(errno)));
+            }
+        }
+        fs::remove_file(path)
+    }
 }
