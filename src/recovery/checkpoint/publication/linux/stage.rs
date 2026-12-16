@@ -805,6 +805,60 @@ mod tests {
     }
 
     #[test]
+    fn exit_during_initialization_releases_lock_and_preserves_work() -> io::Result<()> {
+        const CHILD: &str = "LUCIFER_TEST_EXIT_IN_INITIALIZER";
+        const WRITTEN: i32 = 73;
+        if let Some(path) = std::env::var_os(CHILD) {
+            let dir = std::path::Path::new(&path);
+            create_fixture(
+                File::open(dir)?,
+                "final",
+                7,
+                b"x",
+                4096,
+                |mut journal, name, mut stage| {
+                    stage.write_all(b"x")?;
+                    journal.write_all(name.as_bytes())?;
+                    assert_blocked(dir, "final");
+                    // Skip Rust destructors while the destination lock is held.
+                    std::process::exit(WRITTEN);
+                },
+            )?;
+            panic!("initializer did not exit");
+        }
+
+        let dir = std::env::temp_dir().join(format!("lucifer-init-exit-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env(CHILD, &dir)
+            .status()?;
+        assert_eq!(status.code(), Some(WRITTEN));
+
+        let journal = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let name = fs::read_to_string(&journal)?;
+        partial_name(&name)?;
+        let partial = dir.join(&name);
+        let stage_inode = fs::symlink_metadata(&partial)?.ino();
+        let journal_inode = fs::symlink_metadata(&journal)?.ino();
+        let check_work = || -> io::Result<()> {
+            assert_preserved_file(&partial, stage_inode);
+            assert_eq!(fs::read(&partial)?, b"x");
+            assert_preserved_file(&journal, journal_inode);
+            assert_eq!(fs::read_to_string(&journal)?, name);
+            assert_entry_absent(&dir.join("final"));
+            Ok(())
+        };
+        check_work()?;
+        let retry = create_locked(&dir, "final")?;
+        assert_ne!(retry.stage.metadata()?.ino(), stage_inode);
+        drop(retry);
+        check_work()?;
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn nested_failure_preserves_files_and_releases_only_its_lock() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lucifer-nested-lock-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
