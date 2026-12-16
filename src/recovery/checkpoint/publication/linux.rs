@@ -1660,6 +1660,14 @@ mod tests {
         })
     }
 
+    #[test]
+    fn journal_under_another_job_id_blocks_recovery_but_allows_the_original_request()
+    -> io::Result<()> {
+        check_binding_change_on_retry("job-id", |_, retry| {
+            retry.job += 1;
+        })
+    }
+
     fn check_binding_change_on_retry(
         case: &str,
         change: impl FnOnce(&mut Binding<'static>, &mut Binding<'static>),
@@ -1679,6 +1687,14 @@ mod tests {
         let mut saved = fixture_binding(&manifest);
         let mut retry = saved;
         change(&mut saved, &mut retry);
+        // Put the intact journal where the retry will find it, so a missing
+        // entry cannot mask a conflict with the job ID supplied by the loader.
+        let entry = dir.join(".lucifer").join(format!("job-{:032x}", saved.job));
+        let retry_entry = entry.with_file_name(format!("job-{:032x}", retry.job));
+        let record = fs::read(&entry)?;
+        if saved.job != retry.job {
+            fs::rename(&entry, &retry_entry)?;
+        }
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let recover = |request, nonce| {
             LinuxStore::recover(File::open(&dir)?, request, &manifest, nonce, |file| {
@@ -1697,6 +1713,11 @@ mod tests {
         assert_entry_absent(&dir.join(saved.final_name));
         assert_entry_absent(&dir.join(retry.final_name));
 
+        assert_eq!(fs::read(&retry_entry)?, record);
+        if saved.job != retry.job {
+            assert_entry_absent(&entry);
+            fs::rename(&retry_entry, &entry)?;
+        }
         let receiver = recover(&saved, 92).unwrap();
         assert_eq!(correction.get().unwrap(), &[0]);
         assert!(receiver.bitmap().missing().next().is_none());
