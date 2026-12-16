@@ -340,6 +340,13 @@ mod tests {
         assert_eq!(link, Some(io::ErrorKind::AlreadyExists));
     }
 
+    #[track_caller]
+    fn assert_preserved_stage(path: &std::path::Path, inode: u64) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert!(meta.is_file(), "expected a regular stage at {path:?}");
+        assert_eq!(meta.ino(), inode, "stage replaced at {path:?}");
+    }
+
     #[test]
     fn separate_jobs_keep_private_journals_and_failed_initialization_preserves_both_files() {
         let dir = std::env::temp_dir().join(format!("lucifer-job-files-{}", std::process::id()));
@@ -354,7 +361,7 @@ mod tests {
                 b"x",
                 4096,
                 |mut journal, name, stage| {
-                    partial = Some(dir.join(name));
+                    partial = Some((dir.join(name), stage.metadata()?.ino()));
                     let meta = journal.metadata()?;
                     assert_eq!(meta.mode() & 0o7777, 0o600);
                     assert_eq!(meta.nlink(), 1);
@@ -371,7 +378,8 @@ mod tests {
             } else {
                 drop(result.unwrap());
             }
-            assert!(partial.unwrap().is_file());
+            let (partial, inode) = partial.unwrap();
+            assert_preserved_stage(&partial, inode);
             assert_eq!(fs::read(path).unwrap(), job.to_be_bytes());
         }
         assert_entry_absent(&dir.join("final"));
@@ -500,7 +508,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lucifer-private-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = File::open(&dir).unwrap();
-        let mut names = Vec::new();
+        let mut stages = Vec::new();
         for _ in 0..2 {
             let result = create_small(root.try_clone().unwrap(), "final", |_, name, file| {
                 let meta = file.metadata()?;
@@ -508,13 +516,16 @@ mod tests {
                 assert_eq!(meta.nlink(), 1);
                 assert!(name.starts_with(".lucifer-partial-"));
                 assert_eq!(meta.ino(), fs::metadata(dir.join(name))?.ino());
-                names.push(name.to_owned());
+                stages.push((dir.join(name), meta.ino()));
                 Err(io::ErrorKind::StorageFull.into())
             });
             assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
         }
-        assert_ne!(names[0], names[1]);
-        assert!(names.iter().all(|name| dir.join(name).is_file()));
+        assert_ne!(stages[0].0, stages[1].0);
+        assert_ne!(stages[0].1, stages[1].1);
+        for (path, inode) in stages {
+            assert_preserved_stage(&path, inode);
+        }
         assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
     }
