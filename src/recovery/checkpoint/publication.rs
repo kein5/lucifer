@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-use super::{CheckpointStore, Coordinator, Digest, Manifest, readback};
+use super::{CheckpointStore, Coordinator, Digest, Manifest, SourceConfirmation, readback};
 use std::{fs::File, io};
 
 /// Issued only after the coordinator verifies the stage and syncs intent.
@@ -44,7 +44,7 @@ impl<S: PublicationStore> Coordinator<S> {
     pub fn commit(
         &mut self,
         manifest: &Manifest<'_>,
-        confirmed: Option<Digest>,
+        confirmed: Option<SourceConfirmation>,
         expected: Option<&Digest>,
     ) -> Result<(), Error> {
         let digest = self
@@ -70,6 +70,7 @@ impl<S: PublicationStore> Coordinator<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::checkpoint::{batch::Attempt, confirmation};
     use crate::{layout::Layout, plan::plan, recovery::revalidate};
     use std::io::Write;
 
@@ -131,6 +132,47 @@ mod tests {
     }
 
     #[test]
+    fn foreign_confirmation_cannot_start_readback_or_publication() {
+        let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let path = std::env::temp_dir().join(format!("lucifer-confirm-{}", std::process::id()));
+        let mut stage = File::create_new(&path).unwrap();
+        stage.write_all(b"a").unwrap();
+        let map = revalidate(&manifest, &mut stage, &[0], |_| Ok(())).unwrap();
+        let store = Store {
+            stage,
+            fail: "",
+            calls: Vec::new(),
+        };
+        let mut receiver = Coordinator::new(store, map, 1, 9);
+        let current = confirmation(manifest.id());
+        for stale in [
+            SourceConfirmation {
+                attempt: Attempt { job: 1, nonce: 9 },
+                ..current
+            },
+            SourceConfirmation {
+                attempt: Attempt { job: 0, nonce: 8 },
+                ..current
+            },
+            confirmation([0; 32]),
+        ] {
+            assert!(matches!(
+                receiver.commit(&manifest, Some(stale), None),
+                Err(Error::Verification(readback::Error::Unconfirmed))
+            ));
+            assert!(receiver.store.calls.is_empty());
+        }
+        receiver.commit(&manifest, Some(current), None).unwrap();
+        assert_eq!(
+            receiver.store.calls,
+            ["join", "intent", "rename", "sync", "receipt"]
+        );
+        drop(receiver);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn failures_stop_at_the_first_cause_and_never_repeat_rename() {
         let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
@@ -157,7 +199,7 @@ mod tests {
             };
             let mut receiver = Coordinator::new(store, map, 1, 9);
             let expected = (fail == "wrong_hash").then_some(&[0u8; 32]);
-            let result = receiver.commit(&manifest, Some(manifest.id()), expected);
+            let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), expected);
             match fail {
                 "wrong_hash" => assert!(matches!(
                     result,
@@ -178,7 +220,7 @@ mod tests {
                 _ => assert!(result.is_ok()),
             }
             assert!(matches!(
-                receiver.commit(&manifest, Some(manifest.id()), None),
+                receiver.commit(&manifest, Some(confirmation(manifest.id())), None),
                 Err(Error::Verification(readback::Error::Inactive))
             ));
             assert_eq!(receiver.store.calls, steps[..end]);

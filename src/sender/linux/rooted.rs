@@ -1,4 +1,4 @@
-use super::{Attempt, Digest, Error, File, Sender, Source, Stamp};
+use super::{Attempt, Digest, Error, File, Sender, Source, SourceConfirmation, Stamp};
 use crate::linux::lookup;
 use std::ffi::CString;
 
@@ -42,7 +42,7 @@ impl<'a> RootedSource<'a> {
         self,
         attempt: Attempt,
         send: impl FnOnce(&mut Sender<'_, File>) -> Result<(), crate::sender::Error>,
-    ) -> Result<Digest, Error> {
+    ) -> Result<SourceConfirmation, Error> {
         self.source.transfer(attempt, send, || {
             lookup(self.root, &self.path, libc::O_PATH)?.metadata()
         })
@@ -91,7 +91,8 @@ mod tests {
         assert_eq!(
             planned
                 .transfer(Attempt { job: 1, nonce: 2 }, |_| Ok(()))
-                .unwrap(),
+                .unwrap()
+                .manifest_id,
             id
         );
 

@@ -157,7 +157,7 @@ mod tests {
         manifest::Manifest,
         plan::plan,
         recovery::{
-            checkpoint::{Coordinator, publication::Error},
+            checkpoint::{Coordinator, confirmation, publication::Error},
             revalidate,
         },
     };
@@ -234,7 +234,7 @@ mod tests {
                 _ => assert!(!dest.exists()),
             }
             let mut receiver = Coordinator::new(store, map, 1, 9);
-            let result = receiver.commit(&manifest, Some(manifest.id()), None);
+            let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
             assert_eq!(receiver.store.journal.receipt, case == "absent", "{case}");
             match case {
                 "absent" | "sync_error" => {

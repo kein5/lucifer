@@ -5,6 +5,7 @@ use crate::{
     layout::Layout,
     manifest::{Digest, Manifest},
     plan,
+    recovery::checkpoint::SourceConfirmation,
 };
 use std::{
     fs::{File, Metadata},
@@ -79,13 +80,13 @@ impl Source {
     }
 
     /// Supply a fresh no-follow lookup beneath the same trusted root.
-    /// Authenticate the returned manifest ID for this attempt before commit.
+    /// Send the returned confirmation over the authenticated control channel.
     pub fn transfer(
         mut self,
         attempt: Attempt,
         send: impl FnOnce(&mut Sender<'_, File>) -> Result<(), super::Error>,
         lookup: impl FnOnce() -> io::Result<Metadata>,
-    ) -> Result<Digest, Error> {
+    ) -> Result<SourceConfirmation, Error> {
         let manifest = Manifest::parse(&self.encoded, None)
             .map_err(|e| Error::Plan(plan::Error::Manifest(e)))?;
         let mut sender = Sender::new(&mut self.file, &manifest, attempt);
@@ -100,7 +101,10 @@ impl Source {
             _ => Error::Io(e),
         })?;
         self.before.check(&fresh)?;
-        Ok(manifest.id())
+        Ok(SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        })
     }
 }
 
@@ -147,7 +151,9 @@ mod tests {
             || fs::symlink_metadata(&path),
         );
         fs::remove_file(path).unwrap();
-        assert_eq!(result.unwrap(), id);
+        let confirmation = result.unwrap();
+        assert_eq!(confirmation.manifest_id, id);
+        assert!(confirmation.attempt == ATTEMPT);
     }
 
     #[test]
