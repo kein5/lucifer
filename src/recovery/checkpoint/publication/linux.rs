@@ -1972,6 +1972,7 @@ mod tests {
     }
 
     fn replay_with_replacement(case: &str) -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::Attempt;
         let dir =
             std::env::temp_dir().join(format!("lucifer-replay-swap-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -2031,14 +2032,34 @@ mod tests {
         let rejected = dir.join("rejected");
         fs::rename(&target, &rejected)?;
         fs::rename(&moved, &target)?;
-        let receiver = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 92, load)
-            .unwrap_or_else(|e| panic!("retry after restoring {case}: {e:?}"));
+        let retry = Attempt {
+            job: saved.job,
+            nonce: 92,
+        };
+        let mut receiver =
+            LinuxStore::recover(File::open(&dir)?, &saved, &manifest, retry.nonce, load)
+                .unwrap_or_else(|e| panic!("retry after restoring {case}: {e:?}"));
         assert!(StageIdentity::from(&receiver.store.stage.metadata()?) == log.stage_identity()?);
         assert!(correction.get().unwrap().is_empty());
         assert!(receiver.bitmap().missing().eq([0]));
         assert_eq!(fs::read(&partial)?, b"part");
         assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
         assert_eq!(fs::read(&rejected)?, before);
+        assert_entry_absent(&dir.join("final"));
+
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let request = batch.request(retry, 0).unwrap();
+        batch.receive(request, b"partmore").unwrap();
+        let ack = batch.finish()?;
+        assert!(ack.attempt() == retry);
+        assert!(ack.requests().eq([request]));
+        assert_eq!(ack.generation(), 2);
+        assert_eq!(receiver.store.journal.appended, Some(ack.generation()));
+        assert!(receiver.bitmap().missing().next().is_none());
+        assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == log.stage_identity()?);
+        assert_eq!(fs::read(&partial)?, b"partmore");
+        assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
+        assert_eq!(fs::read(&rejected)?, before, "{case}");
         assert_entry_absent(&dir.join("final"));
         drop(receiver);
         fs::remove_dir_all(dir)
