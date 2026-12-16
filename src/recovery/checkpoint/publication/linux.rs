@@ -3995,6 +3995,27 @@ mod tests {
 
     #[test]
     fn writer_sync_timeout_reaps_a_stalled_child() -> io::Result<()> {
+        check_stalled_writer(
+            b"partial",
+            std::time::Duration::from_millis(100),
+            io::ErrorKind::TimedOut,
+        )
+    }
+
+    #[test]
+    fn invalid_utf8_during_writer_sync_reports_invalid_data_and_reaps_child() -> io::Result<()> {
+        check_stalled_writer(
+            b"\nwriter synced\xff\n",
+            std::time::Duration::from_secs(30),
+            io::ErrorKind::InvalidData,
+        )
+    }
+
+    fn check_stalled_writer(
+        output: &[u8],
+        timeout: std::time::Duration,
+        expected: io::ErrorKind,
+    ) -> io::Result<()> {
         use std::{
             io::Read,
             os::unix::process::ExitStatusExt,
@@ -4002,7 +4023,7 @@ mod tests {
         };
         const CHILD: &str = "LUCIFER_TEST_STALLED_WRITER";
         if std::env::var_os(CHILD).is_some() {
-            io::stdout().write_all(b"partial")?;
+            io::stdout().write_all(output)?;
             io::stdout().flush()?;
             return io::stdin().read_exact(&mut [0]);
         }
@@ -4014,10 +4035,11 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let error =
-            wait_for_writer_sync(&mut child, std::time::Duration::from_millis(100)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(child.try_wait()?.unwrap().signal(), Some(libc::SIGKILL));
+        let error = wait_for_writer_sync(&mut child, timeout).unwrap_err();
+        assert_eq!(error.kind(), expected);
+        let status = child.try_wait()?.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(error.to_string().contains(&status.to_string()), "{error}");
         Ok(())
     }
 
