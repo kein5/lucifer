@@ -3925,18 +3925,87 @@ mod tests {
         fs::remove_dir_all(dir)
     }
 
+    const WRITER_READY: &str = "writer synced";
+
+    fn wait_for_writer_sync(
+        child: &mut std::process::Child,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        use std::{
+            io::{BufRead, BufReader},
+            sync::mpsc,
+        };
+
+        let output = child.stdout.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        // A partial line can block the reader even when the pipe has data.
+        let read_marker = move || {
+            for line in BufReader::new(output).lines() {
+                if line? == WRITER_READY {
+                    return Ok(());
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "missing sync marker",
+            ))
+        };
+        std::thread::spawn(move || {
+            let _ = sender.send(read_marker());
+        });
+        let error = match receiver.recv_timeout(timeout) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error,
+            Err(mpsc::RecvTimeoutError::Timeout) => io::ErrorKind::TimedOut.into(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => io::Error::other("writer reader stopped"),
+        };
+        let _ = child.kill();
+        let status = child.wait()?;
+        Err(io::Error::new(
+            error.kind(),
+            format!("writer sync failed ({error}), child status {status}"),
+        ))
+    }
+
+    #[test]
+    fn writer_sync_timeout_reaps_a_stalled_child() -> io::Result<()> {
+        use std::{
+            io::Read,
+            os::unix::process::ExitStatusExt,
+            process::{Command, Stdio},
+        };
+        const CHILD: &str = "LUCIFER_TEST_STALLED_WRITER";
+        if std::env::var_os(CHILD).is_some() {
+            io::stdout().write_all(b"partial")?;
+            io::stdout().flush()?;
+            return io::stdin().read_exact(&mut [0]);
+        }
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let error =
+            wait_for_writer_sync(&mut child, std::time::Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(child.try_wait()?.unwrap().signal(), Some(libc::SIGKILL));
+        Ok(())
+    }
+
     #[test]
     fn resume_after_writer_is_killed() -> io::Result<()> {
         use std::{
-            io::{BufRead, BufReader, Read, Seek, SeekFrom},
+            io::{Read, Seek, SeekFrom},
             os::unix::process::ExitStatusExt,
             process::{Command, Stdio},
         };
         const CHILD: &str = "LUCIFER_TEST_INTERRUPTED_WRITER";
-        const READY: &str = "writer synced";
         if let Some(dir) = std::env::var_os(CHILD) {
             let _store = synced_fixture(dir.as_ref())?;
-            writeln!(io::stdout(), "\n{READY}")?;
+            writeln!(io::stdout(), "\n{WRITER_READY}")?;
             // Keep the lock until killed. EOF also lets us exit if the parent fails.
             io::stdin().read_exact(&mut [0])?;
             return Ok(());
@@ -3952,17 +4021,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if output.read_line(&mut line)? == 0 {
-                panic!("writer exited before sync: {}", child.wait()?);
-            }
-            if line.trim_end() == READY {
-                break;
-            }
-        }
+        wait_for_writer_sync(&mut child, std::time::Duration::from_secs(30))?;
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         // Probe the same inode across SIGKILL and both subsequent opens.
         let lock_path = fixture_lock_path(&dir.join(".lucifer"))?;
