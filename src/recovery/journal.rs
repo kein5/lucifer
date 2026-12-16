@@ -110,6 +110,17 @@ mod tests {
     }
 
     #[test]
+    fn torn_generation_must_match_the_next_generation() {
+        let record = encode(layout(), 255, &[0]).unwrap();
+        let prefix = &record[..11];
+        assert_eq!(replay(layout(), 254, prefix).unwrap().valid_bytes, 0);
+        assert_eq!(
+            replay(layout(), 255, prefix).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn full_batch_uses_fixed_big_endian_slots() {
         let indices: Vec<_> = (0..16).rev().collect();
         let bytes = encode(layout(), 1, &indices).unwrap();
