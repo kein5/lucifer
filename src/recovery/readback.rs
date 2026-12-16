@@ -24,7 +24,7 @@ pub(super) fn verify_stage(
     readback(stage, manifest, expected)
 }
 
-fn readback(
+pub(super) fn readback(
     stage: &mut (impl Read + Seek),
     manifest: &Manifest<'_>,
     expected: Option<&Digest>,
