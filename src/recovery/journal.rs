@@ -119,6 +119,19 @@ mod tests {
     }
 
     #[test]
+    fn replay_rejects_a_torn_header_after_all_chunks_are_recorded() {
+        let layout = Layout::new(1).unwrap();
+        let mut bytes = encode(layout, 1, &[0]).unwrap().to_vec();
+        assert_eq!(replay(layout, 0, &bytes).unwrap().recorded, [0]);
+
+        bytes.push(b'L');
+        assert_eq!(
+            replay(layout, 0, &bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn every_cut_keeps_only_complete_generations() {
         let first = encode(layout(), 8, &[4, 0]).unwrap();
         let second = encode(layout(), 9, &[2]).unwrap();
@@ -167,19 +180,6 @@ mod tests {
             assert!(replay(layout(), 0, &damaged).is_err(), "offset {i}");
         }
         assert!(replay(layout(), 0, b"bad").is_err());
-    }
-
-    #[test]
-    fn replay_rejects_a_torn_header_after_all_chunks_are_recorded() {
-        let layout = Layout::new(1).unwrap();
-        let mut bytes = encode(layout, 1, &[0]).unwrap().to_vec();
-        assert_eq!(replay(layout, 0, &bytes).unwrap().recorded, [0]);
-
-        bytes.push(b'L');
-        assert_eq!(
-            replay(layout, 0, &bytes).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
     }
 
     #[test]
