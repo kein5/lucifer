@@ -2907,10 +2907,42 @@ mod tests {
                     let mut redirected = record.clone();
                     redirected[identity_len..].copy_from_slice(&other_record[identity_len..]);
                     reject(&redirected, io::ErrorKind::InvalidData)?;
-                    assert!(StageIdentity::from(&fs::symlink_metadata(stage)?) == other_id);
-                    assert_eq!(fs::read(stage)?, b"other");
-                    assert_eq!(fs::read(journal)?, *other_record);
-                    assert_entry_absent(&dir.join("sibling"));
+                    let check_sibling = || -> io::Result<()> {
+                        assert!(StageIdentity::from(&fs::symlink_metadata(stage)?) == other_id);
+                        assert_eq!(fs::read(stage)?, b"other");
+                        assert_eq!(fs::read(journal)?, *other_record);
+                        assert_entry_absent(&dir.join("sibling"));
+                        Ok(())
+                    };
+                    check_sibling()?;
+
+                    // The fixture stores the binding in memory, separately from the stage record.
+                    let (_, _, sibling) = independent.as_ref().unwrap();
+                    fs::write(&entry, other_record)?;
+                    let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+                    let result = LinuxStore::recover(
+                        File::open(&dir)?,
+                        &saved,
+                        &manifest,
+                        attempt.nonce,
+                        |file| {
+                            let mut log = load_fixture(file)?;
+                            log.saved = sibling.journal.saved;
+                            log.corrected = correction.clone();
+                            Ok(log)
+                        },
+                    );
+                    assert!(matches!(
+                        result,
+                        Err(RecoveryError::Binding(
+                            crate::recovery::reconcile::BindingError::Conflict
+                        ))
+                    ));
+                    assert!(correction.get().is_none());
+                    assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
+                    assert_eq!(fs::read(&entry)?, *other_record);
+                    check_sibling()?;
+                    attempt.nonce += 1;
                 } else {
                     let mut damaged = record.clone();
                     damaged[identity_len] = 0xff;
