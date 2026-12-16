@@ -245,6 +245,8 @@ mod tests {
             (10, Error::InvalidLayout),
             (13, Error::InvalidLayout),
             (46, Error::InvalidLayout),
+            (47, Error::InvalidLayout),
+            (48, Error::InvalidLayout),
             (49, Error::InvalidLayout),
         ] {
             let mut bytes = fixture();
