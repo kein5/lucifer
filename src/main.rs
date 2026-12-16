@@ -41,7 +41,7 @@ fn remote(value: &OsStr) -> bool {
         && alias
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && !name.contains(':')
+        && !name.contains([':', '*', '?'])
         && name
             .split(['/', '\\'])
             .all(|part| !matches!(part, "" | "." | ".."))
