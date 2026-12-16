@@ -341,19 +341,20 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_preserved_stage(path: &std::path::Path, inode: u64) {
+    fn assert_preserved_file(path: &std::path::Path, inode: u64) {
         let meta = fs::symlink_metadata(path).unwrap();
-        assert!(meta.is_file(), "expected a regular stage at {path:?}");
-        assert_eq!(meta.ino(), inode, "stage replaced at {path:?}");
+        assert!(meta.is_file(), "expected a regular file at {path:?}");
+        assert_eq!(meta.ino(), inode, "file replaced at {path:?}");
     }
 
     #[test]
     fn separate_jobs_keep_private_journals_and_failed_initialization_preserves_both_files() {
         let dir = std::env::temp_dir().join(format!("lucifer-job-files-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut journals = Vec::new();
         for job in [7u128, 7 | (1 << 127)] {
             let path = dir.join(".lucifer").join(format!("job-{job:032x}"));
-            let mut partial = None;
+            let mut created = None;
             let result = create_fixture(
                 File::open(&dir).unwrap(),
                 "final",
@@ -361,11 +362,11 @@ mod tests {
                 b"x",
                 4096,
                 |mut journal, name, stage| {
-                    partial = Some((dir.join(name), stage.metadata()?.ino()));
                     let meta = journal.metadata()?;
+                    created = Some((dir.join(name), stage.metadata()?.ino(), meta.ino()));
                     assert_eq!(meta.mode() & 0o7777, 0o600);
                     assert_eq!(meta.nlink(), 1);
-                    assert_eq!(meta.ino(), fs::metadata(&path)?.ino());
+                    assert_preserved_file(&path, meta.ino());
                     journal.write_all(&job.to_be_bytes())?;
                     if job == 7 {
                         return Err(io::ErrorKind::StorageFull.into());
@@ -378,9 +379,14 @@ mod tests {
             } else {
                 drop(result.unwrap());
             }
-            let (partial, inode) = partial.unwrap();
-            assert_preserved_stage(&partial, inode);
-            assert_eq!(fs::read(path).unwrap(), job.to_be_bytes());
+            let (partial, stage_inode, journal_inode) = created.unwrap();
+            assert_preserved_file(&partial, stage_inode);
+            journals.push((path, journal_inode, job));
+            // The second job must also preserve the first job's journal.
+            for (path, inode, job) in &journals {
+                assert_preserved_file(path, *inode);
+                assert_eq!(fs::read(path).unwrap(), job.to_be_bytes());
+            }
         }
         assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
@@ -524,7 +530,7 @@ mod tests {
         assert_ne!(stages[0].0, stages[1].0);
         assert_ne!(stages[0].1, stages[1].1);
         for (path, inode) in stages {
-            assert_preserved_stage(&path, inode);
+            assert_preserved_file(&path, inode);
         }
         assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
