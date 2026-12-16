@@ -113,6 +113,16 @@ mod tests {
     }
 
     #[test]
+    fn reject_growth_even_when_the_planned_prefix_matches_the_expected_digest() {
+        let layout = Layout::new(3).unwrap();
+        let expected = blake3::hash(b"abc");
+        assert!(matches!(
+            plan(&mut &b"abcd"[..], layout, Some(expected.as_bytes())),
+            Err(Error::SourceChanged)
+        ));
+    }
+
+    #[test]
     fn reject_eof_at_the_start_of_the_next_chunk() {
         let data = vec![0; CHUNK_SIZE as usize];
         let layout = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
