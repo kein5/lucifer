@@ -1,5 +1,11 @@
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 use super::{CheckpointStore, Coordinator, Digest, Manifest, readback};
 use std::{fs::File, io};
+
+/// Issued only after the coordinator verifies the stage and syncs intent.
+pub struct RenamePermit(());
 
 /// One locked job, its stage and the destination directory held through commit.
 /// Preserve evidence on every error, including failures after the rename.
@@ -10,7 +16,7 @@ pub trait PublicationStore: CheckpointStore {
     fn sync_intent(&mut self, digest: Digest) -> io::Result<()>;
     /// Perform one atomic same-directory rename. Report an existing destination
     /// as AlreadyExists. Return Unknown if the outcome cannot be established.
-    fn rename_noreplace(&mut self) -> Result<(), RenameError>;
+    fn rename_noreplace(&mut self, _: RenamePermit) -> Result<(), RenameError>;
     /// Sync the parent on Linux or flush required handles on Windows.
     fn sync_publication(&mut self) -> io::Result<()>;
     /// Persist and sync the completion record for this job.
@@ -46,7 +52,7 @@ impl<S: PublicationStore> Coordinator<S> {
             .map_err(Error::Verification)?;
         self.store.sync_intent(digest).map_err(Error::Unpublished)?;
         self.store
-            .rename_noreplace()
+            .rename_noreplace(RenamePermit(()))
             .map_err(|failure| match failure {
                 RenameError::Unpublished(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     Error::Conflict(e)
@@ -104,7 +110,7 @@ mod tests {
             assert_eq!(&digest, blake3::hash(b"a").as_bytes());
             self.step("intent")
         }
-        fn rename_noreplace(&mut self) -> Result<(), RenameError> {
+        fn rename_noreplace(&mut self, _: RenamePermit) -> Result<(), RenameError> {
             self.step("rename").map_err(RenameError::Unpublished)?;
             if self.fail == "unknown" {
                 return Err(RenameError::Unknown(io::ErrorKind::Other.into()));
