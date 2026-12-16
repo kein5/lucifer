@@ -122,3 +122,11 @@ fn remote_paths_require_nonempty_components_without_dot_traversal() {
     check(&["push", "local", remote], 8);
     check(&["pull", remote, "local"], 8);
 }
+
+#[test]
+fn remote_names_reject_alternate_stream_syntax() {
+    for remote in ["lab:secret:stream", "lab:dir/secret::$DATA"] {
+        check(&["push", "local", remote], 2);
+        check(&["pull", remote, "local"], 2);
+    }
+}
