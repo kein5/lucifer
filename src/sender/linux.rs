@@ -112,6 +112,49 @@ mod tests {
     const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
 
     #[test]
+    fn ignored_serve_failure_blocks_lookup_and_confirmation() -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::Request;
+        let path =
+            std::env::temp_dir().join(format!("lucifer-ignored-serve-{}", std::process::id()));
+        let mut file = File::create_new(&path)?;
+        file.write_all(b"abc")?;
+        let planned = Source::plan(file, None).unwrap();
+        let mut looked_up = false;
+        let result = planned.transfer(
+            ATTEMPT,
+            |sender| {
+                let request = Request {
+                    attempt: ATTEMPT,
+                    number: 1,
+                    index: 0,
+                };
+                assert_eq!(sender.serve(request)?, b"abc");
+                let duplicate = Request {
+                    number: 2,
+                    ..request
+                };
+                assert!(matches!(
+                    sender.serve(duplicate),
+                    Err(crate::sender::Error::Duplicate)
+                ));
+                // Simulate a callback that discards the error after a successful send.
+                Ok(())
+            },
+            || {
+                looked_up = true;
+                fs::symlink_metadata(&path)
+            },
+        );
+        fs::remove_file(path)?;
+        assert!(!looked_up);
+        assert!(matches!(
+            result,
+            Err(Error::Send(crate::sender::Error::Inactive))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn same_length_metadata_change_blocks_confirmation() {
         let path = std::env::temp_dir().join(format!("lucifer-time-{}", std::process::id()));
         let mut file = File::create_new(&path).unwrap();
