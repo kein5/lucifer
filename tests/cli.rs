@@ -47,10 +47,35 @@ fn drive_paths_and_explicit_relative_paths_stay_local() {
 }
 
 #[test]
+fn trailing_arguments_are_not_silently_discarded() {
+    let hash = format!("blake3:{}", "a".repeat(64));
+    check(
+        &[
+            "push",
+            "--dry-run",
+            "--transport",
+            "ssh",
+            "--hash",
+            &hash,
+            "a",
+            "lab:b",
+            "secret",
+        ],
+        2,
+    );
+    for mut args in [vec!["push", "a", "lab:b"], vec!["pull", "lab:b", "a"]] {
+        args.extend(["secret"; 128]);
+        check(&args, 2);
+    }
+}
+
+#[test]
 fn usage_errors() {
     for args in [
         &[][..],
         &["push"],
+        &["push", "secret"],
+        &["pull"],
         &["pull", "lab:secret"],
         &["push", "a", "lab:b", "c"],
         &["cp", "a", "lab:b"],
