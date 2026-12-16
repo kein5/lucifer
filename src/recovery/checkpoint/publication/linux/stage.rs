@@ -842,15 +842,15 @@ mod tests {
         let partial = dir.join(&name);
         let stage_inode = fs::symlink_metadata(&partial)?.ino();
         let journal_inode = fs::symlink_metadata(&journal)?.ino();
-        let check_work = || -> io::Result<()> {
+        let check_work = |record: &std::path::Path| -> io::Result<()> {
             assert_preserved_file(&partial, stage_inode);
             assert_eq!(fs::read(&partial)?, b"x");
-            assert_preserved_file(&journal, journal_inode);
-            assert_eq!(fs::read_to_string(&journal)?, name);
+            assert_preserved_file(record, journal_inode);
+            assert_eq!(fs::read_to_string(record)?, name);
             assert_entry_absent(&dir.join("final"));
             Ok(())
         };
-        check_work()?;
+        check_work(&journal)?;
 
         let duplicate = create_fixture(File::open(&dir)?, "final", 7, b"x", 4096, |_, _, _| {
             panic!("interrupted job reached initialization again")
@@ -860,7 +860,17 @@ mod tests {
             Some(io::ErrorKind::AlreadyExists)
         );
         assert_eq!(fs::read_dir(&dir)?.count(), 2); // Only .lucifer and the original stage.
-        check_work()?;
+        check_work(&journal)?;
+
+        let saved = journal.with_file_name("saved-journal");
+        fs::rename(&journal, &saved)?;
+        let missing = LinuxStore::<Log>::resume::<io::Error>(File::open(&dir)?, "final", 7, |_| {
+            panic!("loader reached without the interrupted journal")
+        });
+        assert!(matches!(missing, Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert_entry_absent(&journal);
+        check_work(&saved)?;
+        fs::rename(&saved, &journal)?;
 
         // The child wrote only the stage name, without a complete journal binding.
         let assert_rejected = || -> io::Result<()> {
@@ -874,7 +884,7 @@ mod tests {
             });
             assert!(loaded);
             assert!(matches!(resumed, Err(e) if e.kind() == io::ErrorKind::InvalidData));
-            check_work()
+            check_work(&journal)
         };
         assert_rejected()?;
 
@@ -884,7 +894,7 @@ mod tests {
             panic!("interrupted journal loaded while another job holds the lock")
         });
         assert!(matches!(blocked, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-        check_work()?;
+        check_work(&journal)?;
         assert_blocked(&dir, "final");
         drop(retry);
         assert_rejected()?;
