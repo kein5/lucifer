@@ -559,8 +559,8 @@ mod tests {
         let meta = fs::metadata(partial.unwrap())?;
         assert_eq!(meta.len(), 0);
         assert!(StageIdentity::from(&meta) == log.stage_identity()?);
-        assert!(!dir.join(log.stage_name()).try_exists()?);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join(log.stage_name()));
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir)?;
         assert_eq!(error, Some(io::ErrorKind::InvalidData));
         Ok(())
@@ -602,7 +602,7 @@ mod tests {
                 fs::read(dir.join(format!(".lucifer/job-{job:032x}")))?,
                 b"evidence"
             );
-            assert!(!dir.join(final_name).try_exists()?);
+            assert_entry_absent(&dir.join(final_name));
         }
         fs::remove_dir_all(dir)?;
         assert_eq!(errors, [Some(io::ErrorKind::InvalidData); 2]);
@@ -783,7 +783,7 @@ mod tests {
             Err(Error::Verification(readback::Error::Incomplete))
         ));
         assert_eq!(fs::read(&partial)?, b"partMORE");
-        assert!(!destination.try_exists()?);
+        assert_entry_absent(&destination);
 
         let mut batch = receiver.batch(&manifest).unwrap();
         let request = batch.request(attempt, 0).unwrap();
@@ -799,12 +799,12 @@ mod tests {
             assert!(!receiver.store.journal.intent);
             assert!(!receiver.store.journal.receipt);
             assert_eq!(fs::read(&partial)?, b"partmore");
-            assert!(!destination.try_exists()?);
+            assert_entry_absent(&destination);
         }
 
         receiver.commit(&manifest, Some(current), None).unwrap();
         assert!(receiver.store.journal.receipt);
-        assert!(!partial.try_exists()?);
+        assert_entry_absent(&partial);
         assert_eq!(fs::read(&destination)?, b"partmore");
         assert!(StageIdentity::from(&fs::metadata(&destination)?) == log.stage_identity()?);
         drop(receiver);
@@ -872,7 +872,7 @@ mod tests {
             Err(Error::Verification(readback::Error::Digest))
         ));
         assert!(!receiver.store.journal.receipt);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
         assert_eq!(fs::read(&partial)?, b"partmorX");
 
@@ -884,7 +884,7 @@ mod tests {
         ));
         assert!(!receiver.store.journal.intent);
         assert!(!receiver.store.journal.receipt);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert_eq!(fs::read(&partial)?, b"partmore");
 
         // Leave the damaged tail for the next attempt to revalidate.
@@ -946,7 +946,7 @@ mod tests {
             assert_eq!(fs::read(&original)?, before);
             assert_eq!(fs::read(&entry)?, record);
             assert_eq!(fs::read(&partial)?, b"part");
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             fs::remove_dir_all(dir)?;
             assert!(
                 matches!(result, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData),
@@ -1034,7 +1034,7 @@ mod tests {
         assert_eq!(fs::read(&original)?, before);
         assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&partial)?, b"partmore");
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir)?;
         assert_eq!(receiver.store.journal.appended, during_sync.then_some(2));
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
@@ -1105,7 +1105,7 @@ mod tests {
         assert!(!receiver.store.journal.receipt);
         drop(receiver);
 
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
         assert_eq!(fs::read(partial)?, b"part");
         assert_eq!(fs::read(entry)?, record);
@@ -1181,7 +1181,7 @@ mod tests {
         assert!(!receiver.store.journal.receipt);
         assert!(receiver.store.journal.appended.is_none());
         drop(receiver);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
         assert_eq!(fs::read(partial)?, changed);
         fs::remove_dir_all(dir)
@@ -1235,7 +1235,7 @@ mod tests {
         assert!(!receiver.store.journal.receipt);
         assert!(receiver.store.journal.appended.is_none());
         drop(receiver);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
         assert_eq!(fs::read(partial)?, b"partmore");
         fs::remove_dir_all(dir)
@@ -1279,7 +1279,7 @@ mod tests {
         receiver.commit(&manifest, Some(confirmed), None).unwrap();
         assert!(receiver.store.journal.appended.is_none());
         assert!(receiver.store.journal.receipt);
-        assert!(!partial.try_exists()?);
+        assert_entry_absent(&partial);
         let destination = dir.join("final");
         assert!(StageIdentity::from(&fs::metadata(&destination)?) == identity);
         assert_eq!(fs::read(destination)?, b"partmore");
@@ -1385,7 +1385,7 @@ mod tests {
             Err(RecoveryError::Binding(error)) if error == expected_error
         ));
         assert!(correction.get().is_none());
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
         assert_eq!(fs::read(partial)?, b"part");
         assert_eq!(fs::read(entry)?, record);
@@ -1473,7 +1473,7 @@ mod tests {
         assert!(!receiver.store.journal.intent);
         assert!(!receiver.store.journal.receipt);
         drop(receiver);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
         assert_eq!(fs::read(partial)?, b"X");
         fs::remove_dir_all(dir)
@@ -1494,7 +1494,7 @@ mod tests {
         ));
         assert!(!receiver.store.journal.intent);
         let destination = dir.join("final");
-        assert!(!destination.try_exists()?);
+        assert_entry_absent(&destination);
 
         let confirmed = SourceConfirmation {
             attempt,
@@ -1510,7 +1510,7 @@ mod tests {
         assert!(receiver.store.journal.appended.is_none());
         assert!(receiver.store.journal.intent);
         assert!(receiver.store.journal.receipt);
-        assert!(!partial.try_exists()?);
+        assert_entry_absent(&partial);
         let published = fs::metadata(destination)?;
         assert!(StageIdentity::from(&published) == identity);
         assert_eq!(published.len(), 0);
@@ -1940,7 +1940,7 @@ mod tests {
         let error = result.err();
         assert_eq!(fs::read(&partial)?, b"partmore!");
         assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir)?;
         assert!(correction.get().is_none());
         assert!(
@@ -2172,7 +2172,7 @@ mod tests {
         bytes[0] ^= 1;
         bytes[split - 1] = 0;
         assert_eq!(fs::read(&partial)?, bytes);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         if matches!(state, TailState::DamagedAfterAck) {
             use std::os::unix::fs::FileExt;
             let file = File::options().write(true).open(&partial)?;
@@ -3112,7 +3112,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_entry_absent(path: &std::path::Path) {
+    pub(super) fn assert_entry_absent(path: &std::path::Path) {
         // A dangling symlink still occupies the name.
         match fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}

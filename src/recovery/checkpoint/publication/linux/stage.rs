@@ -142,7 +142,7 @@ impl<J: Journal> LinuxStore<J> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Log, create_fixture};
+    use super::super::tests::{Log, assert_entry_absent, create_fixture};
     use super::*;
     use std::{
         fs,
@@ -188,7 +188,7 @@ mod tests {
             fs::read(state.join("job-00000000000000000000000000000007"))?,
             b"record"
         );
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         drop(rival);
         fs::remove_dir_all(dir)?;
         assert_eq!(error, Some(io::ErrorKind::InvalidData));
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(fs::read(path)?, b"");
         assert_eq!(fs::read(saved)?, b"original");
         assert_eq!(fs::read(entry)?, b"replaced");
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir)?;
         assert_eq!(error, Some(io::ErrorKind::InvalidData));
         Ok(())
