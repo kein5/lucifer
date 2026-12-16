@@ -57,6 +57,14 @@ fn remote_alias_requires_an_ascii_letter_or_digit() {
 }
 
 #[test]
+fn remote_aliases_reject_leading_dashes_but_file_names_allow_them() {
+    check(&["push", "local", "-lab:secret"], 2);
+    check(&["pull", "-lab:secret", "local"], 2);
+    check(&["push", "local", "lab:-secret"], 8);
+    check(&["pull", "lab:-secret", "local"], 8);
+}
+
+#[test]
 fn trailing_arguments_are_not_silently_discarded() {
     let hash = format!("blake3:{}", "a".repeat(64));
     check(
@@ -105,7 +113,6 @@ fn usage_errors() {
         &["pull", "a", "lab:b"],
         &["push", "a", "b"],
         &["pull", "lab:a", "lab:b"],
-        &["push", "a", "-lab:b"],
         &["push", "", "lab:b"],
         &["push", "a", "lab:"],
         &["push", "--unknown", "lab:b"],
