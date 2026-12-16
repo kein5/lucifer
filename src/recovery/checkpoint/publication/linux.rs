@@ -2846,22 +2846,35 @@ mod tests {
             let record = fs::read(&entry)?;
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             if !matches!(state, TailRestart::MissingJournal) {
-                let mut damaged = record.clone();
-                let expected = if matches!(state, TailRestart::TornIdentity) {
-                    // The fixture starts with two u64s. Cut off the last inode byte.
-                    damaged.truncate(2 * size_of::<u64>() - 1);
-                    io::ErrorKind::UnexpectedEof
-                } else {
-                    // Keep the device and inode intact and corrupt only the name.
-                    damaged[2 * size_of::<u64>()] = 0xff;
-                    io::ErrorKind::InvalidData
+                let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
+                let mut reject = |damaged: &[u8], expected| -> io::Result<()> {
+                    fs::write(&entry, damaged)?;
+                    let error = recover(attempt, 4, &[0, 1]).err();
+                    assert!(
+                        matches!(&error, Some(RecoveryError::Io(e)) if e.kind() == expected),
+                        "journal length {}: {error:?}",
+                        damaged.len()
+                    );
+                    assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
+                    assert_eq!(fs::read(&entry)?, damaged);
+                    assert_entry_absent(&dir.join("final"));
+                    assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id);
+                    assert_eq!(fs::read(&partial)?, bytes);
+                    attempt.nonce += 1;
+                    Ok(())
                 };
-                fs::write(&entry, &damaged)?;
-                assert!(matches!(
-                    recover(attempt, 4, &[0, 1]),
-                    Err(RecoveryError::Io(e)) if e.kind() == expected
-                ));
-                assert_eq!(fs::read(&entry)?, damaged);
+                let identity_len = 2 * size_of::<u64>();
+                if matches!(state, TailRestart::TornIdentity) {
+                    for len in 0..identity_len {
+                        reject(&record[..len], io::ErrorKind::UnexpectedEof)?;
+                    }
+                    // Both identity words are present, but the stage name is empty.
+                    reject(&record[..identity_len], io::ErrorKind::InvalidInput)?;
+                } else {
+                    let mut damaged = record.clone();
+                    damaged[identity_len] = 0xff;
+                    reject(&damaged, io::ErrorKind::InvalidData)?;
+                }
                 fs::write(&entry, &record)?;
             } else {
                 let backup = entry.with_extension("saved");
@@ -2873,11 +2886,11 @@ mod tests {
                 assert_entry_absent(&entry);
                 assert_eq!(fs::read(&backup)?, record);
                 fs::rename(backup, entry)?;
+                attempt.nonce += 1;
             }
             assert_entry_absent(&dir.join("final"));
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == stage_id);
             assert_eq!(fs::read(&partial)?, bytes);
-            attempt.nonce = 94;
         }
         if matches!(state, TailRestart::PermissiveStage) {
             let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
