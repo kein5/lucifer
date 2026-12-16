@@ -267,6 +267,13 @@ impl<J: Journal> LinuxStore<J> {
         self.check_locked_journal()
     }
 
+    fn check_published_files(&self) -> io::Result<()> {
+        // Rename must leave only the final name pointing to the verified stage.
+        require_absent(&self.parent, &self.partial)?;
+        check_named_private(&self.parent, &self.destination, &self.stage)?;
+        self.check_locked_journal()
+    }
+
     fn check_locked_journal(&self) -> io::Result<()> {
         let namespace = self.lock.verify(&self.parent, &self.destination)?;
         check_named_private(&namespace, &self.entry.name, &self.entry.file)?;
@@ -337,11 +344,9 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
         self.parent.sync_all()
     }
     fn sync_receipt(&mut self) -> io::Result<()> {
-        // Rename must leave only the final name pointing to the verified stage.
-        require_absent(&self.parent, &self.partial)?;
-        check_named_private(&self.parent, &self.destination, &self.stage)?;
-        self.check_locked_journal()?;
-        self.journal.sync_receipt()
+        self.check_published_files()?;
+        self.journal.sync_receipt()?;
+        self.check_published_files()
     }
 }
 
@@ -366,6 +371,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct Log {
         replace_on_intent: Option<std::path::PathBuf>,
+        replace_on_receipt: Option<std::path::PathBuf>,
         receipt: bool,
         pub(super) name: String,
         intent: Option<(StageIdentity, Digest)>,
@@ -425,6 +431,9 @@ mod tests {
         }
         fn sync_receipt(&mut self) -> io::Result<()> {
             self.receipt = true;
+            if let Some(path) = self.replace_on_receipt.take() {
+                replace_with_copy(&path)?;
+            }
             Ok(())
         }
     }
@@ -1807,6 +1816,54 @@ mod tests {
         fs::remove_dir_all(dir)?;
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
         assert!(!store.journal.receipt);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_during_receipt_sync_reports_uncertain_publication() -> io::Result<()> {
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        for case in ["journal", "destination"] {
+            let dir = std::env::temp_dir().join(format!(
+                "lucifer-receipt-sync-{case}-{}",
+                std::process::id()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            let mut store = synced_fixture(&dir)?;
+            store.stage().write_all(b"more")?;
+            store.sync_data()?;
+            let partial = dir.join(store.journal.stage_name());
+            let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+            let destination = dir.join("final");
+            let record = fs::read(&entry)?;
+            let target = if case == "journal" {
+                &entry
+            } else {
+                &destination
+            };
+            let original = target.with_extension("original");
+            let original_inode = if case == "journal" {
+                store.entry.file.metadata()?.ino()
+            } else {
+                store.stage.metadata()?.ino()
+            };
+            store.journal.replace_on_receipt = Some(target.clone());
+            let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
+            let mut receiver = Coordinator::new(store, map, 1, 9);
+            let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
+            assert!(receiver.store.journal.receipt);
+            assert!(!partial.try_exists()?);
+            assert_eq!(fs::metadata(&original)?.ino(), original_inode);
+            assert_ne!(fs::metadata(target)?.ino(), original_inode);
+            assert_eq!(fs::read(&original)?, fs::read(target)?);
+            assert_eq!(fs::read(&entry)?, record);
+            assert_eq!(fs::read(&destination)?, b"partmore");
+            fs::remove_dir_all(dir)?;
+            assert!(
+                matches!(result, Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::InvalidData),
+                "{case}"
+            );
+        }
         Ok(())
     }
 
