@@ -1376,40 +1376,52 @@ mod tests {
         let mut invalid = valid;
         let expected_error = invalidate(&mut invalid);
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
-        let recover = |binding, nonce| {
-            LinuxStore::recover(File::open(&dir)?, &binding, &manifest, nonce, |file| {
+        let recover = |request, saved, nonce| {
+            LinuxStore::recover(File::open(&dir)?, &request, &manifest, nonce, |file| {
                 let mut journal = load_fixture(file)?;
-                journal.saved = Some(binding);
+                journal.saved = Some(saved);
                 journal.corrected = correction.clone();
                 Ok(journal)
             })
         };
-        let result = recover(invalid, 91);
-        assert!(matches!(
-            result,
-            Err(RecoveryError::Binding(error)) if error == expected_error
-        ));
-        assert!(correction.get().is_none());
-        assert_entry_absent(&dir.join("final"));
-        assert!(
-            StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id,
-            "{case} replaced the stage"
-        );
-        assert!(
-            StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id,
-            "{case} replaced the journal"
-        );
-        assert_eq!(fs::read(partial)?, b"part");
-        assert_eq!(fs::read(entry)?, record);
+        // Correcting only the request still conflicts with the invalid replay data.
+        for (nonce, request, expected) in [
+            (91, invalid, expected_error),
+            (
+                92,
+                valid,
+                crate::recovery::reconcile::BindingError::Conflict,
+            ),
+        ] {
+            match recover(request, invalid, nonce) {
+                Err(RecoveryError::Binding(error)) => {
+                    assert_eq!(error, expected, "{case} attempt {nonce}")
+                }
+                Err(e) => panic!("{case} attempt {nonce} expected {expected:?}, got {e:?}"),
+                Ok(_) => panic!("{case} attempt {nonce} unexpectedly recovered"),
+            }
+            assert!(correction.get().is_none());
+            assert_entry_absent(&dir.join("final"));
+            assert!(
+                StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id,
+                "{case} replaced the stage"
+            );
+            assert!(
+                StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id,
+                "{case} replaced the journal"
+            );
+            assert_eq!(fs::read(&partial)?, b"part");
+            assert_eq!(fs::read(&entry)?, record);
+        }
 
         // Retry with matching valid request and replay data. Only half the chunk is on disk.
-        let receiver = recover(valid, 92)
+        let receiver = recover(valid, valid, 93)
             .unwrap_or_else(|e| panic!("{case} failed to recover with valid bindings: {e:?}"));
         assert!(StageIdentity::from(&receiver.store.stage.metadata()?) == stage_id);
         assert!(correction.get().unwrap().is_empty());
         assert!(receiver.bitmap().missing().eq([0]));
         assert!(matches!(
-            recover(valid, 93),
+            recover(valid, valid, 94),
             Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
         ));
         drop(receiver);
