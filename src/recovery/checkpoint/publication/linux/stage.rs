@@ -780,9 +780,17 @@ mod tests {
         assert!(status.success());
         let count = fs::read_dir(&dir).unwrap().count();
         let other = create("other").unwrap();
+        assert_blocked(&dir, "final");
+        assert_blocked(&dir, "other");
+
         drop(first);
+        assert_blocked(&dir, "other");
         let retry = create("final").unwrap();
-        drop((other, retry));
+        assert_blocked(&dir, "other");
+
+        drop(other);
+        assert_blocked(&dir, "final");
+        drop(retry);
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(count, 2);
     }
