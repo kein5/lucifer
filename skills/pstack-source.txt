@@ -1,9 +1,0 @@
-Source: https://github.com/backnotprop/pstack
-Commit: 94ebba6275c36a116d99b2057deb94ae8123bcd4
-
-This repository does not bundle the principle skills or benchmark-checklist.
-At the start of each task that uses poteto-mode, fetch this commit into a
-separate directory. Read the applicable skills/principle-*/SKILL.md files
-there and use skills/benchmark-checklist/SKILL.md when needed.
-
-The repository owner decides when to advance the pinned commit.
