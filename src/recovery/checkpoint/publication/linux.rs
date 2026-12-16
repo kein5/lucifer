@@ -1694,8 +1694,8 @@ mod tests {
         ));
         assert!(correction.get().is_none());
         assert_eq!(fs::read(&partial)?, b"partmore");
-        assert!(!dir.join(saved.final_name).try_exists()?);
-        assert!(!dir.join(retry.final_name).try_exists()?);
+        assert_entry_absent(&dir.join(saved.final_name));
+        assert_entry_absent(&dir.join(retry.final_name));
 
         let receiver = recover(&saved, 92).unwrap();
         assert_eq!(correction.get().unwrap(), &[0]);
@@ -1806,7 +1806,7 @@ mod tests {
         assert_eq!(fs::read(&partial)?, b"part");
         let original_stage = if target == partial { &moved } else { &partial };
         assert!(StageIdentity::from(&fs::metadata(original_stage)?) == log.stage_identity()?);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir)?;
         assert!(correction.get().is_none());
         assert!(
