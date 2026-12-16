@@ -364,31 +364,52 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lucifer-job-dir-{}", std::process::id()));
         let state = dir.join(".lucifer");
         let entry = state.join("job-00000000000000000000000000000007");
-        for path in [&dir, &state, &entry] {
+        for path in [&dir, &state] {
             fs::DirBuilder::new().mode(0o700).create(path)?;
         }
-        let original = fs::symlink_metadata(&entry)?;
+        assert_directory_collision(&entry, || {
+            create_fixture(File::open(&dir)?, "final", 7, b"x", 4096, |_, _, _| {
+                panic!("journal directory collision reached initialization")
+            })
+        })?;
+        assert_entry_absent(&dir.join("final"));
+        assert_eq!(fs::read_dir(&dir)?.count(), 1); // Only .lucifer remains.
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn nonempty_directory_at_stage_name_blocks_creation() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-stage-dir-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let root = File::open(&dir)?;
+        let entry = dir.join(".lucifer-partial-00000000000000000000000000000001");
+        assert_directory_collision(&entry, || create_stage(&root, 1))?;
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_dir_all(dir)
+    }
+
+    fn assert_directory_collision<T>(
+        entry: &std::path::Path,
+        create: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<()> {
+        fs::DirBuilder::new().mode(0o700).create(entry)?;
+        let original = fs::symlink_metadata(entry)?;
         let record = entry.join("record");
         fs::write(&record, b"keep")?;
         fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
         let inode = fs::symlink_metadata(&record)?.ino();
 
-        let result = create_fixture(File::open(&dir)?, "final", 7, b"x", 4096, |_, _, _| {
-            panic!("journal directory collision reached initialization")
-        });
         assert_eq!(
-            result.err().map(|e| e.kind()),
+            create().err().map(|e| e.kind()),
             Some(io::ErrorKind::AlreadyExists)
         );
-        let current = fs::symlink_metadata(&entry)?;
+        let current = fs::symlink_metadata(entry)?;
         assert_eq!(current.ino(), original.ino());
         assert_eq!(current.mode(), original.mode());
-        assert_eq!(fs::read_dir(&entry)?.count(), 1);
+        assert_eq!(fs::read_dir(entry)?.count(), 1);
         assert_preserved_file(&record, inode);
         assert_eq!(fs::read(&record)?, b"keep");
-        assert_entry_absent(&dir.join("final"));
-        assert_eq!(fs::read_dir(&dir)?.count(), 1); // Only .lucifer remains.
-        fs::remove_dir_all(dir)
+        Ok(())
     }
 
     #[track_caller]
