@@ -878,6 +878,11 @@ mod tests {
         check_missing(io::ErrorKind::WouldBlock)?;
         drop(holder);
         check_missing(io::ErrorKind::NotFound)?;
+
+        let independent = create_locked(&dir, "other")?;
+        check_missing(io::ErrorKind::NotFound)?;
+        assert_blocked(&dir, "other");
+        drop(independent);
         fs::rename(&saved, &journal)?;
 
         // The child wrote only the stage name, without a complete journal binding.
