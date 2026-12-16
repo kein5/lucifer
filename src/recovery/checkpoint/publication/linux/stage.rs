@@ -359,6 +359,38 @@ mod tests {
         assert_eq!(existing, Some(io::ErrorKind::AlreadyExists));
     }
 
+    #[test]
+    fn nonempty_directory_at_journal_name_blocks_staging() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-job-dir-{}", std::process::id()));
+        let state = dir.join(".lucifer");
+        let entry = state.join("job-00000000000000000000000000000007");
+        for path in [&dir, &state, &entry] {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        let original = fs::symlink_metadata(&entry)?;
+        let record = entry.join("record");
+        fs::write(&record, b"keep")?;
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+        let inode = fs::symlink_metadata(&record)?.ino();
+
+        let result = create_fixture(File::open(&dir)?, "final", 7, b"x", 4096, |_, _, _| {
+            panic!("journal directory collision reached initialization")
+        });
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        let current = fs::symlink_metadata(&entry)?;
+        assert_eq!(current.ino(), original.ino());
+        assert_eq!(current.mode(), original.mode());
+        assert_eq!(fs::read_dir(&entry)?.count(), 1);
+        assert_preserved_file(&record, inode);
+        assert_eq!(fs::read(&record)?, b"keep");
+        assert_entry_absent(&dir.join("final"));
+        assert_eq!(fs::read_dir(&dir)?.count(), 1); // Only .lucifer remains.
+        fs::remove_dir_all(dir)
+    }
+
     #[track_caller]
     fn assert_preserved_file(path: &std::path::Path, inode: u64) {
         let meta = fs::symlink_metadata(path).unwrap();
