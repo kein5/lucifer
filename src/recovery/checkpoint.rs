@@ -39,15 +39,19 @@ pub struct Coordinator<S> {
     store: S,
     map: Bitmap,
     generation: Option<u64>,
+    attempt_nonce: u128,
     requests: batch::Requests,
 }
 
 impl<S: CheckpointStore> Coordinator<S> {
-    pub fn new(store: S, map: Bitmap, generation: u64) -> Self {
+    /// Supply the fresh nonce negotiated over the authenticated control channel
+    /// for the recovered job. Each retry creates a new coordinator.
+    pub fn new(store: S, map: Bitmap, generation: u64, attempt_nonce: u128) -> Self {
         Self {
             store,
             map,
             generation: Some(generation),
+            attempt_nonce,
             requests: batch::Requests::default(),
         }
     }
@@ -173,6 +177,7 @@ mod tests {
             },
             map,
             1,
+            9,
         );
         let result = receiver.verify(&manifest, Some(manifest.id()), None, |store| {
             Ok(store.file.as_mut().unwrap())
@@ -196,7 +201,7 @@ mod tests {
         let id = manifest.id();
         for (recorded, confirmation) in [(&[][..], Some(id)), (&[0], None), (&[0], Some([0; 32]))] {
             let map = revalidate(&manifest, &mut Cursor::new(b"a"), recorded, |_| Ok(())).unwrap();
-            let mut receiver = Coordinator::new(Store::default(), map, 0);
+            let mut receiver = Coordinator::new(Store::default(), map, 0, 9);
             assert!(
                 receiver
                     .verify(&manifest, confirmation, None, |_| panic!())
@@ -206,7 +211,7 @@ mod tests {
         let other = plan(&mut &b"b"[..], Layout::new(1).unwrap(), None).unwrap();
         let other = Manifest::parse(&other, None).unwrap();
         let map = revalidate(&manifest, &mut Cursor::new(b"a"), &[0], |_| Ok(())).unwrap();
-        let mut receiver = Coordinator::new(Store::default(), map, 0);
+        let mut receiver = Coordinator::new(Store::default(), map, 0, 9);
         // Confirm the original ID so the confirmation check cannot mask a missing
         // comparison between the revalidated bitmap and the supplied manifest.
         assert!(matches!(
@@ -222,7 +227,7 @@ mod tests {
         let bytes = plan(&mut &b""[..], Layout::new(0).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&bytes, None).unwrap();
         let map = revalidate(&manifest, &mut Cursor::new(b""), &[], |_| Ok(())).unwrap();
-        let mut receiver = Coordinator::new(Store::default(), map, 0);
+        let mut receiver = Coordinator::new(Store::default(), map, 0, 9);
         assert!(
             receiver
                 .verify(&manifest, None, None, |_| panic!())
@@ -247,7 +252,7 @@ mod tests {
                 fail: Some(step),
                 ..Store::default()
             };
-            let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7);
+            let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7, 9);
             let result = receiver.checkpoint(&[2, 0]);
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
             assert_eq!(
@@ -262,7 +267,7 @@ mod tests {
     #[test]
     fn only_the_synced_batch_is_acknowledged() {
         let store = Store::default();
-        let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7);
+        let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7, 9);
         let ack = receiver.checkpoint(&[2, 0]).unwrap();
         assert_eq!(receiver.store.calls, ["data", "append", "journal"]);
         assert_eq!(ack.generation(), 8);
@@ -284,7 +289,7 @@ mod tests {
     fn invalid_batches_do_no_io() {
         let mut map = Bitmap::new(20, 0, [0; 32]);
         map.set(0, true);
-        let mut receiver = Coordinator::new(Store::default(), map, 7);
+        let mut receiver = Coordinator::new(Store::default(), map, 7, 9);
         let oversized = (1..=17).collect::<Vec<_>>();
         for indices in [&[][..], &[1, 0], &[1, 1], &[20], &oversized] {
             assert_eq!(

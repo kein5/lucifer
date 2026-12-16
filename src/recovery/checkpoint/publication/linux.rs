@@ -233,7 +233,7 @@ mod tests {
                 }
                 _ => assert!(!dest.exists()),
             }
-            let mut receiver = Coordinator::new(store, map, 1);
+            let mut receiver = Coordinator::new(store, map, 1, 9);
             let result = receiver.commit(&manifest, Some(manifest.id()), None);
             assert_eq!(receiver.store.journal.receipt, case == "absent", "{case}");
             match case {
