@@ -1713,10 +1713,11 @@ mod tests {
                 Ok(journal)
             })
         };
-        assert!(matches!(
-            recover(&retry, 91),
-            Err(RecoveryError::Binding(BindingError::Conflict))
-        ));
+        match recover(&retry, 91) {
+            Err(RecoveryError::Binding(BindingError::Conflict)) => {}
+            Err(e) => panic!("{case} expected a binding conflict, got {e:?}"),
+            Ok(_) => panic!("{case} expected a binding conflict, but recovery succeeded"),
+        }
         assert!(correction.get().is_none());
         assert_eq!(fs::read(&partial)?, b"partmore");
         assert_entry_absent(&dir.join(saved.final_name));
@@ -1727,7 +1728,8 @@ mod tests {
             assert_entry_absent(&entry);
             fs::rename(&retry_entry, &entry)?;
         }
-        let receiver = recover(&saved, 92).unwrap();
+        let receiver = recover(&saved, 92)
+            .unwrap_or_else(|e| panic!("{case} failed to recover the original request with {e:?}"));
         assert_eq!(correction.get().unwrap(), &[0]);
         assert!(receiver.bitmap().missing().next().is_none());
         drop(receiver);
