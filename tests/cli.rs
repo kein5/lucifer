@@ -31,6 +31,23 @@ fn invalid_utf8_remote_names_are_rejected_without_echoing_arguments() {
     check(&[OsStr::new("pull"), remote, local], 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_local_paths_still_obey_operand_rules() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let remote = OsStr::new("lab:remote-secret");
+    for (local, code) in [
+        (OsStr::from_bytes(b"secret-\xff"), 8),
+        (OsStr::from_bytes(b"./lab:secret-\xff"), 8),
+        (OsStr::from_bytes(b"lab:secret-\xff"), 2),
+        (OsStr::from_bytes(b"-secret-\xff"), 2),
+    ] {
+        check(&[OsStr::new("push"), local, remote], code);
+        check(&[OsStr::new("pull"), remote, local], code);
+    }
+}
+
 #[test]
 fn recognized_directions_fail_closed_until_transfer_is_available() {
     check(&["push", "./secret", "lab:in/file"], 8);
