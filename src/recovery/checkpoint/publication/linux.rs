@@ -3964,12 +3964,17 @@ mod tests {
             }
         }
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        // Probe the same inode across SIGKILL and both subsequent opens.
+        let lock_path = fixture_lock_path(&dir.join(".lucifer"))?;
+        let probe = File::open(&lock_path)?;
+        let lock_id = StageIdentity::from(&probe.metadata()?);
         let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
         let record = fs::read(&entry)?;
         let log = load_fixture(File::open(&entry)?)?;
         let partial = dir.join(log.stage_name());
         let stage_id = log.stage_identity()?;
         let check_files = |expected: &[u8]| -> io::Result<()> {
+            assert!(StageIdentity::from(&fs::symlink_metadata(&lock_path)?) == lock_id);
             assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
             assert_eq!(fs::read(&entry)?, record);
             assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id);
@@ -3979,6 +3984,13 @@ mod tests {
         };
         check_files(b"part")?;
         let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
+        let check_exclusive = || {
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            assert!(matches!(resume(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        };
         let busy = resume().err().map(|e| e.kind());
         child.kill()?;
         let status = child.wait()?;
@@ -3986,20 +3998,27 @@ mod tests {
         assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
         check_files(b"part")?;
 
+        probe.try_lock()?;
+        probe.unlock()?;
         let mut store = resume()?;
+        check_exclusive();
         let mut bytes = Vec::new();
         store.stage.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"part");
         store.stage().seek(SeekFrom::Start(4))?;
         store.stage().write_all(b"more")?;
         store.sync_data()?;
+        check_exclusive();
         check_files(b"partmore")?;
         drop(store);
         let mut reopened = resume()?;
+        check_exclusive();
         bytes.clear();
         reopened.stage.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"partmore");
         drop(reopened);
+        probe.try_lock()?;
+        probe.unlock()?;
         check_files(b"partmore")?;
         fs::remove_dir_all(dir)
     }
