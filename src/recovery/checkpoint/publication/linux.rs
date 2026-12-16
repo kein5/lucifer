@@ -641,7 +641,7 @@ mod tests {
             assert!(StageIdentity::from(&meta) == identity);
             assert_eq!(meta.mode() & 0o7777, 0o600);
             assert_eq!(meta.len(), 0);
-            assert!(!dir.join("final").exists());
+            assert_entry_absent(&dir.join("final"));
         }
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(
@@ -3607,7 +3607,7 @@ mod tests {
         reopened.stage.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"partmore");
         drop(reopened);
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir)
     }
 
@@ -3647,7 +3647,7 @@ mod tests {
         assert_eq!(fs::read(&path)?, b"partmore");
         assert_eq!(fs::read(&other)?, b"part");
         assert_eq!(fs::read(&entry)?, record);
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir)?;
         assert_eq!(swapped, Some(io::ErrorKind::InvalidData));
         Ok(())
@@ -3680,13 +3680,13 @@ mod tests {
             })
         };
         assert_eq!(resume().err().unwrap().kind(), io::ErrorKind::NotFound);
-        assert!(!dir.join(".lucifer").exists());
+        assert_entry_absent(&dir.join(".lucifer"));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(dir.join(".lucifer"))
             .unwrap();
         let missing = resume().err().map(|e| e.kind());
-        assert!(!entry.exists());
+        assert_entry_absent(&entry);
         fs::write(&entry, b"record").unwrap();
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o640)).unwrap();
         let permissive = resume().is_err();
@@ -3755,7 +3755,7 @@ mod tests {
         fs::rename(&original, &path).unwrap();
         let restored = resume(Some(saved));
         assert_eq!(fs::read(&path).unwrap(), b"same");
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(replaced, Some(io::ErrorKind::InvalidData));
         assert_eq!(other_device, Some(io::ErrorKind::InvalidData));
@@ -3806,7 +3806,7 @@ mod tests {
         let swapped = resume(PARTIAL).is_err();
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
         assert_eq!(fs::read(&other).unwrap(), b"keep");
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
         assert!(permissive);
         assert!(linked);
@@ -4201,7 +4201,7 @@ mod tests {
                     fs::rename(&stage, dir.join("original")).unwrap();
                     fs::write(&stage, b"bad").unwrap();
                 }
-                _ => assert!(!dest.exists()),
+                _ => assert_entry_absent(&dest),
             }
             let mut receiver = Coordinator::new(store, map, 1, 9);
             let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
@@ -4213,7 +4213,7 @@ mod tests {
                     } else {
                         result.unwrap();
                     }
-                    assert!(!stage.exists());
+                    assert_entry_absent(&stage);
                     assert_eq!(fs::metadata(&dest).unwrap().ino(), identity.inode);
                     assert_eq!(fs::read(&dest).unwrap(), b"new");
                 }
@@ -4221,12 +4221,12 @@ mod tests {
                     assert!(
                         matches!(result, Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
                     );
-                    assert!(!dest.exists());
+                    assert_entry_absent(&dest);
                     assert_eq!(fs::read(&stage).unwrap(), b"new");
                 }
                 "swapped" => {
                     assert!(result.is_err());
-                    assert!(!dest.exists());
+                    assert_entry_absent(&dest);
                     assert_eq!(fs::read(&stage).unwrap(), b"bad");
                     assert_eq!(fs::read(dir.join("original")).unwrap(), b"new");
                 }
