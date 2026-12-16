@@ -1,5 +1,6 @@
 mod capacity;
 mod namespace;
+mod quota;
 mod stage;
 
 use super::{CheckpointStore, Digest, File, PublicationStore, RenameError, io};
