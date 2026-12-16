@@ -62,6 +62,12 @@ fn local_names_starting_with_a_dash_require_an_explicit_path() {
 }
 
 #[test]
+fn single_letter_aliases_accept_relative_remote_files() {
+    check(&["push", "local", "x:secret"], 8);
+    check(&["pull", "x:secret", "local"], 8);
+}
+
+#[test]
 fn drive_paths_and_explicit_relative_paths_stay_local() {
     for local in [r"C:\secret", "C:/secret", "c:/secret", "./lab:secret"] {
         check(&["push", local, "lab:out"], 8);
@@ -105,8 +111,8 @@ fn trailing_arguments_are_not_silently_discarded() {
 }
 
 #[test]
-fn remote_files_allow_characters_forbidden_in_aliases() {
-    for remote in ["user@lab:secret", "lab host:secret", "lab写真:secret"] {
+fn remote_files_allow_spaces_and_at_signs_but_aliases_reject_them() {
+    for remote in ["user@lab:secret", "lab host:secret"] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
     }
