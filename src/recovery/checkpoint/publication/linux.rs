@@ -168,6 +168,8 @@ impl<J: ReplayJournal> LinuxStore<J> {
                 journal.sync()
             },
         )?;
+        // Recheck the files after the correction sync before exposing the plan.
+        store.check_locked_files()?;
         Ok(Coordinator::new(store, map, generation, attempt_nonce))
     }
 }
@@ -894,6 +896,45 @@ mod tests {
         drop(batch);
         drop(retry);
         fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn replacement_during_correction_sync_blocks_recovery_plan() -> io::Result<()> {
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        for case in ["journal", "stage"] {
+            let dir = std::env::temp_dir().join(format!(
+                "lucifer-correction-swap-{case}-{}",
+                std::process::id()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            let store = synced_fixture(&dir)?;
+            let partial = dir.join(store.journal.stage_name());
+            drop(store);
+            let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+            let record = fs::read(&entry)?;
+            let target = if case == "journal" { &entry } else { &partial };
+            let original = target.with_extension("original");
+            let before = fs::read(target)?;
+            let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+                let mut journal = load_fixture(file)?;
+                journal.saved = Some(saved);
+                journal.replace_on_sync = Some(target.clone());
+                Ok(journal)
+            });
+            assert_ne!(fs::metadata(&original)?.ino(), fs::metadata(target)?.ino());
+            assert_eq!(fs::read(&original)?, before);
+            assert_eq!(fs::read(&entry)?, record);
+            assert_eq!(fs::read(&partial)?, b"part");
+            assert!(!dir.join("final").try_exists()?);
+            fs::remove_dir_all(dir)?;
+            assert!(
+                matches!(result, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData),
+                "{case}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
