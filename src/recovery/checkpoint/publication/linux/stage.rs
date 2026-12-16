@@ -629,19 +629,29 @@ mod tests {
         let root = File::open(&dir).unwrap();
         let path = dir.join(".lucifer-partial-00000000000000000000000000000001");
         fs::write(&path, b"keep").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::symlink_metadata(&path).unwrap().ino();
         assert_eq!(
             create_stage(&root, 1).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+        assert_preserved_file(&path, inode);
         assert_eq!(fs::read(&path).unwrap(), b"keep");
-        fs::rename(&path, dir.join("target")).unwrap();
+        let target = dir.join("target");
+        fs::rename(&path, &target).unwrap();
         symlink("target", &path).unwrap();
+        let link_inode = fs::symlink_metadata(&path).unwrap().ino();
         assert_eq!(
             create_stage(&root, 1).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        assert!(path.is_symlink());
-        assert_eq!(fs::read(dir.join("target")).unwrap(), b"keep");
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), link_inode);
+        assert_eq!(
+            fs::read_link(&path).unwrap(),
+            std::path::Path::new("target")
+        );
+        assert_preserved_file(&target, inode);
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
     }
 
