@@ -80,6 +80,7 @@ fn remote_alias_requires_ascii_and_at_least_one_letter_or_digit() {
         "..:secret",
         "_-.:secret",
         "lab写真:secret",
+        r"dir\lab:secret",
     ] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
