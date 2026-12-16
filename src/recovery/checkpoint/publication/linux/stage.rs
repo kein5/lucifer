@@ -404,20 +404,20 @@ mod tests {
     fn insufficient_capacity_preserves_existing_work_and_skips_initialization() {
         let dir = std::env::temp_dir().join(format!("lucifer-capacity-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let old = dir.join(format!("{PREFIX}old"));
-        fs::write(&old, b"keep").unwrap();
+        let parent = File::open(&dir).unwrap();
+        let (name, mut stage) = create_stage(&parent, 7).unwrap();
+        stage.write_all(b"keep").unwrap();
+        let old = dir.join(name);
+        let inode = stage.metadata().unwrap().ino();
+        let job = 1u128;
         let mut initialized = false;
-        let result = create_fixture(
-            File::open(&dir).unwrap(),
-            "final",
-            1,
-            b"x",
-            u64::MAX,
-            |_, _, _| {
-                initialized = true;
-                Ok(Log::default())
-            },
-        );
+        let result = create_fixture(parent, "final", job, b"x", u64::MAX, |_, _, _| {
+            initialized = true;
+            Ok(Log::default())
+        });
+        assert_preserved_file(&old, inode);
+        assert_entry_absent(&dir.join("final"));
+        assert_entry_absent(&dir.join(".lucifer").join(format!("job-{job:032x}")));
         let entries = fs::read_dir(&dir).unwrap().count();
         assert_eq!(fs::read(old).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
