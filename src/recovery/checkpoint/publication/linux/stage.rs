@@ -804,14 +804,30 @@ mod tests {
         assert_eq!(count, 2);
     }
 
+    struct InterruptedWork {
+        name: String,
+        stage_inode: u64,
+        journal_inode: u64,
+    }
+
+    impl InterruptedWork {
+        fn assert_preserved(
+            &self,
+            dir: &std::path::Path,
+            record: &std::path::Path,
+        ) -> io::Result<()> {
+            let partial = dir.join(&self.name);
+            assert_preserved_file(&partial, self.stage_inode);
+            assert_eq!(fs::read(&partial)?, b"x");
+            assert_preserved_file(record, self.journal_inode);
+            assert_eq!(fs::read_to_string(record)?, self.name);
+            assert_entry_absent(&dir.join("final"));
+            Ok(())
+        }
+    }
+
     #[test]
     fn initializer_unwind_releases_lock_and_preserves_work() -> io::Result<()> {
-        struct InitializerPanic {
-            name: String,
-            stage_inode: u64,
-            journal_inode: u64,
-        }
-
         let dir = std::env::temp_dir().join(format!("lucifer-init-panic-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let parent = File::open(&dir)?;
@@ -827,7 +843,7 @@ mod tests {
                     assert_blocked(&dir, "final");
                     stage.write_all(b"x")?;
                     journal.write_all(name.as_bytes())?;
-                    std::panic::panic_any(InitializerPanic {
+                    std::panic::panic_any(InterruptedWork {
                         name: name.to_owned(),
                         stage_inode: stage.metadata()?.ino(),
                         journal_inode: journal.metadata()?.ino(),
@@ -838,23 +854,14 @@ mod tests {
         let saved = result
             .err()
             .expect("initializer did not panic")
-            .downcast::<InitializerPanic>()
+            .downcast::<InterruptedWork>()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-        let partial = dir.join(&saved.name);
         let journal = dir.join(".lucifer").join(format!("job-{job:032x}"));
-        let check_work = || -> io::Result<()> {
-            assert_preserved_file(&partial, saved.stage_inode);
-            assert_eq!(fs::read(&partial)?, b"x");
-            assert_preserved_file(&journal, saved.journal_inode);
-            assert_eq!(fs::read_to_string(&journal)?, saved.name);
-            assert_entry_absent(&dir.join("final"));
-            Ok(())
-        };
-        check_work()?;
+        saved.assert_preserved(&dir, &journal)?;
         let retry = create_locked(&dir, "final")?;
         assert_ne!(retry.stage.metadata()?.ino(), saved.stage_inode);
         drop(retry);
-        check_work()?;
+        saved.assert_preserved(&dir, &journal)?;
         fs::remove_dir_all(dir)
     }
 
@@ -893,18 +900,12 @@ mod tests {
         let journal = dir.join(".lucifer/job-00000000000000000000000000000007");
         let name = fs::read_to_string(&journal)?;
         partial_name(&name)?;
-        let partial = dir.join(&name);
-        let stage_inode = fs::symlink_metadata(&partial)?.ino();
-        let journal_inode = fs::symlink_metadata(&journal)?.ino();
-        let check_work = |record: &std::path::Path| -> io::Result<()> {
-            assert_preserved_file(&partial, stage_inode);
-            assert_eq!(fs::read(&partial)?, b"x");
-            assert_preserved_file(record, journal_inode);
-            assert_eq!(fs::read_to_string(record)?, name);
-            assert_entry_absent(&dir.join("final"));
-            Ok(())
+        let work = InterruptedWork {
+            stage_inode: fs::symlink_metadata(dir.join(&name))?.ino(),
+            journal_inode: fs::symlink_metadata(&journal)?.ino(),
+            name,
         };
-        check_work(&journal)?;
+        work.assert_preserved(&dir, &journal)?;
 
         let duplicate = create_fixture(File::open(&dir)?, "final", 7, b"x", 4096, |_, _, _| {
             panic!("interrupted job reached initialization again")
@@ -914,7 +915,7 @@ mod tests {
             Some(io::ErrorKind::AlreadyExists)
         );
         assert_eq!(fs::read_dir(&dir)?.count(), 2); // Only .lucifer and the original stage.
-        check_work(&journal)?;
+        work.assert_preserved(&dir, &journal)?;
 
         let saved = journal.with_file_name("saved-journal");
         fs::rename(&journal, &saved)?;
@@ -925,7 +926,7 @@ mod tests {
                 });
             assert_eq!(result.err().map(|e| e.kind()), Some(expected));
             assert_entry_absent(&journal);
-            check_work(&saved)
+            work.assert_preserved(&dir, &saved)
         };
         check_missing(io::ErrorKind::NotFound)?;
         for destination in ["final", "FINAL"] {
@@ -946,14 +947,14 @@ mod tests {
             let mut loaded = false;
             let resumed = LinuxStore::<Log>::resume(File::open(&dir)?, "final", 7, |file| {
                 assert_blocked(&dir, "final");
-                assert_eq!(file.metadata()?.ino(), journal_inode);
-                assert_eq!(std::io::read_to_string(file)?, name);
+                assert_eq!(file.metadata()?.ino(), work.journal_inode);
+                assert_eq!(std::io::read_to_string(file)?, work.name);
                 loaded = true;
                 Err(io::Error::from(io::ErrorKind::InvalidData))
             });
             assert!(loaded);
             assert!(matches!(resumed, Err(e) if e.kind() == io::ErrorKind::InvalidData));
-            check_work(&journal)
+            work.assert_preserved(&dir, &journal)
         };
 
         struct LoaderPanic;
@@ -961,22 +962,22 @@ mod tests {
         let result = std::panic::catch_unwind(|| {
             LinuxStore::<Log>::resume::<io::Error>(parent, "final", 7, |file| {
                 assert_blocked(&dir, "final");
-                assert_eq!(file.metadata()?.ino(), journal_inode);
+                assert_eq!(file.metadata()?.ino(), work.journal_inode);
                 std::panic::panic_any(LoaderPanic)
             })
         });
         assert!(result.is_err_and(|payload| payload.is::<LoaderPanic>()));
-        check_work(&journal)?;
+        work.assert_preserved(&dir, &journal)?;
         // A fresh resume must reacquire the lock and reach the loader.
         assert_rejected()?;
 
         let retry = create_locked(&dir, "final")?;
-        assert_ne!(retry.stage.metadata()?.ino(), stage_inode);
+        assert_ne!(retry.stage.metadata()?.ino(), work.stage_inode);
         let blocked = LinuxStore::<Log>::resume::<io::Error>(File::open(&dir)?, "final", 7, |_| {
             panic!("interrupted journal loaded while another job holds the lock")
         });
         assert!(matches!(blocked, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-        check_work(&journal)?;
+        work.assert_preserved(&dir, &journal)?;
         assert_blocked(&dir, "final");
         drop(retry);
         assert_rejected()?;
