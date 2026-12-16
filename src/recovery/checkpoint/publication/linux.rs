@@ -3945,7 +3945,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lucifer-interrupt-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let mut child = Command::new(std::env::current_exe()?)
-            .args(["resume_after_writer_is_killed", "--nocapture"])
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .arg("--nocapture")
             .env(CHILD, &dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
