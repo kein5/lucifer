@@ -1699,6 +1699,13 @@ mod tests {
     }
 
     #[test]
+    fn requesting_overwrite_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
+        check_binding_change_on_retry("overwrite-request", |_, retry| {
+            retry.no_replace = false;
+        })
+    }
+
+    #[test]
     fn changing_the_final_name_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
         check_binding_change_on_retry("final-name", |_, retry| {
             retry.final_name = "other-final";
