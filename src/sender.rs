@@ -204,6 +204,10 @@ mod tests {
             sender.serve(request(65_536, 0)),
             Err(Error::StaleRequest)
         ));
+        assert!(matches!(
+            sender.serve(request(65_537, 0)),
+            Err(Error::Inactive)
+        ));
     }
 
     #[test]
