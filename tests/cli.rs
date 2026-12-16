@@ -1,6 +1,6 @@
-use std::process::Command;
+use std::{ffi::OsStr, fmt::Debug, process::Command};
 
-fn check(args: &[&str], code: i32) {
+fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
     let output = Command::new(env!("CARGO_BIN_EXE_xfer"))
         .args(args)
         .output()
@@ -10,6 +10,17 @@ fn check(args: &[&str], code: i32) {
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("unpublished"));
     assert!(!message.contains("secret"));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_remote_names_are_rejected_without_echoing_arguments() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let remote = OsStr::from_bytes(b"lab:secret-\xff");
+    let local = OsStr::new("local-secret");
+    check(&[OsStr::new("push"), local, remote], 2);
+    check(&[OsStr::new("pull"), remote, local], 2);
 }
 
 #[test]
