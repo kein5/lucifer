@@ -67,6 +67,12 @@ fn local_names_starting_with_a_dash_require_an_explicit_path() {
 }
 
 #[test]
+fn single_letter_aliases_accept_relative_remote_files() {
+    check(&["push", "local", "x:secret"], 8);
+    check(&["pull", "x:secret", "local"], 8);
+}
+
+#[test]
 fn drive_paths_and_explicit_relative_paths_stay_local() {
     for local in [r"C:\secret", "C:/secret", "c:/secret", "./lab:secret"] {
         check(&["push", local, "lab:out"], 8);
