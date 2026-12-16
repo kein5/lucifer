@@ -805,6 +805,60 @@ mod tests {
     }
 
     #[test]
+    fn initializer_unwind_releases_lock_and_preserves_work() -> io::Result<()> {
+        struct InitializerPanic {
+            name: String,
+            stage_inode: u64,
+            journal_inode: u64,
+        }
+
+        let dir = std::env::temp_dir().join(format!("lucifer-init-panic-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let parent = File::open(&dir)?;
+        let job = nonce()?;
+        let result = std::panic::catch_unwind(|| {
+            create_fixture(
+                parent,
+                "final",
+                job,
+                b"x",
+                4096,
+                |mut journal, name, mut stage| {
+                    assert_blocked(&dir, "final");
+                    stage.write_all(b"x")?;
+                    journal.write_all(name.as_bytes())?;
+                    std::panic::panic_any(InitializerPanic {
+                        name: name.to_owned(),
+                        stage_inode: stage.metadata()?.ino(),
+                        journal_inode: journal.metadata()?.ino(),
+                    })
+                },
+            )
+        });
+        let saved = result
+            .err()
+            .expect("initializer did not panic")
+            .downcast::<InitializerPanic>()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        let partial = dir.join(&saved.name);
+        let journal = dir.join(".lucifer").join(format!("job-{job:032x}"));
+        let check_work = || -> io::Result<()> {
+            assert_preserved_file(&partial, saved.stage_inode);
+            assert_eq!(fs::read(&partial)?, b"x");
+            assert_preserved_file(&journal, saved.journal_inode);
+            assert_eq!(fs::read_to_string(&journal)?, saved.name);
+            assert_entry_absent(&dir.join("final"));
+            Ok(())
+        };
+        check_work()?;
+        let retry = create_locked(&dir, "final")?;
+        assert_ne!(retry.stage.metadata()?.ino(), saved.stage_inode);
+        drop(retry);
+        check_work()?;
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn exit_during_initialization_releases_lock_and_preserves_work() -> io::Result<()> {
         const CHILD: &str = "LUCIFER_TEST_EXIT_IN_INITIALIZER";
         const WRITTEN: i32 = 73;
