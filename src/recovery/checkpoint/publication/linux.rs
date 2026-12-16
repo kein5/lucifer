@@ -2974,7 +2974,7 @@ mod tests {
             b"part"
         );
         assert_eq!(fs::read(renamed.join(entry))?, record);
-        assert!(!renamed.join("final").try_exists()?);
+        assert_entry_absent(&renamed.join("final"));
         drop(reopened);
         fs::remove_dir_all(dir)
     }
@@ -3029,8 +3029,8 @@ mod tests {
         );
         assert_eq!(fs::read(moved.join(entry))?, old_record);
         assert_eq!(fs::read(path.join(entry))?, new_record);
-        assert!(!moved.join("final").try_exists()?);
-        assert!(!path.join("final").try_exists()?);
+        assert_entry_absent(&moved.join("final"));
+        assert_entry_absent(&path.join("final"));
         drop((original, replacement));
         fs::remove_dir_all(dir)
     }
