@@ -220,4 +220,18 @@ mod tests {
             assert!(encode(layout(), 1, invalid).is_err());
         }
     }
+
+    #[test]
+    fn torn_index_cannot_reuse_a_chunk_in_the_same_batch() {
+        let larger = Layout::new(258 * 4_194_304).unwrap();
+        let record = encode(larger, 1, &[256, 257]).unwrap();
+        let tail = &record[..HEADER + 4 + 3];
+        assert_eq!(replay(larger, 0, tail).unwrap().valid_bytes, 0);
+
+        let smaller = Layout::new(257 * 4_194_304).unwrap();
+        assert_eq!(
+            replay(smaller, 0, tail).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }
