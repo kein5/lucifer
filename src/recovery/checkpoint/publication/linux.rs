@@ -2562,10 +2562,10 @@ mod tests {
     }
 
     #[test]
-    fn restart_after_tail_ack_rejects_a_torn_stage_identity() -> io::Result<()> {
+    fn restart_after_tail_ack_rejects_truncated_stage_records() -> io::Result<()> {
         check_tail_restart(
-            "restart_after_tail_ack_rejects_a_torn_stage_identity",
-            TailRestart::TornIdentity,
+            "restart_after_tail_ack_rejects_truncated_stage_records",
+            TailRestart::TruncatedRecord,
         )
     }
 
@@ -2625,7 +2625,7 @@ mod tests {
         OtherJob,
         BusyDestination,
         InvalidStageUtf8,
-        TornIdentity,
+        TruncatedRecord,
         MissingJournal,
         PermissiveStage,
         LinkedStage,
@@ -2642,7 +2642,7 @@ mod tests {
             SourceConfirmation,
             batch::{Attempt, Error as BatchError},
         };
-        use std::process::Command;
+        use std::{os::unix::fs::OpenOptionsExt, process::Command};
 
         const CHILD: &str = "LUCIFER_TEST_TAIL_REPAIR";
         const WRITTEN: i32 = 41;
@@ -2661,7 +2661,7 @@ mod tests {
                 | TailRestart::LinkedStage
                 | TailRestart::PermissiveStage
                 | TailRestart::InvalidStageUtf8
-                | TailRestart::TornIdentity
+                | TailRestart::TruncatedRecord
                 | TailRestart::MissingJournal
         );
         let damaged_first = matches!(
@@ -2838,7 +2838,9 @@ mod tests {
         }
         if matches!(
             state,
-            TailRestart::MissingJournal | TailRestart::InvalidStageUtf8 | TailRestart::TornIdentity
+            TailRestart::MissingJournal
+                | TailRestart::InvalidStageUtf8
+                | TailRestart::TruncatedRecord
         ) {
             let entry = dir
                 .join(".lucifer")
@@ -2864,12 +2866,26 @@ mod tests {
                     Ok(())
                 };
                 let identity_len = 2 * size_of::<u64>();
-                if matches!(state, TailRestart::TornIdentity) {
+                if matches!(state, TailRestart::TruncatedRecord) {
                     for len in 0..identity_len {
                         reject(&record[..len], io::ErrorKind::UnexpectedEof)?;
                     }
-                    // Both identity words are present, but the stage name is empty.
-                    reject(&record[..identity_len], io::ErrorKind::InvalidInput)?;
+                    // The longest incomplete name also names an unrelated private file.
+                    let short_name =
+                        std::str::from_utf8(&record[identity_len..record.len() - 1]).unwrap();
+                    let sibling = dir.join(short_name);
+                    File::options()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&sibling)?
+                        .write_all(b"other")?;
+                    let sibling_id = StageIdentity::from(&fs::symlink_metadata(&sibling)?);
+                    for len in identity_len..record.len() {
+                        reject(&record[..len], io::ErrorKind::InvalidInput)?;
+                    }
+                    assert!(StageIdentity::from(&fs::symlink_metadata(&sibling)?) == sibling_id);
+                    assert_eq!(fs::read(&sibling)?, b"other");
                 } else {
                     let mut damaged = record.clone();
                     damaged[identity_len] = 0xff;
@@ -2963,7 +2979,7 @@ mod tests {
             | TailRestart::LinkedStage
             | TailRestart::PermissiveStage
             | TailRestart::InvalidStageUtf8
-            | TailRestart::TornIdentity
+            | TailRestart::TruncatedRecord
             | TailRestart::MissingJournal => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
             TailRestart::Pending => (&[0], &[1]),
