@@ -1868,17 +1868,42 @@ mod tests {
                 },
             )
         };
+        let assert_conflict = |case: &str, error: Option<RecoveryError>| -> io::Result<()> {
+            assert!(
+                matches!(error, Some(RecoveryError::Binding(BindingError::Conflict))),
+                "{case}: {error:?}"
+            );
+            assert!(correction.get().is_none(), "{case}");
+            assert_eq!(fs::read(&entry)?, record, "{case}");
+            assert_entry_absent(&dir.join("final"));
+            Ok(())
+        };
+
+        let initial = fs::read(&path)?;
         let exhausted = recover(&wrong, &manifest, u64::MAX, 91).err();
+        assert_conflict("generation limit", exhausted)?;
+        assert_eq!(fs::read(&path)?, initial);
+
         fs::write(&path, b"partmore!")?;
         let oversized = recover(&wrong, &manifest, 0, 92).err();
+        assert_conflict("oversized stage", oversized)?;
+        assert_eq!(fs::read(&path)?, b"partmore!");
+
         let moved = dir.join("moved");
         fs::rename(&path, &moved)?;
         let missing = recover(&wrong, &manifest, 0, 93).err();
+        assert_conflict("missing stage", missing)?;
+        assert_entry_absent(&path);
+        assert_eq!(fs::read(&moved)?, b"partmore!");
+
         let replacement = plan(&mut &b"partMORE"[..], Layout::new(8).unwrap(), None).unwrap();
         let other = Manifest::parse(&replacement, None).unwrap();
         assert_ne!(other.id(), saved.manifest_id);
         let mismatched = recover(&saved, &other, 0, 94).err();
+        assert_conflict("manifest mismatch", mismatched)?;
         assert_entry_absent(&path);
+        assert_eq!(fs::read(&moved)?, b"partmore!");
+
         for (nonce, generation) in [(95, 0), (96, u64::MAX)] {
             let error = recover(&saved, &manifest, generation, nonce).err();
             assert!(
@@ -1890,12 +1915,6 @@ mod tests {
             assert_eq!(fs::read(&moved)?, b"partmore!");
             assert_eq!(fs::read(&entry)?, record);
             assert_entry_absent(&dir.join("final"));
-        }
-        for error in [mismatched, missing, oversized, exhausted] {
-            assert!(
-                matches!(error, Some(RecoveryError::Binding(BindingError::Conflict))),
-                "{error:?}"
-            );
         }
 
         fs::rename(&moved, &path)?;
