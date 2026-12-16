@@ -1993,11 +1993,15 @@ mod tests {
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
-        let mut replacement = None;
-        let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+        let load = |file| -> io::Result<Log> {
             let mut journal = load_fixture(file)?;
             journal.saved = Some(saved);
             journal.corrected = correction.clone();
+            Ok(journal)
+        };
+        let mut replacement = None;
+        let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+            let journal = load(file)?;
             replace_with_copy(&target)?;
             // Keep the copy alive so unlinking it cannot recycle its inode.
             replacement = Some(File::open(&target)?);
@@ -2018,12 +2022,26 @@ mod tests {
         let original_stage = if target == partial { &moved } else { &partial };
         assert!(StageIdentity::from(&fs::metadata(original_stage)?) == log.stage_identity()?);
         assert_entry_absent(&dir.join("final"));
-        fs::remove_dir_all(dir)?;
         assert!(correction.get().is_none());
         assert!(
             matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
         );
-        Ok(())
+
+        // Restore the original entry without overwriting the rejected copy.
+        let rejected = dir.join("rejected");
+        fs::rename(&target, &rejected)?;
+        fs::rename(&moved, &target)?;
+        let receiver = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 92, load)
+            .unwrap_or_else(|e| panic!("retry after restoring {case}: {e:?}"));
+        assert!(StageIdentity::from(&receiver.store.stage.metadata()?) == log.stage_identity()?);
+        assert!(correction.get().unwrap().is_empty());
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert_eq!(fs::read(&partial)?, b"part");
+        assert!(StageIdentity::from(&fs::symlink_metadata(&rejected)?) == copy);
+        assert_eq!(fs::read(&rejected)?, before);
+        assert_entry_absent(&dir.join("final"));
+        drop(receiver);
+        fs::remove_dir_all(dir)
     }
 
     #[test]
