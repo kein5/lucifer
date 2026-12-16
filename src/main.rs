@@ -36,7 +36,7 @@ fn remote(value: &OsStr) -> bool {
         return false;
     };
     !drive_path(value.as_encoded_bytes())
-        && !alias.is_empty()
+        && alias.bytes().any(|b| b.is_ascii_alphanumeric())
         && !alias.starts_with('-')
         && alias
             .bytes()

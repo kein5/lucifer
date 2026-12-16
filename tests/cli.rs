@@ -47,6 +47,16 @@ fn drive_paths_and_explicit_relative_paths_stay_local() {
 }
 
 #[test]
+fn remote_alias_requires_an_ascii_letter_or_digit() {
+    for remote in [":secret", ".:secret", "..:secret", "_-.:secret"] {
+        check(&["push", "local", remote], 2);
+        check(&["pull", remote, "local"], 2);
+    }
+    check(&["push", "local", "lab-1.example:secret"], 8);
+    check(&["pull", "_7:secret", "local"], 8);
+}
+
+#[test]
 fn trailing_arguments_are_not_silently_discarded() {
     let hash = format!("blake3:{}", "a".repeat(64));
     check(
