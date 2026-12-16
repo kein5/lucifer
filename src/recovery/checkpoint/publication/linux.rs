@@ -4033,7 +4033,7 @@ mod tests {
         ));
         assert!(receiver.store.journal.intent);
         assert!(!receiver.store.journal.receipt);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert!(StageIdentity::from(&fs::metadata(&original)?) == identity);
         assert!(StageIdentity::from(&fs::metadata(&partial)?) != identity);
         assert_eq!(fs::read(original)?, b"partmore");
@@ -4074,12 +4074,11 @@ mod tests {
         }
         let mut receiver = Coordinator::new(store, map, 1, 9);
         let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
-        let published = dir.join("final").try_exists()?;
+        assert_entry_absent(&dir.join("final"));
         let staged = fs::read(&partial);
         assert_eq!(fs::read(entry.with_extension("original"))?, record);
         assert_eq!(fs::read(&entry)?, record);
         fs::remove_dir_all(dir)?;
-        assert!(!published);
         assert_eq!(staged?, b"partmore");
         assert_eq!(receiver.store.journal.intent, during_intent);
         assert!(!receiver.store.journal.receipt);
@@ -4137,7 +4136,7 @@ mod tests {
         assert_ne!(fs::metadata(&lock)?.ino(), inode);
         assert_eq!(fs::read(original)?, fs::read(lock)?);
         assert!(!receiver.store.journal.receipt);
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
         assert_eq!(fs::read(&partial)?, b"partmore");
         assert!(
             StageIdentity::from(&fs::metadata(&partial)?)
