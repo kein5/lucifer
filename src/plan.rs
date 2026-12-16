@@ -123,12 +123,12 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_eof_probe_retries_before_accepting_the_plan() {
-        struct Probe {
+    fn retry_interrupted_chunk_reads_and_eof_probes() {
+        struct InterruptedReader {
             interrupts_left: usize,
             suffix: &'static [u8],
         }
-        impl Read for Probe {
+        impl Read for InterruptedReader {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 if self.interrupts_left > 0 {
                     self.interrupts_left -= 1;
@@ -138,13 +138,24 @@ mod tests {
             }
         }
 
+        let layout = Layout::new(3).unwrap();
+        let expected = plan(&mut &b"abc"[..], layout, None).unwrap();
+        for split in 0..3 {
+            let (prefix, suffix) = b"abc".split_at(split);
+            let mut input = prefix.chain(InterruptedReader {
+                interrupts_left: 2,
+                suffix,
+            });
+            assert_eq!(plan(&mut input, layout, None).unwrap(), expected);
+        }
+
         for data in [b"".as_slice(), b"abc"] {
             let layout = Layout::new(data.len() as u64).unwrap();
             let mut uninterrupted = data;
             let expected = plan(&mut uninterrupted, layout, None).unwrap();
             for suffix in [b"".as_slice(), b"x"] {
                 for interrupts_left in [1, 2] {
-                    let probe = Probe {
+                    let probe = InterruptedReader {
                         interrupts_left,
                         suffix,
                     };
