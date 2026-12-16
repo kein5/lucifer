@@ -15,8 +15,16 @@ fn check(args: &[&str], code: i32) {
 #[test]
 fn recognized_directions_fail_closed_until_transfer_is_available() {
     check(&["push", "./secret", "lab:in/file"], 8);
-    check(&["pull", "lab:out/file", "C:\\secret"], 8);
-    check(&["push", "./lab:secret", "lab:out"], 8);
+}
+
+#[test]
+fn drive_paths_and_explicit_relative_paths_stay_local() {
+    for local in [r"C:\secret", "C:/secret", "c:/secret", "./lab:secret"] {
+        check(&["push", local, "lab:out"], 8);
+        check(&["pull", "lab:out/file", local], 8);
+        check(&["push", "source", local], 2);
+        check(&["pull", local, "destination"], 2);
+    }
 }
 
 #[test]
@@ -36,7 +44,6 @@ fn usage_errors() {
         &["push", "a", "-lab:b"],
         &["push", "", "lab:b"],
         &["push", "a", "lab:"],
-        &["pull", "C:/secret", "b"],
         &["push", "--unknown", "lab:b"],
     ] {
         check(args, 2);
