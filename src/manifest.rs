@@ -147,6 +147,17 @@ mod tests {
     }
 
     #[test]
+    fn reject_missing_digest_even_when_count_matches_body() {
+        let mut bytes = fixture();
+        bytes[49] = 1;
+        bytes.truncate(50 + 32);
+        assert_eq!(
+            Manifest::parse(&bytes, None).unwrap_err(),
+            Error::InvalidLayout
+        );
+    }
+
+    #[test]
     fn encode_rejects_missing_and_extra_digests() {
         for (size, count) in [(0, 1), (1, 0), (4_194_304, 2), (4_194_305, 1)] {
             let layout = Layout::new(size).unwrap();
