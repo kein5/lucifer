@@ -600,6 +600,35 @@ mod tests {
     }
 
     #[test]
+    fn bad_tail_digest_prevents_ack_of_a_pending_chunk() {
+        let split = CHUNK_SIZE as usize;
+        let data = vec![b'a'; split + 1];
+        let encoded = plan(
+            &mut data.as_slice(),
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        let tail = batch.request(ATTEMPT, 1).unwrap();
+        batch.receive(first, &data[..split]).unwrap();
+        let deadline = batch.deadline().unwrap();
+
+        assert!(matches!(batch.receive(tail, b"x"), Err(Error::Digest)));
+        assert!(
+            matches!(batch.flush_if_due(deadline, false), Err(e) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
+        assert!(matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
+        assert!(coordinator.store.data.get_ref().as_slice() == &data[..split]);
+        assert!(coordinator.store.logged.is_empty());
+        assert!(coordinator.bitmap().missing().eq([0, 1]));
+        assert!(matches!(coordinator.batch(&manifest), Err(Error::Inactive)));
+    }
+
+    #[test]
     fn bad_input_never_touches_the_stage_or_permits_ack() {
         let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
