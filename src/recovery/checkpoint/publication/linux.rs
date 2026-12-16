@@ -251,16 +251,18 @@ impl<J: Journal> LinuxStore<J> {
             entry,
             lock,
         };
-        store.verified_namespace_for_stage()?;
+        store.check_locked_files()?;
         Ok(store)
     }
 
-    fn verified_namespace_for_stage(&self) -> io::Result<File> {
+    fn check_locked_files(&self) -> io::Result<()> {
         let recorded = self.journal.stage_identity()?;
         if self.check_stage()? != recorded {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.lock.verify(&self.parent, &self.destination)
+        let namespace = self.lock.verify(&self.parent, &self.destination)?;
+        check_named_private(&namespace, &self.entry.name, &self.entry.file)?;
+        Ok(())
     }
 
     fn check_stage(&self) -> io::Result<StageIdentity> {
@@ -274,8 +276,7 @@ impl<J: Journal> CheckpointStore for LinuxStore<J> {
     }
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
         // Syncing the open descriptor alone cannot confirm the recorded stage name.
-        let namespace = self.verified_namespace_for_stage()?;
-        check_named_private(&namespace, &self.entry.name, &self.entry.file)?;
+        self.check_locked_files()?;
         self.journal.append(generation, indices)
     }
     fn sync_journal(&mut self) -> io::Result<()> {
@@ -295,10 +296,11 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
         Ok(&mut self.stage)
     }
     fn sync_intent(&mut self, digest: Digest) -> io::Result<()> {
+        self.check_locked_files()?;
         self.journal.sync_intent(&self.stage, digest)
     }
     fn rename_noreplace(&mut self, _: super::RenamePermit) -> Result<(), RenameError> {
-        self.verified_namespace_for_stage()
+        self.check_locked_files()
             .map_err(RenameError::Unpublished)?;
         let parent = self.parent.as_raw_fd();
         // SAFETY: both C strings and the shared directory handle are live.
@@ -349,6 +351,7 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct Log {
+        replace_on_intent: Option<std::path::PathBuf>,
         receipt: bool,
         pub(super) name: String,
         intent: Option<(StageIdentity, Digest)>,
@@ -393,6 +396,9 @@ mod tests {
         }
         fn sync_intent(&mut self, stage: &File, digest: Digest) -> io::Result<()> {
             self.intent = Some((StageIdentity::from(&stage.metadata()?), digest));
+            if let Some(entry) = self.replace_on_intent.take() {
+                replace_journal(&entry)?;
+            }
             Ok(())
         }
         fn sync_receipt(&mut self) -> io::Result<()> {
@@ -1564,6 +1570,70 @@ mod tests {
         assert!(swapped);
     }
 
+    fn replace_journal(entry: &std::path::Path) -> io::Result<()> {
+        let original = entry.with_extension("original");
+        fs::rename(entry, &original)?;
+        fs::copy(original, entry)?;
+        Ok(())
+    }
+
+    #[test]
+    fn journal_replaced_before_intent_blocks_publication() -> io::Result<()> {
+        commit_with_replaced_journal(false)
+    }
+
+    #[test]
+    fn journal_replaced_during_intent_blocks_publication() -> io::Result<()> {
+        commit_with_replaced_journal(true)
+    }
+
+    fn commit_with_replaced_journal(during_intent: bool) -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-publish-journal-{during_intent}-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
+        let identity = store.journal.stage_identity()?;
+        let journal_inode = store.entry.file.metadata()?.ino();
+        if during_intent {
+            store.journal.replace_on_intent = Some(entry.clone());
+        } else {
+            replace_journal(&entry)?;
+        }
+        let mut receiver = Coordinator::new(store, map, 1, 9);
+        let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
+        let published = dir.join("final").try_exists()?;
+        let staged = fs::read(&partial);
+        assert_eq!(
+            fs::metadata(entry.with_extension("original"))?.ino(),
+            journal_inode
+        );
+        assert_ne!(fs::metadata(&entry)?.ino(), journal_inode);
+        assert_eq!(fs::read(entry.with_extension("original"))?, record);
+        assert_eq!(fs::read(&entry)?, record);
+        fs::remove_dir_all(dir)?;
+        assert!(!published);
+        assert_eq!(staged?, b"partmore");
+        assert!(
+            receiver.store.journal.intent
+                == during_intent.then_some((identity, *manifest.file_digest()))
+        );
+        assert!(!receiver.store.journal.receipt);
+        assert!(
+            matches!(result, Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
+
     #[test]
     fn replaced_destination_lock_blocks_publication_and_preserves_recovery_files() -> io::Result<()>
     {
@@ -1595,13 +1665,7 @@ mod tests {
         assert!(
             matches!(result, Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::InvalidData)
         );
-        assert!(
-            receiver.store.journal.intent
-                == Some((
-                    receiver.store.journal.stage_identity()?,
-                    *manifest.file_digest()
-                ))
-        );
+        assert!(receiver.store.journal.intent.is_none());
         assert!(!receiver.store.journal.receipt);
         assert!(!dir.join("final").try_exists()?);
         assert_eq!(fs::read(&partial)?, b"partmore");
