@@ -37,6 +37,14 @@ fn recognized_directions_fail_closed_until_transfer_is_available() {
 }
 
 #[test]
+fn local_names_starting_with_a_dash_require_an_explicit_path() {
+    check(&["push", "-secret", "lab:file"], 2);
+    check(&["pull", "lab:file", "-secret"], 2);
+    check(&["push", "./-secret", "lab:file"], 8);
+    check(&["pull", "lab:file", "./-secret"], 8);
+}
+
+#[test]
 fn drive_paths_and_explicit_relative_paths_stay_local() {
     for local in [r"C:\secret", "C:/secret", "c:/secret", "./lab:secret"] {
         check(&["push", local, "lab:out"], 8);
