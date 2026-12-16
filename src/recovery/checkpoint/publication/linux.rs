@@ -3612,6 +3612,46 @@ mod tests {
     }
 
     #[test]
+    fn resume_rejects_every_incomplete_fixture_record_without_repairs() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-torn-record-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let partial = dir.join(load_fixture(File::open(&entry)?)?.stage_name());
+        let stage_id = StageIdentity::from(&fs::symlink_metadata(&partial)?);
+        let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
+        let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
+
+        for len in 0..record.len() {
+            fs::write(&entry, &record[..len])?;
+            // The fixture loader reads two u64s before resume validates the stage name.
+            let expected = if len < 2 * size_of::<u64>() {
+                io::ErrorKind::UnexpectedEof
+            } else {
+                io::ErrorKind::InvalidInput
+            };
+            assert_eq!(
+                resume().err().map(|e| e.kind()),
+                Some(expected),
+                "prefix length {len}"
+            );
+            assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
+            assert_eq!(fs::read(&entry)?, &record[..len]);
+            assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id);
+            assert_eq!(fs::read(&partial)?, b"part");
+            assert_entry_absent(&dir.join("final"));
+        }
+
+        fs::write(&entry, record)?;
+        let retry = resume()?;
+        assert!(StageIdentity::from(&retry.stage.metadata()?) == stage_id);
+        drop(retry);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn restart_retries_only_the_original_stage_after_load_and_identity_failures() -> io::Result<()>
     {
         use std::io::{Seek, SeekFrom};
