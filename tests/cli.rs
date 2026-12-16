@@ -207,7 +207,12 @@ fn numeric_prefixes_are_not_local_drives() {
 
 #[test]
 fn remote_names_reject_alternate_stream_syntax() {
-    for remote in ["lab:secret:stream", "lab:dir/secret::$DATA"] {
+    for remote in [
+        "lab:secret:stream",
+        "lab:dir/secret::$DATA",
+        "lab:dir:stream/secret",
+        r"lab:dir:stream\secret",
+    ] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
     }
