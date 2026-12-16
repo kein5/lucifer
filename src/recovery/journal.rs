@@ -66,10 +66,8 @@ pub fn replay(layout: Layout, previous: u64, bytes: &[u8]) -> io::Result<Replay>
         }
         let end = HEADER + 4 * count;
         let mut batch = [0; MAX_BATCH];
-        for (slot, raw) in batch
-            .iter_mut()
-            .zip(record[HEADER..end.min(record.len())].as_chunks::<4>().0)
-        {
+        let (indices, partial) = record[HEADER..end.min(record.len())].as_chunks::<4>();
+        for (slot, raw) in batch.iter_mut().zip(indices) {
             let index = u32::from_be_bytes(*raw);
             if index >= layout.count() || seen.has(index) {
                 return Err(invalid.into());
@@ -78,6 +76,14 @@ pub fn replay(layout: Layout, previous: u64, bytes: &[u8]) -> io::Result<Replay>
             *slot = index;
         }
         if record.len() < end {
+            // A torn big-endian index must still admit a legal completion.
+            if !partial.is_empty()
+                && !seen
+                    .missing()
+                    .any(|index| index.to_be_bytes().starts_with(partial))
+            {
+                return Err(invalid.into());
+            }
             break;
         }
         let canonical = encode(layout, generation, &batch[..count]).map_err(|_| invalid)?;
@@ -123,6 +129,32 @@ mod tests {
             assert_eq!(result.valid_bytes, complete * RECORD);
             assert_eq!(result.recorded, &[4, 0, 2][..[0, 2, 3][complete]]);
         }
+    }
+
+    #[test]
+    fn torn_index_must_allow_an_unused_chunk() {
+        let mut record = encode(layout(), 1, &[0]).unwrap();
+        for len in 1..4 {
+            record[HEADER + len - 1] = 1;
+            let tail = &record[..HEADER + len];
+            assert_eq!(
+                replay(layout(), 0, tail).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            record[HEADER + len - 1] = 0;
+        }
+
+        // Only index 256 starts with 00 00 01 in this layout.
+        let layout = Layout::new(257 * 4_194_304).unwrap();
+        let first = encode(layout, 1, &[256]).unwrap();
+        let next = encode(layout, 2, &[256]).unwrap();
+        let tail = &next[..HEADER + 3];
+        assert_eq!(replay(layout, 1, tail).unwrap().valid_bytes, 0);
+        let duplicate = [first.as_slice(), tail].concat();
+        assert_eq!(
+            replay(layout, 0, &duplicate).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
