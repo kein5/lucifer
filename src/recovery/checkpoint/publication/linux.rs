@@ -1372,15 +1372,19 @@ mod tests {
 
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        let mut binding = fixture_binding(&manifest);
-        let expected_error = invalidate(&mut binding);
+        let valid = fixture_binding(&manifest);
+        let mut invalid = valid;
+        let expected_error = invalidate(&mut invalid);
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
-        let result = LinuxStore::recover(File::open(&dir)?, &binding, &manifest, 91, |file| {
-            let mut journal = load_fixture(file)?;
-            journal.saved = Some(binding);
-            journal.corrected = correction.clone();
-            Ok(journal)
-        });
+        let recover = |binding, nonce| {
+            LinuxStore::recover(File::open(&dir)?, &binding, &manifest, nonce, |file| {
+                let mut journal = load_fixture(file)?;
+                journal.saved = Some(binding);
+                journal.corrected = correction.clone();
+                Ok(journal)
+            })
+        };
+        let result = recover(invalid, 91);
         assert!(matches!(
             result,
             Err(RecoveryError::Binding(error)) if error == expected_error
@@ -1397,6 +1401,18 @@ mod tests {
         );
         assert_eq!(fs::read(partial)?, b"part");
         assert_eq!(fs::read(entry)?, record);
+
+        // Retry with matching valid request and replay data. Only half the chunk is on disk.
+        let receiver = recover(valid, 92)
+            .unwrap_or_else(|e| panic!("{case} failed to recover with valid bindings: {e:?}"));
+        assert!(StageIdentity::from(&receiver.store.stage.metadata()?) == stage_id);
+        assert!(correction.get().unwrap().is_empty());
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert!(matches!(
+            recover(valid, 93),
+            Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(receiver);
         fs::remove_dir_all(dir)
     }
 
