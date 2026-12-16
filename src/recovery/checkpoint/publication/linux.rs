@@ -1851,29 +1851,40 @@ mod tests {
             source: b"other",
             ..saved
         };
-        let recover = |request, generation| {
-            LinuxStore::recover(File::open(&dir).unwrap(), request, &manifest, 91, |file| {
-                let mut journal = load_fixture(file)?;
-                journal.saved = Some(saved);
-                journal.replayed = generation;
-                Ok(journal)
-            })
+        let recover = |request, presented, generation, nonce| {
+            LinuxStore::recover(
+                File::open(&dir).unwrap(),
+                request,
+                presented,
+                nonce,
+                |file| {
+                    let mut journal = load_fixture(file)?;
+                    journal.saved = Some(saved);
+                    journal.replayed = generation;
+                    Ok(journal)
+                },
+            )
             .err()
         };
-        let exhausted = recover(&wrong, u64::MAX);
+        let exhausted = recover(&wrong, &manifest, u64::MAX, 91);
         fs::write(&path, b"partmore!")?;
-        let oversized = recover(&wrong, 0);
+        let oversized = recover(&wrong, &manifest, 0, 92);
         let moved = dir.join("moved");
         fs::rename(&path, &moved)?;
-        let missing = recover(&wrong, 0);
-        let matched = recover(&saved, 0);
+        let missing = recover(&wrong, &manifest, 0, 93);
+        let replacement = plan(&mut &b"partMORE"[..], Layout::new(8).unwrap(), None).unwrap();
+        let other = Manifest::parse(&replacement, None).unwrap();
+        assert_ne!(other.id(), saved.manifest_id);
+        let mismatched = recover(&saved, &other, 0, 94);
+        assert_entry_absent(&path);
+        let matched = recover(&saved, &manifest, 0, 95);
         assert_eq!(fs::read(&moved)?, b"partmore!");
         assert_eq!(fs::read(&entry)?, record);
         fs::remove_dir_all(dir)?;
         assert!(
             matches!(matched, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound)
         );
-        for error in [missing, oversized, exhausted] {
+        for error in [mismatched, missing, oversized, exhausted] {
             assert!(
                 matches!(error, Some(RecoveryError::Binding(BindingError::Conflict))),
                 "{error:?}"
