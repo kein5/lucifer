@@ -199,6 +199,17 @@ mod tests {
     }
 
     #[test]
+    fn reject_two_mib_chunks_in_v1() {
+        let layout = Layout::new(1).unwrap();
+        let mut bytes = encode(layout, &[7; 32], &[[7; 32]]).unwrap();
+        bytes[10..14].copy_from_slice(&2_097_152u32.to_be_bytes());
+        assert_eq!(
+            Manifest::parse(&bytes, None).unwrap_err(),
+            Error::InvalidLayout
+        );
+    }
+
+    #[test]
     fn empty_has_no_chunk_digest() {
         let mut bytes = fixture();
         bytes[2..10].fill(0);
