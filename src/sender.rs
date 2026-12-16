@@ -286,7 +286,7 @@ mod tests {
         let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
         assert_eq!(sender.serve(request(1, 1)).unwrap(), &[9]);
         assert_eq!(
-            sender.serve(request(2, 0)).unwrap(),
+            sender.serve(request(1 << 16, 0)).unwrap(),
             &data[..CHUNK_SIZE as usize]
         );
     }
