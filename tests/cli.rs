@@ -93,3 +93,22 @@ fn usage_errors() {
         check(args, 2);
     }
 }
+
+#[test]
+fn remote_paths_require_nonempty_components_without_dot_traversal() {
+    for remote in [
+        "lab:/secret",
+        "lab:dir//secret",
+        "lab:secret/",
+        "lab:.",
+        "lab:..",
+        "lab:dir/./secret",
+        "lab:dir/../secret",
+    ] {
+        check(&["push", "local", remote], 2);
+        check(&["pull", remote, "local"], 2);
+    }
+    let remote = "lab:.config/写真..jpg";
+    check(&["push", "local", remote], 8);
+    check(&["pull", remote, "local"], 8);
+}
