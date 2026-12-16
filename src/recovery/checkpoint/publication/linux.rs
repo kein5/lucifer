@@ -2740,7 +2740,8 @@ mod tests {
 
         let stage_id = StageIdentity::from(&fs::symlink_metadata(&partial)?);
         let status = Command::new(std::env::current_exe()?)
-            .arg(case)
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
             .env(CHILD, &dir)
             .status()?;
         assert_eq!(
