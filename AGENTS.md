@@ -1,1 +1,1 @@
-See [Tools agents use](docs/agent-tools.md) for the external skills to fetch before using poteto-mode.
+See [Tools agents use](docs/agent-tools.md) for the pinned source to fetch at the start of every task that uses pstack skills, including poteto-mode.
