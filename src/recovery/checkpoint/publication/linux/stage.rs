@@ -736,11 +736,31 @@ mod tests {
     #[test]
     fn destination_lock_precedes_staging_and_survives_initialization() {
         const CHILD: &str = "LUCIFER_TEST_LOCK_PARENT";
-        if let Some(path) = std::env::var_os(CHILD) {
-            let result = create_small(File::open(path).unwrap(), "FINAL", |_, _, file| {
-                Log::recorded(file)
+        let assert_blocked = |dir: &std::path::Path, name: &'static str| {
+            let entries = || {
+                use std::os::unix::fs::DirEntryExt;
+                fs::read_dir(dir)
+                    .unwrap()
+                    .chain(fs::read_dir(dir.join(".lucifer")).unwrap())
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        (entry.path(), entry.ino())
+                    })
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let before = entries();
+            let result = create_small(File::open(dir).unwrap(), name, |_, _, _| {
+                panic!("blocked destination {name} reached initialization")
             });
             assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            assert_eq!(
+                entries(),
+                before,
+                "entries changed after contention on {name}"
+            );
+        };
+        if let Some(path) = std::env::var_os(CHILD) {
+            assert_blocked(std::path::Path::new(&path), "FINAL");
             return;
         }
         let dir = std::env::temp_dir().join(format!("lucifer-lock-{}", std::process::id()));
@@ -751,7 +771,7 @@ mod tests {
             })
         };
         let first = create("final").unwrap();
-        let blocked = matches!(create("final"), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        assert_blocked(&dir, "final");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("destination_lock_precedes_staging_and_survives_initialization")
             .env(CHILD, &dir)
@@ -764,7 +784,6 @@ mod tests {
         let retry = create("final").unwrap();
         drop((other, retry));
         fs::remove_dir_all(dir).unwrap();
-        assert!(blocked);
         assert_eq!(count, 2);
     }
 }
