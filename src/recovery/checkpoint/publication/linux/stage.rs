@@ -333,7 +333,7 @@ mod tests {
         let entries = fs::read_dir(&dir).unwrap().count();
         assert!(entry.is_symlink());
         assert_eq!(fs::read(&target).unwrap(), b"keep");
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(entries, 1); // Only the state directory remains.
         assert_eq!(existing, Some(io::ErrorKind::AlreadyExists));
@@ -374,7 +374,7 @@ mod tests {
             assert!(partial.unwrap().is_file());
             assert_eq!(fs::read(path).unwrap(), job.to_be_bytes());
         }
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -433,7 +433,7 @@ mod tests {
         root.set_permissions(fs::Permissions::from_mode(0o755))
             .unwrap();
         rejected();
-        assert!(!state.exists());
+        assert_entry_absent(&state);
         root.set_permissions(fs::Permissions::from_mode(0o700))
             .unwrap();
         fs::write(&state, b"keep").unwrap();
@@ -468,7 +468,7 @@ mod tests {
         .unwrap();
         assert_eq!(store.partial.to_bytes(), recorded_name.as_bytes());
         assert!(store.check_stage().unwrap() == store.journal.stage_identity().unwrap());
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -515,7 +515,7 @@ mod tests {
         }
         assert_ne!(names[0], names[1]);
         assert!(names.iter().all(|name| dir.join(name).is_file()));
-        assert!(!dir.join("final").exists());
+        assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
