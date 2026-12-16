@@ -189,18 +189,21 @@ mod tests {
 
     #[test]
     fn reject_every_truncation_and_trailing_data() {
-        let mut bytes = fixture();
+        let bytes = fixture();
         for end in 0..bytes.len() {
             assert_eq!(
                 Manifest::parse(&bytes[..end], None).unwrap_err(),
                 Error::InvalidLength
             );
         }
-        bytes.push(0);
-        assert_eq!(
-            Manifest::parse(&bytes, None).unwrap_err(),
-            Error::InvalidLength
-        );
+        for extra in [1, 32] {
+            let mut trailing = bytes.clone();
+            trailing.resize(bytes.len() + extra, 0);
+            assert_eq!(
+                Manifest::parse(&trailing, None).unwrap_err(),
+                Error::InvalidLength
+            );
+        }
     }
 
     #[test]
