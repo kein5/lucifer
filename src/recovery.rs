@@ -1,6 +1,7 @@
 pub mod checkpoint;
 pub mod journal;
 pub mod readback;
+pub mod reconcile;
 
 use crate::{layout::CHUNK_SIZE, manifest::Manifest};
 use std::io::{self, Read, Seek, SeekFrom};
