@@ -1986,23 +1986,31 @@ mod tests {
             _ => unreachable!(),
         };
         let moved = target.with_extension("original");
-        let inode = fs::metadata(&target)?.ino();
+        let original = StageIdentity::from(&fs::symlink_metadata(&target)?);
         let before = fs::read(&target)?;
         let record = fs::read(&entry)?;
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+        let mut replacement = None;
         let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
             let mut journal = load_fixture(file)?;
             journal.saved = Some(saved);
             journal.corrected = correction.clone();
             replace_with_copy(&target)?;
+            // Keep the copy alive so unlinking it cannot recycle its inode.
+            replacement = Some(File::open(&target)?);
             Ok(journal)
         });
         let error = result.err();
-        assert_eq!(fs::metadata(&moved)?.ino(), inode);
-        assert_ne!(fs::metadata(&target)?.ino(), inode);
+        let copy = StageIdentity::from(&replacement.as_ref().unwrap().metadata()?);
+        assert!(copy != original);
+        assert!(StageIdentity::from(&fs::symlink_metadata(&moved)?) == original);
+        assert!(
+            StageIdentity::from(&fs::symlink_metadata(&target)?) == copy,
+            "{case}"
+        );
         assert_eq!(fs::read(&target)?, before);
         assert_eq!(fs::read(&entry)?, record);
         assert_eq!(fs::read(&moved)?, before);
