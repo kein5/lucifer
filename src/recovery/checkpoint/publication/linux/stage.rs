@@ -504,7 +504,7 @@ mod tests {
                 |_, _| Err(io::Error::from_raw_os_error(code)),
                 |_, _, file| Log::recorded(file),
             )?;
-            result.check_recorded_stage()?;
+            result.check_locked_stage()?;
         }
         fs::remove_dir_all(dir)
     }
