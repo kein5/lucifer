@@ -334,20 +334,29 @@ mod tests {
         fs::rename(&entry, &target).unwrap();
         symlink("other", &entry).unwrap();
         let link_inode = fs::symlink_metadata(&entry).unwrap().ino();
-        let link = create();
-        let entries = fs::read_dir(&dir).unwrap().count();
-        assert_eq!(fs::symlink_metadata(&entry).unwrap().ino(), link_inode);
-        assert_eq!(
-            fs::read_link(&entry).unwrap(),
-            std::path::Path::new("other")
-        );
+        let reject_link = || {
+            assert_eq!(create(), Some(io::ErrorKind::AlreadyExists));
+            assert_eq!(fs::symlink_metadata(&entry).unwrap().ino(), link_inode);
+            assert_eq!(
+                fs::read_link(&entry).unwrap(),
+                std::path::Path::new("other")
+            );
+            assert_entry_absent(&dir.join("final"));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1); // Only .lucifer remains.
+        };
+        reject_link();
         assert_preserved_file(&target, inode);
         assert_eq!(fs::read(&target).unwrap(), b"keep");
-        assert_entry_absent(&dir.join("final"));
+
+        // Leave the same journal symlink dangling and retry.
+        let saved = state.join("saved");
+        fs::rename(&target, &saved).unwrap();
+        reject_link();
+        assert_entry_absent(&target);
+        assert_preserved_file(&saved, inode);
+        assert_eq!(fs::read(&saved).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
-        assert_eq!(entries, 1); // Only the state directory remains.
         assert_eq!(existing, Some(io::ErrorKind::AlreadyExists));
-        assert_eq!(link, Some(io::ErrorKind::AlreadyExists));
     }
 
     #[track_caller]
