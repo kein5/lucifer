@@ -3927,10 +3927,21 @@ mod tests {
 
     const WRITER_READY: &str = "writer synced";
 
+    // Parent-side checks can return early or panic while the writer holds the lock.
+    #[derive(Debug)]
+    struct SyncedWriter<'a>(&'a mut std::process::Child);
+
+    impl Drop for SyncedWriter<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn wait_for_writer_sync(
         child: &mut std::process::Child,
         timeout: std::time::Duration,
-    ) -> io::Result<()> {
+    ) -> io::Result<SyncedWriter<'_>> {
         use std::{
             io::{BufRead, BufReader},
             sync::mpsc,
@@ -3954,7 +3965,7 @@ mod tests {
             let _ = sender.send(read_marker());
         });
         let error = match receiver.recv_timeout(timeout) {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(())) => return Ok(SyncedWriter(child)),
             Ok(Err(error)) => error,
             Err(mpsc::RecvTimeoutError::Timeout) => io::ErrorKind::TimedOut.into(),
             Err(mpsc::RecvTimeoutError::Disconnected) => io::Error::other("writer reader stopped"),
@@ -4044,6 +4055,38 @@ mod tests {
     }
 
     #[test]
+    fn parent_error_after_sync_reaps_the_writer() -> io::Result<()> {
+        use std::{
+            io::Read,
+            os::unix::process::ExitStatusExt,
+            process::{Command, Stdio},
+        };
+        const CHILD: &str = "LUCIFER_TEST_PARENT_ERROR";
+        if std::env::var_os(CHILD).is_some() {
+            writeln!(io::stdout(), "\n{WRITER_READY}")?;
+            return io::stdin().read_exact(&mut [0]);
+        }
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let check = |child: &mut std::process::Child| -> io::Result<()> {
+            let _writer = wait_for_writer_sync(child, std::time::Duration::from_secs(30))?;
+            Err(io::ErrorKind::PermissionDenied.into())
+        };
+        assert_eq!(
+            check(&mut child).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(child.try_wait()?.unwrap().signal(), Some(libc::SIGKILL));
+        Ok(())
+    }
+
+    #[test]
     fn resume_after_writer_is_killed() -> io::Result<()> {
         use std::{
             io::{Read, Seek, SeekFrom},
@@ -4069,7 +4112,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        wait_for_writer_sync(&mut child, std::time::Duration::from_secs(30))?;
+        let writer = wait_for_writer_sync(&mut child, std::time::Duration::from_secs(30))?;
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         // Probe the same inode across SIGKILL and both subsequent opens.
         let lock_path = fixture_lock_path(&dir.join(".lucifer"))?;
@@ -4099,8 +4142,8 @@ mod tests {
             assert!(matches!(resume(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
         };
         let busy = resume().err().map(|e| e.kind());
-        child.kill()?;
-        let status = child.wait()?;
+        drop(writer);
+        let status = child.try_wait()?.expect("writer was not reaped");
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
         check_files(b"part")?;
