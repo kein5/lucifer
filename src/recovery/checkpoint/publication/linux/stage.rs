@@ -901,6 +901,19 @@ mod tests {
             assert!(matches!(resumed, Err(e) if e.kind() == io::ErrorKind::InvalidData));
             check_work(&journal)
         };
+
+        struct LoaderPanic;
+        let parent = File::open(&dir)?;
+        let result = std::panic::catch_unwind(|| {
+            LinuxStore::<Log>::resume::<io::Error>(parent, "final", 7, |file| {
+                assert_blocked(&dir, "final");
+                assert_eq!(file.metadata()?.ino(), journal_inode);
+                std::panic::panic_any(LoaderPanic)
+            })
+        });
+        assert!(result.is_err_and(|payload| payload.is::<LoaderPanic>()));
+        check_work(&journal)?;
+        // A fresh resume must reacquire the lock and reach the loader.
         assert_rejected()?;
 
         let retry = create_locked(&dir, "final")?;
