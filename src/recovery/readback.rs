@@ -73,6 +73,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_rewind_preserves_the_error_and_prevents_readback() {
+        struct FailingStage;
+        impl Seek for FailingStage {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                assert_eq!(pos, io::SeekFrom::Start(0));
+                Err(io::Error::from_raw_os_error(1234))
+            }
+        }
+        impl Read for FailingStage {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("read after failed rewind")
+            }
+        }
+
+        for data in [b"".as_slice(), b"abc"] {
+            let encoded = fixture(data);
+            let manifest = Manifest::parse(&encoded, None).unwrap();
+            assert!(matches!(
+                readback(&mut FailingStage, &manifest, None),
+                Err(Error::Io(e)) if e.raw_os_error() == Some(1234)
+            ));
+        }
+    }
+
+    #[test]
     fn preserve_read_errors_during_the_eof_probe() {
         struct Broken;
         impl Seek for Broken {
