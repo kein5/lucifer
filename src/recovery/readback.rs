@@ -74,22 +74,42 @@ mod tests {
 
     #[test]
     fn preserve_read_errors_during_the_eof_probe() {
-        struct Broken;
+        struct Broken {
+            prefix: Cursor<&'static [u8]>,
+            error: io::ErrorKind,
+        }
         impl Seek for Broken {
-            fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
-                Ok(0)
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                self.prefix.seek(pos)
             }
         }
         impl Read for Broken {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::UnexpectedEof.into())
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.prefix.position() == self.prefix.get_ref().len() as u64 {
+                    return Err(self.error.into());
+                }
+                self.prefix.read(buf)
             }
         }
-        let encoded = fixture(b"");
-        let manifest = Manifest::parse(&encoded, None).unwrap();
-        assert!(
-            matches!(readback(&mut Broken, &manifest, None), Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
-        );
+
+        for (data, prefix) in [(b"abc".as_slice(), &b"a"[..]), (b"abc", b"abc"), (b"", b"")] {
+            let encoded = fixture(data);
+            let manifest = Manifest::parse(&encoded, None).unwrap();
+            for error in [
+                io::ErrorKind::UnexpectedEof,
+                io::ErrorKind::PermissionDenied,
+            ] {
+                let mut stage = Broken {
+                    prefix: Cursor::new(prefix),
+                    error,
+                };
+                assert!(matches!(
+                    readback(&mut stage, &manifest, None),
+                    Err(Error::Io(e)) if e.kind() == error
+                ));
+                assert_eq!(stage.prefix.position(), prefix.len() as u64);
+            }
+        }
     }
 
     #[test]
