@@ -851,6 +851,17 @@ mod tests {
             Ok(())
         };
         check_work()?;
+
+        let duplicate = create_fixture(File::open(&dir)?, "final", 7, b"x", 4096, |_, _, _| {
+            panic!("interrupted job reached initialization again")
+        });
+        assert_eq!(
+            duplicate.err().map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read_dir(&dir)?.count(), 2); // Only .lucifer and the original stage.
+        check_work()?;
+
         let retry = create_locked(&dir, "final")?;
         assert_ne!(retry.stage.metadata()?.ino(), stage_inode);
         drop(retry);
