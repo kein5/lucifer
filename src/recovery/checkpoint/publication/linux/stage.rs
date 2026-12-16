@@ -708,11 +708,29 @@ mod tests {
         }
         assert_ne!(stages[0].0, stages[1].0);
         assert_ne!(stages[0].1, stages[1].1);
-        for (path, inode, data) in stages {
-            assert_preserved_file(&path, inode);
-            assert_eq!(fs::read(&path).unwrap(), data, "stage contents at {path:?}");
+        let check_failed_stages = || {
+            for (path, inode, data) in &stages {
+                assert_preserved_file(path, *inode);
+                assert_eq!(fs::read(path).unwrap(), *data, "stage contents at {path:?}");
+            }
+            assert_entry_absent(&dir.join("final"));
+        };
+        check_failed_stages();
+
+        let fresh = create_small(File::open(&dir).unwrap(), "final", |_, _, stage| {
+            Log::recorded(stage)
+        })
+        .unwrap();
+        let fresh_path = dir.join(fresh.journal.stage_name());
+        let meta = fresh.stage.metadata().unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_preserved_file(&fresh_path, meta.ino());
+        for (path, inode, _) in &stages {
+            assert_ne!(path, &fresh_path);
+            assert_ne!(*inode, meta.ino());
         }
-        assert_entry_absent(&dir.join("final"));
+        drop(fresh);
+        check_failed_stages();
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
