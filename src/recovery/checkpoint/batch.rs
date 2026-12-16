@@ -164,7 +164,7 @@ mod tests {
     use crate::{
         layout::{CHUNK_SIZE, Layout},
         plan::plan,
-        recovery::recover,
+        recovery::revalidate,
     };
     use std::io::Cursor;
 
@@ -198,7 +198,7 @@ mod tests {
             ..Store::default()
         };
         store.data.set_position(2);
-        let map = recover(manifest, &mut store.data, &[], |_| Ok(())).unwrap();
+        let map = revalidate(manifest, &mut store.data, &[], |_| Ok(())).unwrap();
         Coordinator::new(store, map, 0)
     }
 

@@ -158,14 +158,14 @@ mod tests {
 
     #[test]
     fn completed_attempt_reads_the_locked_stage_once() {
-        use crate::{layout::Layout, plan::plan, recovery::recover};
+        use crate::{layout::Layout, plan::plan, recovery::revalidate};
         use std::io::Write;
         let bytes = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&bytes, None).unwrap();
         let path = std::env::temp_dir().join(format!("lucifer-gate-{}", std::process::id()));
         let mut file = std::fs::File::create_new(&path).unwrap();
         file.write_all(b"a").unwrap();
-        let map = recover(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
+        let map = revalidate(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
         let mut receiver = Coordinator::new(
             Store {
                 file: Some(file),
@@ -189,13 +189,13 @@ mod tests {
 
     #[test]
     fn incomplete_or_unconfirmed_attempts_cannot_open_the_stage_for_readback() {
-        use crate::{layout::Layout, plan::plan, recovery::recover};
+        use crate::{layout::Layout, plan::plan, recovery::revalidate};
         use std::io::Cursor;
         let bytes = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&bytes, None).unwrap();
         let id = manifest.id();
         for (recorded, confirmation) in [(&[][..], Some(id)), (&[0], None), (&[0], Some([0; 32]))] {
-            let map = recover(&manifest, &mut Cursor::new(b"a"), recorded, |_| Ok(())).unwrap();
+            let map = revalidate(&manifest, &mut Cursor::new(b"a"), recorded, |_| Ok(())).unwrap();
             let mut receiver = Coordinator::new(Store::default(), map, 0);
             assert!(
                 receiver
@@ -205,7 +205,7 @@ mod tests {
         }
         let other = plan(&mut &b"b"[..], Layout::new(1).unwrap(), None).unwrap();
         let other = Manifest::parse(&other, None).unwrap();
-        let map = recover(&manifest, &mut Cursor::new(b"a"), &[0], |_| Ok(())).unwrap();
+        let map = revalidate(&manifest, &mut Cursor::new(b"a"), &[0], |_| Ok(())).unwrap();
         let mut receiver = Coordinator::new(Store::default(), map, 0);
         // Confirm the original ID so the confirmation check cannot mask a missing
         // comparison between the revalidated bitmap and the supplied manifest.
@@ -217,11 +217,11 @@ mod tests {
 
     #[test]
     fn empty_input_still_requires_confirmation_and_successful_worker_shutdown() {
-        use crate::{layout::Layout, plan::plan, recovery::recover};
+        use crate::{layout::Layout, plan::plan, recovery::revalidate};
         use std::io::Cursor;
         let bytes = plan(&mut &b""[..], Layout::new(0).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&bytes, None).unwrap();
-        let map = recover(&manifest, &mut Cursor::new(b""), &[], |_| Ok(())).unwrap();
+        let map = revalidate(&manifest, &mut Cursor::new(b""), &[], |_| Ok(())).unwrap();
         let mut receiver = Coordinator::new(Store::default(), map, 0);
         assert!(
             receiver
