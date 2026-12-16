@@ -1732,6 +1732,10 @@ mod tests {
     fn a_valid_replacement_manifest_cannot_reuse_an_existing_job() -> io::Result<()> {
         let encoded = plan(&mut &b"partMORE"[..], Layout::new(8).unwrap(), None).unwrap();
         let replacement = Manifest::parse(&encoded, None).unwrap();
+        check_retry_conflict("manifest-only", Some(&replacement), |saved, retry| {
+            assert!(saved == retry);
+            assert_ne!(replacement.id(), saved.manifest_id);
+        })?;
         check_retry_conflict(
             "replacement-manifest",
             Some(&replacement),
