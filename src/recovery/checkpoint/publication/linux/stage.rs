@@ -780,7 +780,15 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let count = fs::read_dir(&dir).unwrap().count();
-        let other = create("other").unwrap();
+        let other = create_small(File::open(&dir).unwrap(), "other", |_, _, file| {
+            assert_blocked(&dir, "other");
+            let nested = create("nested")?;
+            assert_blocked(&dir, "other");
+            drop(nested);
+            assert_blocked(&dir, "other");
+            Log::recorded(file)
+        })
+        .unwrap();
         assert_blocked(&dir, "final");
         assert_blocked(&dir, "other");
 
