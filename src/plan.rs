@@ -97,6 +97,16 @@ mod tests {
     }
 
     #[test]
+    fn reject_eof_at_the_start_of_the_next_chunk() {
+        let data = vec![0; CHUNK_SIZE as usize];
+        let layout = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
+        assert!(matches!(
+            plan(&mut data.as_slice(), layout, None),
+            Err(Error::SourceChanged)
+        ));
+    }
+
+    #[test]
     fn interrupted_eof_probe_retries_before_accepting_the_plan() {
         struct Probe {
             calls: usize,
