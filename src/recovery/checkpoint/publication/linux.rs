@@ -1689,6 +1689,7 @@ mod tests {
         store.stage().write_all(b"more")?;
         store.sync_data()?;
         let partial = dir.join(store.journal.stage_name());
+        let stage_id = store.journal.stage_identity()?;
         drop(store);
 
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
@@ -1700,6 +1701,7 @@ mod tests {
         // entry cannot mask a conflict with the job ID supplied by the loader.
         let entry = dir.join(".lucifer").join(format!("job-{:032x}", saved.job));
         let retry_entry = entry.with_file_name(format!("job-{:032x}", retry.job));
+        let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
         let record = fs::read(&entry)?;
         if saved.job != retry.job {
             fs::rename(&entry, &retry_entry)?;
@@ -1719,10 +1721,18 @@ mod tests {
             Ok(_) => panic!("{case} expected a binding conflict, but recovery succeeded"),
         }
         assert!(correction.get().is_none());
+        assert!(
+            StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id,
+            "{case} replaced the stage"
+        );
         assert_eq!(fs::read(&partial)?, b"partmore");
         assert_entry_absent(&dir.join(saved.final_name));
         assert_entry_absent(&dir.join(retry.final_name));
 
+        assert!(
+            StageIdentity::from(&fs::symlink_metadata(&retry_entry)?) == journal_id,
+            "{case} replaced the journal"
+        );
         assert_eq!(fs::read(&retry_entry)?, record);
         if saved.job != retry.job {
             assert_entry_absent(&entry);
