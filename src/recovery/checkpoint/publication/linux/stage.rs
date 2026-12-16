@@ -402,17 +402,28 @@ mod tests {
 
     #[test]
     fn insufficient_capacity_preserves_existing_work_and_skips_initialization() -> io::Result<()> {
-        check_capacity_retry(false)
+        check_capacity_retry(None)
     }
 
     #[test]
     fn capacity_retry_preserves_a_new_destination_until_moved_aside() -> io::Result<()> {
-        check_capacity_retry(true)
+        check_capacity_retry(Some(CapacityConflict::Destination))
     }
 
-    fn check_capacity_retry(conflict: bool) -> io::Result<()> {
+    #[test]
+    fn capacity_retry_preserves_a_new_job_journal_until_moved_aside() -> io::Result<()> {
+        check_capacity_retry(Some(CapacityConflict::Journal))
+    }
+
+    #[derive(Debug)]
+    enum CapacityConflict {
+        Destination,
+        Journal,
+    }
+
+    fn check_capacity_retry(conflict: Option<CapacityConflict>) -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!(
-            "lucifer-capacity-{conflict}-{}",
+            "lucifer-capacity-{conflict:?}-{}",
             std::process::id()
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -441,23 +452,28 @@ mod tests {
         check_prior_work()?;
 
         let preserved = dir.join("preserved");
-        let conflict_inode = if conflict {
+        let conflict_inode = if let Some(conflict) = conflict {
             let destination = dir.join("final");
-            let mut file = File::create_new(&destination)?;
+            let (occupied, absent, entries) = match conflict {
+                CapacityConflict::Destination => (&destination, &journal, 3),
+                CapacityConflict::Journal => (&journal, &destination, 2),
+            };
+            let mut file = File::create_new(occupied)?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             file.write_all(b"unrelated")?;
             let original = file.metadata()?.ino();
             let blocked = create_fixture(File::open(&dir)?, "final", job, b"x", 4096, |_, _, _| {
-                panic!("occupied destination reached initialization")
+                panic!("{conflict:?} conflict reached initialization")
             });
             assert_eq!(
                 blocked.err().map(|e| e.kind()),
                 Some(io::ErrorKind::AlreadyExists)
             );
-            assert_entry_absent(&journal);
-            assert_eq!(fs::read_dir(&dir)?.count(), 3);
-            assert_eq!(fs::symlink_metadata(&destination)?.ino(), original);
-            assert_eq!(fs::read(&destination)?, b"unrelated");
-            fs::rename(destination, &preserved)?;
+            assert_entry_absent(absent);
+            assert_eq!(fs::read_dir(&dir)?.count(), entries);
+            assert_preserved_file(occupied, original);
+            assert_eq!(fs::read(occupied)?, b"unrelated");
+            fs::rename(occupied, &preserved)?;
             check_prior_work()?;
             Some(original)
         } else {
@@ -480,7 +496,7 @@ mod tests {
         assert_eq!(fs::read(&journal)?, b"retry");
         check_prior_work()?;
         if let Some(original) = conflict_inode {
-            assert_eq!(fs::symlink_metadata(&preserved)?.ino(), original);
+            assert_preserved_file(&preserved, original);
             assert_eq!(fs::read(&preserved)?, b"unrelated");
         }
         drop(retry);
