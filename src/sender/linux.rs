@@ -116,6 +116,34 @@ mod tests {
     const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
 
     #[test]
+    fn send_error_reaches_the_caller_before_final_lookup() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("lucifer-send-error-{}", std::process::id()));
+        let mut file = File::create_new(&path)?;
+        file.write_all(b"abc")?;
+        let planned = Source::plan(file, None).unwrap();
+        let mut looked_up = false;
+        let result = planned.transfer(
+            ATTEMPT,
+            |_| {
+                Err(crate::sender::Error::Io(io::Error::from_raw_os_error(
+                    libc::EPIPE,
+                )))
+            },
+            || {
+                looked_up = true;
+                fs::symlink_metadata(&path)
+            },
+        );
+        fs::remove_file(path)?;
+        assert!(!looked_up);
+        assert!(matches!(
+            result,
+            Err(Error::Send(crate::sender::Error::Io(e))) if e.raw_os_error() == Some(libc::EPIPE)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn ignored_serve_failure_blocks_lookup_and_confirmation() -> io::Result<()> {
         use crate::recovery::checkpoint::batch::Request;
         let path =
