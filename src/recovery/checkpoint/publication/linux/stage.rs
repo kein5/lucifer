@@ -877,6 +877,12 @@ mod tests {
 
         let retry = create_locked(&dir, "final")?;
         assert_ne!(retry.stage.metadata()?.ino(), stage_inode);
+        let blocked = LinuxStore::<Log>::resume::<io::Error>(File::open(&dir)?, "final", 7, |_| {
+            panic!("interrupted journal loaded while another job holds the lock")
+        });
+        assert!(matches!(blocked, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        check_work()?;
+        assert_blocked(&dir, "final");
         drop(retry);
         check_work()?;
         fs::remove_dir_all(dir)
