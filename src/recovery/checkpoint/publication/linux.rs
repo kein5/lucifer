@@ -3612,7 +3612,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_rejects_truncated_and_extended_fixture_records_without_repairs() -> io::Result<()> {
+    fn resume_rejects_damaged_fixture_records_without_repairs() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lucifer-torn-record-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
@@ -3629,9 +3629,10 @@ mod tests {
             assert_eq!(
                 resume().err().map(|e| e.kind()),
                 Some(expected),
-                "record length {}, last byte {:?}",
+                "record length {}, last byte {:?}, changed offset {:?}",
                 bytes.len(),
-                bytes.last()
+                bytes.last(),
+                bytes.iter().zip(&record).position(|(a, b)| a != b)
             );
             assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
             assert_eq!(fs::read(&entry)?, bytes);
@@ -3661,6 +3662,13 @@ mod tests {
             let mut extended = record.clone();
             extended.push(byte);
             check_rejected(&extended, expected)?;
+        }
+
+        // Change one byte of the recorded device or inode without changing the stage name.
+        for offset in 0..2 * size_of::<u64>() {
+            let mut damaged = record.clone();
+            damaged[offset] ^= 1;
+            check_rejected(&damaged, io::ErrorKind::InvalidData)?;
         }
 
         fs::write(&entry, record)?;
