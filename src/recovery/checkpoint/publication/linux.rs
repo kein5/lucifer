@@ -1907,7 +1907,18 @@ mod tests {
             .write(true)
             .open(&path)?
             .set_len(manifest.layout().size())?;
-        let receiver = recover(&saved, &manifest, 0, 97).unwrap();
+        assert!(matches!(
+            recover(&saved, &manifest, u64::MAX, 97),
+            Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(correction.get().is_none());
+        assert_eq!(fs::read(&path)?, b"partmore");
+        assert_eq!(fs::read(&entry)?, record);
+        assert_entry_absent(&dir.join("final"));
+
+        // Replay the last generation that still leaves room for a correction.
+        let receiver = recover(&saved, &manifest, u64::MAX - 1, 98).unwrap();
+        assert_eq!(receiver.generation, Some(u64::MAX));
         assert!(StageIdentity::from(&receiver.store.stage.metadata()?) == log.stage_identity()?);
         assert_eq!(correction.get().unwrap(), &[0]);
         assert!(receiver.bitmap().missing().next().is_none());
