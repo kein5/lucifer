@@ -181,6 +181,12 @@ fn remote_paths_require_nonempty_components_without_dot_traversal() {
 }
 
 #[test]
+fn numeric_prefixes_are_not_local_drives() {
+    check(&["push", "7:/secret", "lab:file"], 2);
+    check(&["pull", "lab:file", "7:/secret"], 2);
+}
+
+#[test]
 fn remote_names_reject_alternate_stream_syntax() {
     for remote in ["lab:secret:stream", "lab:dir/secret::$DATA"] {
         check(&["push", "local", remote], 2);
