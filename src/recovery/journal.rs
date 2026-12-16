@@ -159,6 +159,20 @@ mod tests {
     }
 
     #[test]
+    fn torn_header_count_must_fit_the_remaining_chunks() {
+        let first = encode(layout(), 1, &[0]).unwrap();
+        let next = encode(layout(), 2, &[1, 2]).unwrap();
+        let bytes = [first.as_slice(), &next[..HEADER]].concat();
+        let three = Layout::new(3 * 4_194_304).unwrap();
+        let two = Layout::new(2 * 4_194_304).unwrap();
+        assert_eq!(replay(three, 0, &bytes).unwrap().valid_bytes, RECORD);
+        assert_eq!(
+            replay(two, 0, &bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn no_corrupted_record_can_be_mistaken_for_a_torn_tail() {
         let original = encode(layout(), 1, &[3]).unwrap();
         for i in 0..RECORD {
