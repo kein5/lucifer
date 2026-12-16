@@ -3,13 +3,36 @@ use std::io::{Read, Seek};
 
 use super::readback;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Push,
+    Pull,
+}
+
+/// Stable fields from the authenticated request or private receiver record.
+/// Supply validated, canonical identities and names. Transport and attempt
+/// nonce belong to the current connection and never enter this comparison.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Binding<'a> {
+    pub job: u128,
+    pub initiator: &'a [u8],
+    pub agent: &'a [u8],
+    pub direction: Direction,
+    pub source: &'a [u8],
+    pub parent: &'a [u8],
+    pub final_name: &'a str,
+    pub manifest_id: Digest,
+    pub expected: Option<Digest>,
+    pub no_replace: bool,
+}
+
 /// Intent and unexpired receipts carry the staged file identity and file digest.
-#[derive(Clone, Copy, Debug)]
-pub enum Record<I> {
+#[derive(Clone, Copy)]
+pub enum Record<'a, I> {
     Missing,
     Expired,
-    Intent(I, Digest),
-    Receipt(I, Digest),
+    Intent(I, Digest, &'a Binding<'a>),
+    Receipt(I, Digest, &'a Binding<'a>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,18 +51,23 @@ pub enum Action {
 /// the job binding. Pass None only for a confirmed absent name. Propagate lookup
 /// failures before calling this function. Preserve both names on every error.
 pub fn reconcile<I: Eq>(
-    record: Record<I>,
+    record: Record<'_, I>,
     stage: Option<I>,
     destination: Option<(I, &mut (impl Read + Seek))>,
     manifest: &Manifest<'_>,
-    expected: Option<&Digest>,
+    request: &Binding<'_>,
 ) -> Result<Action, readback::Error> {
-    let (identity, digest, completed) = match record {
+    let expected = request.expected.as_ref();
+    let (identity, digest, completed, saved) = match record {
         Record::Missing | Record::Expired => return Ok(Action::Unknown),
-        Record::Intent(id, digest) => (id, digest, false),
-        Record::Receipt(id, digest) => (id, digest, true),
+        Record::Intent(id, digest, saved) => (id, digest, false, saved),
+        Record::Receipt(id, digest, saved) => (id, digest, true, saved),
     };
-    if &digest != manifest.file_digest() {
+    if saved != request
+        || !request.no_replace
+        || request.manifest_id != manifest.id()
+        || &digest != manifest.file_digest()
+    {
         return Ok(Action::Conflict);
     }
     if expected.is_some_and(|value| value != &digest) {
@@ -70,18 +98,145 @@ mod tests {
         plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap()
     }
 
+    fn binding(manifest: &Manifest<'_>) -> Binding<'static> {
+        Binding {
+            job: 7,
+            initiator: b"alice",
+            agent: b"host",
+            direction: Direction::Push,
+            source: b"source",
+            parent: b"parent",
+            final_name: "result",
+            manifest_id: manifest.id(),
+            expected: None,
+            no_replace: true,
+        }
+    }
+
+    #[test]
+    fn matching_bytes_cannot_authorize_a_different_job_or_binding() {
+        let bytes = fixture();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let saved = binding(&manifest);
+        for request in [
+            Binding { job: 8, ..saved },
+            Binding {
+                initiator: b"bob",
+                ..saved
+            },
+            Binding {
+                agent: b"other",
+                ..saved
+            },
+            Binding {
+                direction: Direction::Pull,
+                ..saved
+            },
+            Binding {
+                source: b"other",
+                ..saved
+            },
+            Binding {
+                parent: b"other",
+                ..saved
+            },
+            Binding {
+                final_name: "other",
+                ..saved
+            },
+            Binding {
+                manifest_id: [0; 32],
+                ..saved
+            },
+            Binding {
+                expected: Some(*manifest.file_digest()),
+                ..saved
+            },
+            Binding {
+                no_replace: false,
+                ..saved
+            },
+        ] {
+            let mut file = Cursor::new(*b"abc");
+            let receipt = Record::Receipt(4, *manifest.file_digest(), &saved);
+            assert_eq!(
+                reconcile(receipt, None, Some((4, &mut file)), &manifest, &request).unwrap(),
+                Action::Conflict
+            );
+            assert_eq!(file.position(), 0);
+            let intent = Record::Intent(4, *manifest.file_digest(), &saved);
+            assert_eq!(
+                reconcile(
+                    intent,
+                    Some(4),
+                    None::<(i32, &mut Cursor<Vec<u8>>)>,
+                    &manifest,
+                    &request
+                )
+                .unwrap(),
+                Action::Conflict
+            );
+        }
+    }
+
+    #[test]
+    fn matching_records_still_require_the_actual_manifest_and_no_replace() {
+        let bytes = fixture();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let valid = binding(&manifest);
+        for invalid in [
+            Binding {
+                manifest_id: [0; 32],
+                ..valid
+            },
+            Binding {
+                no_replace: false,
+                ..valid
+            },
+        ] {
+            let intent = Record::Intent(4, *manifest.file_digest(), &invalid);
+            assert_eq!(
+                reconcile(
+                    intent,
+                    Some(4),
+                    None::<(i32, &mut Cursor<Vec<u8>>)>,
+                    &manifest,
+                    &invalid
+                )
+                .unwrap(),
+                Action::Conflict
+            );
+        }
+    }
+
     #[test]
     fn conflicting_expectation_blocks_even_a_matching_stage() {
         let bytes = fixture();
         let manifest = Manifest::parse(&bytes, None).unwrap();
-        let intent = Record::Intent(4, *manifest.file_digest());
+        let saved = Binding {
+            expected: Some([0; 32]),
+            ..binding(&manifest)
+        };
+        let mut file = Cursor::new(*b"abc");
+        file.set_position(1);
+        for record in [
+            Record::Intent(4, *manifest.file_digest(), &saved),
+            Record::Receipt(4, *manifest.file_digest(), &saved),
+        ] {
+            assert!(matches!(
+                reconcile(record, None, Some((4, &mut file)), &manifest, &saved),
+                Err(readback::Error::Expectation)
+            ));
+            assert_eq!(file.position(), 1);
+        }
+        let intent = Record::Intent(4, *manifest.file_digest(), &saved);
         assert!(matches!(
             reconcile(
                 intent,
                 Some(4),
                 None::<(i32, &mut Cursor<Vec<u8>>)>,
                 &manifest,
-                Some(&[0; 32])
+                &saved
             ),
             Err(readback::Error::Expectation)
         ));
@@ -91,18 +246,29 @@ mod tests {
     fn preserve_ambiguous_names_and_expired_evidence() {
         let bytes = fixture();
         let manifest = Manifest::parse(&bytes, None).unwrap();
-        let intent = Record::Intent(4, *manifest.file_digest());
+        let saved = binding(&manifest);
+        let intent = Record::Intent(4, *manifest.file_digest(), &saved);
         for (record, stage, name, expected) in [
             (intent, Some(4), Some(4), Action::Conflict),
             (intent, None, None, Action::Unknown),
             (intent, Some(5), None, Action::Conflict),
             (intent, None, Some(5), Action::Conflict),
-            (Record::Intent(4, [0; 32]), Some(4), None, Action::Conflict),
-            (Record::Receipt(4, [0; 32]), None, Some(4), Action::Conflict),
+            (
+                Record::Intent(4, [0; 32], &saved),
+                Some(4),
+                None,
+                Action::Conflict,
+            ),
+            (
+                Record::Receipt(4, [0; 32], &saved),
+                None,
+                Some(4),
+                Action::Conflict,
+            ),
             (Record::Missing, None, Some(4), Action::Unknown),
             (Record::Expired, None, Some(4), Action::Unknown),
             (
-                Record::Receipt(4, *manifest.file_digest()),
+                Record::Receipt(4, *manifest.file_digest(), &saved),
                 Some(4),
                 None,
                 Action::Conflict,
@@ -115,7 +281,7 @@ mod tests {
                 stage,
                 name.map(|id| (id, &mut file)),
                 &manifest,
-                None,
+                &saved,
             )
             .unwrap();
             assert_eq!(action, expected);
@@ -127,34 +293,38 @@ mod tests {
     fn lost_reply_requires_fresh_readback_and_never_republishes() {
         let bytes = fixture();
         let manifest = Manifest::parse(&bytes, None).unwrap();
+        let saved = Binding {
+            expected: Some(*manifest.file_digest()),
+            ..binding(&manifest)
+        };
+        // Reauthentication on a different route supplies a fresh attempt.
+        let attempt = crate::recovery::checkpoint::batch::Attempt {
+            job: saved.job,
+            nonce: 42,
+        };
+        let retry = Binding {
+            job: attempt.job,
+            expected: saved.expected,
+            ..binding(&manifest)
+        };
         for (record, expected) in [
             (
-                Record::Intent(4, *manifest.file_digest()),
+                Record::Intent(4, *manifest.file_digest(), &saved),
                 Action::FinishSync,
             ),
             (
-                Record::Receipt(4, *manifest.file_digest()),
+                Record::Receipt(4, *manifest.file_digest(), &saved),
                 Action::Completed,
             ),
         ] {
             let mut file = Cursor::new(*b"abc");
             assert_eq!(
-                reconcile(record, None, Some((4, &mut file)), &manifest, None).unwrap(),
+                reconcile(record, None, Some((4, &mut file)), &manifest, &retry).unwrap(),
                 expected
             );
-            assert!(matches!(
-                reconcile(
-                    record,
-                    None,
-                    Some((4, &mut file)),
-                    &manifest,
-                    Some(&[0; 32])
-                ),
-                Err(readback::Error::Expectation)
-            ));
             file.get_mut()[1] ^= 1;
             assert!(matches!(
-                reconcile(record, None, Some((4, &mut file)), &manifest, None),
+                reconcile(record, None, Some((4, &mut file)), &manifest, &retry),
                 Err(readback::Error::Digest)
             ));
         }
