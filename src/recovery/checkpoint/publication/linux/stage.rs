@@ -129,7 +129,7 @@ impl<J: Journal> LinuxStore<J> {
         let destination = destination_name(destination)?;
         let namespace = super::namespace::open(&parent)?;
         let lock = super::namespace::lock(&namespace, &destination)?;
-        let entry = component(&format!("job-{job:032x}"))?;
+        let entry = super::journal_name(job)?;
         // Avoid an orphan stage on ordinary retries. Exclusive creation below
         // still handles a concurrent claim under another destination lock.
         match crate::linux::lookup(&namespace, &entry, libc::O_PATH | libc::O_NOFOLLOW) {
