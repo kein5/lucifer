@@ -90,10 +90,13 @@ mod tests {
                 Err(Error::SourceChanged)
             ));
         }
-        assert!(matches!(
-            plan(&mut &b"x"[..], Layout::new(1).unwrap(), Some(&[0; 32])),
-            Err(Error::ExpectationMismatch)
-        ));
+        for mut input in [b"".as_slice(), b"x"] {
+            let layout = Layout::new(input.len() as u64).unwrap();
+            assert!(matches!(
+                plan(&mut input, layout, Some(&[0; 32])),
+                Err(Error::ExpectationMismatch)
+            ));
+        }
     }
 
     #[test]
