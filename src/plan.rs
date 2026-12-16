@@ -99,13 +99,13 @@ mod tests {
     #[test]
     fn interrupted_eof_probe_retries_before_accepting_the_plan() {
         struct Probe {
-            calls: usize,
+            interrupts_left: usize,
             suffix: &'static [u8],
         }
         impl Read for Probe {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.calls += 1;
-                if self.calls == 1 {
+                if self.interrupts_left > 0 {
+                    self.interrupts_left -= 1;
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 self.suffix.read(buf)
@@ -117,13 +117,17 @@ mod tests {
             let mut uninterrupted = data;
             let expected = plan(&mut uninterrupted, layout, None).unwrap();
             for suffix in [b"".as_slice(), b"x"] {
-                let mut probe = Probe { calls: 0, suffix };
-                let result = plan(&mut data.chain(&mut probe), layout, None);
-                assert_eq!(probe.calls, 2);
-                if suffix.is_empty() {
-                    assert_eq!(result.unwrap(), expected);
-                } else {
-                    assert!(matches!(result, Err(Error::SourceChanged)));
+                for interrupts_left in [1, 2] {
+                    let probe = Probe {
+                        interrupts_left,
+                        suffix,
+                    };
+                    let result = plan(&mut data.chain(probe), layout, None);
+                    if suffix.is_empty() {
+                        assert_eq!(result.unwrap(), expected);
+                    } else {
+                        assert!(matches!(result, Err(Error::SourceChanged)));
+                    }
                 }
             }
         }
