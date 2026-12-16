@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn encode_rejects_missing_and_extra_digests() {
-        for (size, count) in [(0, 1), (1, 0), (4_194_304, 2), (4_194_305, 1)] {
+        for (size, count) in [(0, 1), (1, 0), (4_194_304, 2), (4_194_305, 1), (1 << 38, 0)] {
             let layout = Layout::new(size).unwrap();
             assert_eq!(
                 encode(layout, &[1; 32], &vec![[2; 32]; count]),
