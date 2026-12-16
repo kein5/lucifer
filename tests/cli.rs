@@ -204,6 +204,7 @@ fn remote_paths_require_nonempty_components_without_dot_traversal() {
         r"lab:dir\../secret",
         r"lab:dir/..\secret",
         r"lab:dir/\secret",
+        r"lab:dir\/secret",
     ] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
