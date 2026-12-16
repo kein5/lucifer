@@ -154,6 +154,14 @@ fn usage_errors() {
 }
 
 #[test]
+fn remote_paths_reject_absolute_windows_drive_paths() {
+    for remote in ["lab:C:/secret", r"lab:C:\secret"] {
+        check(&["push", "local", remote], 2);
+        check(&["pull", remote, "local"], 2);
+    }
+}
+
+#[test]
 fn remote_paths_require_nonempty_components_without_dot_traversal() {
     for remote in [
         "lab:/secret",
