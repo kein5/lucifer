@@ -767,6 +767,7 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let create = |name: &'static str| {
             create_small(File::open(&dir).unwrap(), name, |_, _, file| {
+                assert_blocked(&dir, name);
                 Log::recorded(file)
             })
         };
