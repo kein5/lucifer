@@ -2570,6 +2570,14 @@ mod tests {
     }
 
     #[test]
+    fn restart_after_tail_ack_rejects_another_jobs_stage_name() -> io::Result<()> {
+        check_tail_restart(
+            "restart_after_tail_ack_rejects_another_jobs_stage_name",
+            TailRestart::RedirectedStage,
+        )
+    }
+
+    #[test]
     fn restart_after_tail_ack_rejects_invalid_utf8_in_the_stage_name() -> io::Result<()> {
         check_tail_restart(
             "restart_after_tail_ack_rejects_invalid_utf8_in_the_stage_name",
@@ -2625,6 +2633,7 @@ mod tests {
         OtherJob,
         BusyDestination,
         InvalidStageUtf8,
+        RedirectedStage,
         TruncatedRecord,
         MissingJournal,
         PermissiveStage,
@@ -2661,6 +2670,7 @@ mod tests {
                 | TailRestart::LinkedStage
                 | TailRestart::PermissiveStage
                 | TailRestart::InvalidStageUtf8
+                | TailRestart::RedirectedStage
                 | TailRestart::TruncatedRecord
                 | TailRestart::MissingJournal
         );
@@ -2774,7 +2784,9 @@ mod tests {
         };
         let other_parent = dir.join("other-parent");
         let independent = match state {
-            TailRestart::IndependentDestination => Some((&dir, "sibling")),
+            TailRestart::IndependentDestination | TailRestart::RedirectedStage => {
+                Some((&dir, "sibling"))
+            }
             TailRestart::IndependentParent => {
                 fs::DirBuilder::new().mode(0o700).create(&other_parent)?;
                 Some((&other_parent, saved.final_name))
@@ -2840,6 +2852,7 @@ mod tests {
             state,
             TailRestart::MissingJournal
                 | TailRestart::InvalidStageUtf8
+                | TailRestart::RedirectedStage
                 | TailRestart::TruncatedRecord
         ) {
             let entry = dir
@@ -2886,6 +2899,18 @@ mod tests {
                     }
                     assert!(StageIdentity::from(&fs::symlink_metadata(&sibling)?) == sibling_id);
                     assert_eq!(fs::read(&sibling)?, b"other");
+                } else if matches!(state, TailRestart::RedirectedStage) {
+                    let (stage, other_record, journal) = other_files.as_ref().unwrap();
+                    let other_id = StageIdentity::from(&fs::symlink_metadata(stage)?);
+                    assert!(other_id != stage_id);
+                    // Keep the acknowledged stage's identity but use the live sibling's name.
+                    let mut redirected = record.clone();
+                    redirected[identity_len..].copy_from_slice(&other_record[identity_len..]);
+                    reject(&redirected, io::ErrorKind::InvalidData)?;
+                    assert!(StageIdentity::from(&fs::symlink_metadata(stage)?) == other_id);
+                    assert_eq!(fs::read(stage)?, b"other");
+                    assert_eq!(fs::read(journal)?, *other_record);
+                    assert_entry_absent(&dir.join("sibling"));
                 } else {
                     let mut damaged = record.clone();
                     damaged[identity_len] = 0xff;
@@ -2979,6 +3004,7 @@ mod tests {
             | TailRestart::LinkedStage
             | TailRestart::PermissiveStage
             | TailRestart::InvalidStageUtf8
+            | TailRestart::RedirectedStage
             | TailRestart::TruncatedRecord
             | TailRestart::MissingJournal => (&[0, 1], &[]),
             TailRestart::AcknowledgedWithDamagedFirst => (&[1], &[0]),
