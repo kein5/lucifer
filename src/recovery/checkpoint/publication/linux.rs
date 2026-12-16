@@ -331,7 +331,8 @@ impl<J: Journal> PublicationStore for LinuxStore<J> {
         self.parent.sync_all()
     }
     fn sync_receipt(&mut self) -> io::Result<()> {
-        // The partial name is gone after rename. The locked journal must remain.
+        // After rename the final name must still refer to the verified stage.
+        check_named_private(&self.parent, &self.destination, &self.stage)?;
         self.check_locked_journal()?;
         self.journal.sync_receipt()
     }
@@ -403,7 +404,7 @@ mod tests {
         fn sync_intent(&mut self, stage: &File, digest: Digest) -> io::Result<()> {
             self.intent = Some((StageIdentity::from(&stage.metadata()?), digest));
             if let Some(entry) = self.replace_on_intent.take() {
-                replace_journal(&entry)?;
+                replace_with_copy(&entry)?;
             }
             Ok(())
         }
@@ -1576,7 +1577,7 @@ mod tests {
         assert!(swapped);
     }
 
-    fn replace_journal(entry: &std::path::Path) -> io::Result<()> {
+    fn replace_with_copy(entry: &std::path::Path) -> io::Result<()> {
         let original = entry.with_extension("original");
         fs::rename(entry, &original)?;
         fs::copy(original, entry)?;
@@ -1585,8 +1586,18 @@ mod tests {
 
     #[test]
     fn journal_replaced_after_rename_blocks_receipt_and_preserves_publication() -> io::Result<()> {
+        receipt_after_replacement("journal")
+    }
+
+    #[test]
+    fn destination_replaced_after_rename_blocks_receipt_and_preserves_both_files() -> io::Result<()>
+    {
+        receipt_after_replacement("destination")
+    }
+
+    fn receipt_after_replacement(case: &str) -> io::Result<()> {
         let dir =
-            std::env::temp_dir().join(format!("lucifer-receipt-journal-{}", std::process::id()));
+            std::env::temp_dir().join(format!("lucifer-receipt-{case}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let mut store = synced_fixture(&dir)?;
         store.stage().write_all(b"more")?;
@@ -1596,7 +1607,7 @@ mod tests {
         let destination = dir.join("final");
         let identity = store.journal.stage_identity()?;
 
-        // Substitute the journal after parent sync and before receipt sync.
+        // Substitute a file after parent sync and before receipt sync.
         let digest = *blake3::hash(b"partmore").as_bytes();
         store.sync_intent(digest)?;
         store
@@ -1604,22 +1615,31 @@ mod tests {
             .unwrap();
         store.sync_publication()?;
         let record = fs::read(&entry)?;
-        let original = store.entry.file.metadata()?.ino();
-        replace_journal(&entry)?;
-        let replacement = fs::metadata(&entry)?.ino();
-        assert_ne!(original, replacement);
+        let journal_inode = store.entry.file.metadata()?.ino();
+        let target = if case == "destination" {
+            &destination
+        } else {
+            &entry
+        };
+        replace_with_copy(target)?;
+        let original = target.with_extension("original");
+        let replacement = fs::metadata(target)?.ino();
+        assert_ne!(replacement, fs::metadata(&original)?.ino());
         let result = store.sync_receipt();
 
         assert!(store.journal.intent == Some((identity, digest)));
-        assert_eq!(
-            fs::metadata(entry.with_extension("original"))?.ino(),
-            original
-        );
-        assert_eq!(fs::metadata(&entry)?.ino(), replacement);
         assert!(!partial.try_exists()?);
-        assert!(StageIdentity::from(&fs::metadata(&destination)?) == identity);
+        assert_eq!(fs::metadata(target)?.ino(), replacement);
+        let (published, journal) = if case == "destination" {
+            assert_eq!(fs::read(&original)?, b"partmore");
+            (&original, &entry)
+        } else {
+            assert_eq!(fs::read(&original)?, record);
+            (&destination, &original)
+        };
+        assert!(StageIdentity::from(&fs::metadata(published)?) == identity);
+        assert_eq!(fs::metadata(journal)?.ino(), journal_inode);
         assert_eq!(fs::read(destination)?, b"partmore");
-        assert_eq!(fs::read(entry.with_extension("original"))?, record);
         assert_eq!(fs::read(entry)?, record);
         fs::remove_dir_all(dir)?;
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
@@ -1657,7 +1677,7 @@ mod tests {
         if during_intent {
             store.journal.replace_on_intent = Some(entry.clone());
         } else {
-            replace_journal(&entry)?;
+            replace_with_copy(&entry)?;
         }
         let mut receiver = Coordinator::new(store, map, 1, 9);
         let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
