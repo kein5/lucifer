@@ -40,6 +40,7 @@ mod tests {
     #[test]
     fn chunks_cover_the_file_once() {
         let chunk = 4_194_304;
+        let limit = 1_099_511_627_776;
         for (size, count) in [
             (0, 0),
             (1, 1),
@@ -47,7 +48,10 @@ mod tests {
             (chunk, 1),
             (chunk + 1, 2),
             (2 * chunk, 2),
-            (1_099_511_627_776, 262_144),
+            (limit - chunk, 262_143),
+            (limit - chunk + 1, 262_144),
+            (limit - 1, 262_144),
+            (limit, 262_144),
         ] {
             let layout = Layout::new(size).unwrap();
             assert_eq!(layout.size(), size);
