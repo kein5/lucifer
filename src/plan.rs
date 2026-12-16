@@ -143,18 +143,25 @@ mod tests {
                 Err(self.0.into())
             }
         }
+        let empty = Layout::new(0).unwrap();
         for kind in [
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::UnexpectedEof,
         ] {
             // Fail before the first byte, mid-chunk, or during the EOF probe.
-            for prefix in [b"".as_slice(), b"a", b"abc"] {
+            for (layout, prefix) in [
+                (empty, b"".as_slice()),
+                (layout, b""),
+                (layout, b"a"),
+                (layout, b"abc"),
+            ] {
                 let mut input = prefix.chain(Failure(kind));
                 let result = plan(&mut input, layout, None);
                 assert!(
                     matches!(result, Err(Error::Io(e)) if e.kind() == kind),
-                    "{kind:?} after {} bytes",
-                    prefix.len()
+                    "{kind:?} after {} of {} bytes",
+                    prefix.len(),
+                    layout.size()
                 );
             }
         }
