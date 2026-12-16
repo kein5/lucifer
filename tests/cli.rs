@@ -146,6 +146,7 @@ fn usage_errors() {
         &["push", "lab:a", "b"],
         &["pull", "a", "lab:b"],
         &["push", "a", "b"],
+        &["push", "lab:a", "lab:b"],
         &["pull", "lab:a", "lab:b"],
         &["push", "", "lab:b"],
         &["push", "a", "lab:"],
