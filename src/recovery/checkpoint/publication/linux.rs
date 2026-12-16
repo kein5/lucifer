@@ -1533,7 +1533,7 @@ mod tests {
         assert!(receiver.bitmap().missing().eq([0]));
         assert!(receiver.store.journal.appended.is_none());
         assert_eq!(fs::read(partial)?, b"partmore");
-        assert!(!dir.join("final").try_exists()?);
+        assert_entry_absent(&dir.join("final"));
 
         let mut batch = receiver.batch(&manifest).unwrap();
         let request = batch.request(attempt, 0).unwrap();
@@ -1593,7 +1593,7 @@ mod tests {
                 matches!(result, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
             );
             assert!(correction.get().is_none());
-            assert!(!dir.join("final").try_exists()?);
+            assert_entry_absent(&dir.join("final"));
             assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
             assert_eq!(fs::read(&partial)?, b"part");
             assert_eq!(fs::read(&entry)?, record);
