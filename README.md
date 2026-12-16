@@ -66,5 +66,4 @@ Use Conventional Commits. CI checks the PR range with Cocogitto.
 
 ## License
 
-Lucifer uses Apache-2.0. The vendored pstack skills retain their MIT license
-in `docs/pstack-LICENSE`.
+Lucifer uses Apache-2.0. The [external pstack skills](docs/agent-tools.md) use the [MIT license](docs/pstack-LICENSE).
