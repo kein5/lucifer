@@ -4,13 +4,10 @@ mod quota;
 mod stage;
 
 use super::{CheckpointStore, Digest, File, PublicationStore, RenameError, io};
-use crate::recovery::checkpoint::batch::StageStore;
+use crate::{linux::lookup, recovery::checkpoint::batch::StageStore};
 use std::{
     ffi::CString,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
-    },
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
 };
 
 /// Durable journal for one locked job. Intent includes the open stage identity.
@@ -40,7 +37,8 @@ fn component(name: &str) -> io::Result<CString> {
 
 impl<J> LinuxStore<J> {
     /// Requires a validated local filesystem and exclusive control of the
-    /// private parent through receipt sync. Both names are single components.
+    /// private parent through receipt sync. The caller must also match the
+    /// stage identity to the authenticated job's journal before recovery.
     pub fn new(
         parent: File,
         stage: File,
@@ -51,41 +49,27 @@ impl<J> LinuxStore<J> {
         if partial == destination || !parent.metadata()?.is_dir() || !stage.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let partial = component(partial)?;
+        let partial = stage::partial_name(partial)?;
         let destination = stage::destination_name(destination)?;
         let namespace = namespace::open(&parent)?;
         let lock = namespace::lock(&namespace, &destination)?;
-        Ok(Self {
+        let store = Self {
             parent,
             stage,
             partial,
             destination,
             journal,
             _lock: lock,
-        })
+        };
+        store.check_stage()?;
+        Ok(store)
     }
 
     fn check_stage(&self) -> io::Result<()> {
-        // SAFETY: the parent and NUL-terminated name outlive openat. O_PATH
-        // with O_NOFOLLOW lets us inspect a substituted link without following it.
-        let fd = unsafe {
-            libc::openat(
-                self.parent.as_raw_fd(),
-                self.partial.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: openat returned a new owned descriptor.
-        let named = unsafe { File::from_raw_fd(fd) }.metadata()?;
+        let named = lookup(&self.parent, &self.partial, libc::O_PATH)?.metadata()?;
         let verified = self.stage.metadata()?;
-        if !named.is_file()
-            || named.nlink() != 1
-            || named.dev() != verified.dev()
-            || named.ino() != verified.ino()
-        {
+        stage::validate_private(&verified)?;
+        if named.dev() != verified.dev() || named.ino() != verified.ino() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
@@ -161,7 +145,11 @@ mod tests {
             revalidate,
         },
     };
-    use std::{fs, io::Write, os::unix::fs::symlink};
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    };
 
     #[derive(Default)]
     struct Log {
@@ -198,23 +186,74 @@ mod tests {
         }
     }
 
+    const PARTIAL: &str = ".lucifer-partial-0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn resume_rejects_unsafe_or_substituted_stages_without_repairs() {
+        let dir = std::env::temp_dir().join(format!("lucifer-resume-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join(PARTIAL);
+        let other = dir.join("other");
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"keep").unwrap();
+        let resume = |name| {
+            LinuxStore::new(
+                File::open(&dir).unwrap(),
+                file.try_clone().unwrap(),
+                name,
+                "final",
+                (),
+            )
+        };
+        file.set_permissions(fs::Permissions::from_mode(0o640))
+            .unwrap();
+        let permissive = resume(PARTIAL).is_err();
+        assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o640);
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        let linked = resume(PARTIAL).is_err();
+        assert_eq!(file.metadata().unwrap().nlink(), 2);
+        fs::remove_file(&other).unwrap();
+        drop(resume(PARTIAL).unwrap());
+        fs::rename(&path, &other).unwrap();
+        let unknown = resume("other").is_err();
+        symlink("other", &path).unwrap();
+        let redirected = resume(PARTIAL).is_err();
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let swapped = resume(PARTIAL).is_err();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert!(!dir.join("final").exists());
+        fs::remove_dir_all(dir).unwrap();
+        assert!(permissive);
+        assert!(linked);
+        assert!(unknown);
+        assert!(redirected);
+        assert!(swapped);
+    }
+
     #[test]
     fn publish_only_the_verified_inode_and_preserve_conflicts() {
         let dir = std::env::temp_dir().join(format!("lucifer-publish-{}", std::process::id()));
-        use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let stage = dir.join("partial");
+        let stage = dir.join(PARTIAL);
         let dest = dir.join("final");
         let encoded = plan(&mut &b"new"[..], Layout::new(3).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         for case in ["existing", "link", "swapped", "sync_error", "absent"] {
             let mut file = File::create_new(&stage).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
             file.write_all(b"new").unwrap();
             let inode = file.metadata().unwrap().ino();
             let map = revalidate(&manifest, &mut file, &[0], |_| Ok(())).unwrap();
             let parent = File::open(&dir).unwrap();
             let mut store =
-                LinuxStore::new(parent, file, "partial", "final", Log::default()).unwrap();
+                LinuxStore::new(parent, file, PARTIAL, "final", Log::default()).unwrap();
             if case == "sync_error" {
                 // Inject the sync failure after namespace setup. O_PATH permits rename.
                 use std::os::unix::fs::OpenOptionsExt;
