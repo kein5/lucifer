@@ -192,6 +192,21 @@ mod tests {
     }
 
     #[test]
+    fn reusing_request_number_65536_for_another_chunk_is_stale() {
+        let data = vec![3; CHUNK_SIZE as usize + 1];
+        let bytes = fixture(&data);
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let mut source = Cursor::new(&data);
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+
+        assert_eq!(sender.serve(request(65_536, 1)).unwrap(), &[3]);
+        assert!(matches!(
+            sender.serve(request(65_536, 0)),
+            Err(Error::StaleRequest)
+        ));
+    }
+
+    #[test]
     fn served_indices_remain_distinct_across_bitmap_bytes() {
         let chunk = CHUNK_SIZE as usize;
         let mut data = vec![0; 8 * chunk + 1];
