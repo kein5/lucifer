@@ -147,7 +147,6 @@ impl<J: ReplayJournal> LinuxStore<J> {
                 .map_err(RecoveryError::Binding)?;
             Ok::<_, RecoveryError>(journal)
         })?;
-        require_absent(&store.parent, &store.destination)?;
         // Rewriting missing chunks cannot remove a suffix outside the layout.
         if store.stage.metadata()?.len() > manifest.layout().size() {
             return Err(RecoveryError::Io(io::ErrorKind::InvalidData.into()));
@@ -255,6 +254,8 @@ impl<J: Journal> LinuxStore<J> {
             lock,
         };
         store.check_locked_files()?;
+        // Reject conflicts after journal initialization or replay, before accepting writes.
+        require_absent(&store.parent, &store.destination)?;
         Ok(store)
     }
 
