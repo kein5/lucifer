@@ -1,0 +1,162 @@
+use crate::{layout::CHUNK_SIZE, manifest::Manifest};
+use std::io::{self, Read, Seek, SeekFrom};
+
+/// Revalidated ranges for one receiver attempt.
+#[derive(Debug)]
+pub struct Bitmap {
+    count: u32,
+    bits: Vec<u8>,
+}
+
+impl Bitmap {
+    fn new(count: u32) -> Self {
+        Self {
+            count,
+            bits: vec![0; count.div_ceil(8) as usize],
+        }
+    }
+
+    fn has(&self, index: u32) -> bool {
+        self.bits[(index / 8) as usize] & (1 << (index % 8)) != 0
+    }
+
+    fn set(&mut self, index: u32, present: bool) {
+        let byte = &mut self.bits[(index / 8) as usize];
+        let mask = 1 << (index % 8);
+        if present {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+    }
+
+    pub fn missing(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.count).filter(|&index| !self.has(index))
+    }
+}
+
+/// Under the receiver lock, recheck the unique indices from durable journal
+/// replay against the authenticated manifest and identity-checked stage.
+/// The callback must persist and sync a corrected generation before returning.
+pub fn recover(
+    manifest: &Manifest<'_>,
+    stage: &mut (impl Read + Seek),
+    recorded: &[u32],
+    persist: impl FnOnce(&mut dyn Iterator<Item = u32>) -> io::Result<()>,
+) -> io::Result<Bitmap> {
+    let layout = manifest.layout();
+    let mut map = Bitmap::new(layout.count());
+    if recorded.len() > layout.count() as usize {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    for &index in recorded {
+        if index >= layout.count() || map.has(index) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        map.set(index, true);
+    }
+
+    if recorded.is_empty() {
+        persist(&mut std::iter::empty())?;
+        return Ok(map);
+    }
+    let mut buffer = vec![0; layout.size().min(u64::from(CHUNK_SIZE)) as usize];
+    for index in 0..layout.count() {
+        if !map.has(index) {
+            continue;
+        }
+        let range = layout.range(index).unwrap();
+        stage.seek(SeekFrom::Start(range.start))?;
+        let chunk = &mut buffer[..(range.end - range.start) as usize];
+        let intact = match stage.read_exact(chunk) {
+            Ok(()) => Some(blake3::hash(chunk).as_bytes()) == manifest.chunk_digest(index),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+            Err(e) => return Err(e),
+        };
+        map.set(index, intact);
+    }
+    persist(&mut (0..layout.count()).filter(|&index| map.has(index)))?;
+    Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{layout::Layout, plan::plan};
+    use std::io::Cursor;
+
+    fn fixture(mut bytes: &[u8]) -> Vec<u8> {
+        let layout = Layout::new(bytes.len() as u64).unwrap();
+        plan(&mut bytes, layout, None).unwrap()
+    }
+
+    #[test]
+    fn damage_and_unrecorded_writes_do_not_hide_later_good_ranges() {
+        let mut bytes = vec![7; 2 * CHUNK_SIZE as usize + 1];
+        let encoded = fixture(&bytes);
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        bytes[1] ^= 1;
+        let mut stage = Cursor::new(bytes.as_slice());
+        let mut saved = None;
+        let verified = recover(&manifest, &mut stage, &[0, 2], |good| {
+            saved = Some(good.collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved, Some(vec![2]));
+        assert_eq!(verified.missing().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(bytes[1], 6);
+    }
+
+    #[test]
+    fn a_short_range_is_missing_and_failed_sync_blocks_the_plan() {
+        let encoded = fixture(b"ab");
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut stage = Cursor::new(b"a");
+        let result = recover(&manifest, &mut stage, &[0], |good| {
+            assert_eq!(good.next(), None);
+            Err(io::ErrorKind::StorageFull.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn no_recorded_progress_leaves_the_stage_unread() {
+        for data in [b"".as_slice(), b"abc"] {
+            let encoded = fixture(data);
+            let manifest = Manifest::parse(&encoded, None).unwrap();
+            let mut stage = Cursor::new(data);
+            let map = recover(&manifest, &mut stage, &[], |good| {
+                assert_eq!(good.next(), None);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(stage.position(), 0);
+            assert!(map.missing().eq(0..manifest.layout().count()));
+        }
+    }
+
+    #[test]
+    fn invalid_evidence_is_rejected_before_persisting() {
+        let encoded =
+            crate::manifest::encode(Layout::new(4_194_305).unwrap(), &[0; 32], &[[0; 32]; 2])
+                .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        for indices in [&[0, 0][..], &[2], &[u32::MAX]] {
+            let result = recover(&manifest, &mut Cursor::new(b"a"), indices, |_| panic!());
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn bitmap_uses_one_bit_per_chunk_and_ignores_padding() {
+        for (count, len) in [(0, 0), (9, 2), (12_800, 1600), (262_144, 32768)] {
+            let mut map = Bitmap::new(count);
+            assert_eq!(map.bits.len(), len);
+            for index in (0..count).step_by(2) {
+                map.set(index, true);
+            }
+            assert!(map.missing().eq((1..count).step_by(2)));
+        }
+    }
+}
