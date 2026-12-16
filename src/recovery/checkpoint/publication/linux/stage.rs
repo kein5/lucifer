@@ -874,10 +874,12 @@ mod tests {
             check_work(&saved)
         };
         check_missing(io::ErrorKind::NotFound)?;
-        let holder = create_locked(&dir, "final")?;
-        check_missing(io::ErrorKind::WouldBlock)?;
-        drop(holder);
-        check_missing(io::ErrorKind::NotFound)?;
+        for destination in ["final", "FINAL"] {
+            let holder = create_locked(&dir, destination)?;
+            check_missing(io::ErrorKind::WouldBlock)?;
+            drop(holder);
+            check_missing(io::ErrorKind::NotFound)?;
+        }
 
         let independent = create_locked(&dir, "other")?;
         check_missing(io::ErrorKind::NotFound)?;
