@@ -62,6 +62,24 @@ mod tests {
     use crate::manifest::Manifest;
 
     #[test]
+    fn reject_a_mismatch_in_any_file_digest_byte() {
+        let input = b"abc";
+        let layout = Layout::new(3).unwrap();
+        let digest = blake3::hash(input);
+        for index in 0..32 {
+            let mut expected = *digest.as_bytes();
+            expected[index] ^= 1;
+            assert!(
+                matches!(
+                    plan(&mut input.as_slice(), layout, Some(&expected)),
+                    Err(Error::ExpectationMismatch)
+                ),
+                "byte {index}"
+            );
+        }
+    }
+
+    #[test]
     fn reject_first_chunk_digest_as_file_digest() {
         let chunk = CHUNK_SIZE as usize;
         let data = vec![7; chunk + 1];
