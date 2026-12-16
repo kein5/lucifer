@@ -1616,6 +1616,15 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_saved_digest_blocks_recovery_but_allows_the_original_request() -> io::Result<()>
+    {
+        check_binding_change_on_retry("replaced-digest", |saved, retry| {
+            saved.expected = Some(*blake3::hash(b"partmore").as_bytes());
+            retry.expected = Some(*blake3::hash(b"partMORE").as_bytes());
+        })
+    }
+
+    #[test]
     fn reversing_direction_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
         use crate::recovery::reconcile::Direction;
 
