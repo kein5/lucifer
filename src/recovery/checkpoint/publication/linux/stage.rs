@@ -863,17 +863,20 @@ mod tests {
         check_work()?;
 
         // The child wrote only the stage name, without a complete journal binding.
-        let mut loaded = false;
-        let resumed = LinuxStore::<Log>::resume(File::open(&dir)?, "final", 7, |file| {
-            assert_blocked(&dir, "final");
-            assert_eq!(file.metadata()?.ino(), journal_inode);
-            assert_eq!(std::io::read_to_string(file)?, name);
-            loaded = true;
-            Err(io::Error::from(io::ErrorKind::InvalidData))
-        });
-        assert!(loaded);
-        assert!(matches!(resumed, Err(e) if e.kind() == io::ErrorKind::InvalidData));
-        check_work()?;
+        let assert_rejected = || -> io::Result<()> {
+            let mut loaded = false;
+            let resumed = LinuxStore::<Log>::resume(File::open(&dir)?, "final", 7, |file| {
+                assert_blocked(&dir, "final");
+                assert_eq!(file.metadata()?.ino(), journal_inode);
+                assert_eq!(std::io::read_to_string(file)?, name);
+                loaded = true;
+                Err(io::Error::from(io::ErrorKind::InvalidData))
+            });
+            assert!(loaded);
+            assert!(matches!(resumed, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            check_work()
+        };
+        assert_rejected()?;
 
         let retry = create_locked(&dir, "final")?;
         assert_ne!(retry.stage.metadata()?.ino(), stage_inode);
@@ -884,7 +887,7 @@ mod tests {
         check_work()?;
         assert_blocked(&dir, "final");
         drop(retry);
-        check_work()?;
+        assert_rejected()?;
         fs::remove_dir_all(dir)
     }
 
