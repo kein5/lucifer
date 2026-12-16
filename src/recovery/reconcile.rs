@@ -367,6 +367,12 @@ mod tests {
             (intent, Some(5), None, Action::Conflict),
             (intent, None, Some(5), Action::Conflict),
             (
+                Record::Receipt(4, *manifest.file_digest(), &saved),
+                None,
+                Some(5),
+                Action::Conflict,
+            ),
+            (
                 Record::Intent(4, [0; 32], &saved),
                 Some(4),
                 None,
