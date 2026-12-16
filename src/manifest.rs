@@ -173,6 +173,20 @@ mod tests {
     }
 
     #[test]
+    fn reject_a_mismatch_in_any_file_digest_byte() {
+        let bytes = fixture();
+        for index in 0..32 {
+            let mut expected = [7; 32];
+            expected[index] ^= 1;
+            assert_eq!(
+                Manifest::parse(&bytes, Some(&expected)).err(),
+                Some(Error::ExpectationMismatch),
+                "byte {index}"
+            );
+        }
+    }
+
+    #[test]
     fn empty_has_no_chunk_digest() {
         let mut bytes = fixture();
         bytes[2..10].fill(0);
