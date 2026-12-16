@@ -80,6 +80,16 @@ fn trailing_arguments_are_not_silently_discarded() {
 }
 
 #[test]
+fn remote_files_allow_spaces_and_at_signs_but_aliases_reject_them() {
+    for remote in ["user@lab:secret", "lab host:secret"] {
+        check(&["push", "local", remote], 2);
+        check(&["pull", remote, "local"], 2);
+    }
+    check(&["push", "local", "lab:secret @ home"], 8);
+    check(&["pull", "lab:secret @ home", "local"], 8);
+}
+
+#[test]
 fn usage_errors() {
     for args in [
         &[][..],
