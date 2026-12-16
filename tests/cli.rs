@@ -195,6 +195,7 @@ fn remote_names_reject_alternate_stream_syntax() {
         "lab:secret:stream",
         "lab:dir/secret::$DATA",
         "lab:dir:stream/secret",
+        r"lab:dir:stream\secret",
     ] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
