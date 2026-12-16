@@ -1,3 +1,5 @@
+mod stage;
+
 use super::{CheckpointStore, Digest, File, PublicationStore, RenameError, io};
 use crate::recovery::checkpoint::batch::StageStore;
 use std::{
