@@ -2738,6 +2738,7 @@ mod tests {
             std::process::exit(ACKED);
         };
 
+        let stage_id = StageIdentity::from(&fs::symlink_metadata(&partial)?);
         let status = Command::new(std::env::current_exe()?)
             .arg(case)
             .env(CHILD, &dir)
@@ -2747,6 +2748,7 @@ mod tests {
             Some(if acknowledged { ACKED } else { WRITTEN })
         );
         assert_entry_absent(&dir.join("final"));
+        assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id);
         assert_eq!(fs::read(&partial)?, bytes);
 
         if damaged_first {
@@ -2804,7 +2806,6 @@ mod tests {
                 .join(".lucifer")
                 .join(format!("job-{:032x}", attempt.job));
             let record = fs::read(&entry)?;
-            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             let holder = if matches!(state, TailRestart::CaseAlias) {
                 create_other(&dir, "FiNaL")?
             } else if matches!(state, TailRestart::OtherJob) {
@@ -2832,7 +2833,6 @@ mod tests {
         }
         if matches!(state, TailRestart::OccupiedDestination) {
             let destination = dir.join("final");
-            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             File::create_new(&destination)?.write_all(b"other")?;
             let destination_id = StageIdentity::from(&fs::metadata(&destination)?);
             assert!(matches!(
@@ -2859,7 +2859,6 @@ mod tests {
                 .join(".lucifer")
                 .join(format!("job-{:032x}", attempt.job));
             let record = fs::read(&entry)?;
-            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             if !matches!(state, TailRestart::MissingJournal) {
                 let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
                 let mut reject = |damaged: &[u8], expected| -> io::Result<()> {
@@ -2966,7 +2965,6 @@ mod tests {
             assert_eq!(fs::read(&partial)?, bytes);
         }
         if matches!(state, TailRestart::PermissiveStage) {
-            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             fs::set_permissions(&partial, fs::Permissions::from_mode(0o644))?;
             assert!(matches!(
                 recover(attempt, 4, &[0, 1]),
@@ -2982,7 +2980,6 @@ mod tests {
         }
         if matches!(state, TailRestart::LinkedStage) {
             let alias = dir.join("alias");
-            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             fs::hard_link(&partial, &alias)?;
             assert!(matches!(
                 recover(attempt, 4, &[0, 1]),
@@ -3000,7 +2997,6 @@ mod tests {
         }
         if matches!(state, TailRestart::StageCopy) {
             let original = partial.with_extension("original");
-            let stage_id = StageIdentity::from(&fs::metadata(&partial)?);
             replace_with_copy(&partial)?;
             let copy_id = StageIdentity::from(&fs::metadata(&partial)?);
             assert!(copy_id != stage_id);
@@ -3080,7 +3076,12 @@ mod tests {
         );
         assert!(receiver.store.journal.receipt);
         assert_entry_absent(&partial);
-        assert_eq!(fs::read(dir.join("final"))?, bytes);
+        let destination = dir.join("final");
+        assert!(
+            StageIdentity::from(&fs::symlink_metadata(&destination)?) == stage_id,
+            "{case} published a different file"
+        );
+        assert_eq!(fs::read(&destination)?, bytes);
         if let Some((parent, name, holder)) = independent {
             let resume = || LinuxStore::resume(File::open(parent)?, name, other_job, load_fixture);
             assert!(matches!(resume(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
