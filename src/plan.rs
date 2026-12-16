@@ -97,6 +97,39 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_eof_probe_retries_before_accepting_the_plan() {
+        struct Probe {
+            calls: usize,
+            suffix: &'static [u8],
+        }
+        impl Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.suffix.read(buf)
+            }
+        }
+
+        for data in [b"".as_slice(), b"abc"] {
+            let layout = Layout::new(data.len() as u64).unwrap();
+            let mut uninterrupted = data;
+            let expected = plan(&mut uninterrupted, layout, None).unwrap();
+            for suffix in [b"".as_slice(), b"x"] {
+                let mut probe = Probe { calls: 0, suffix };
+                let result = plan(&mut data.chain(&mut probe), layout, None);
+                assert_eq!(probe.calls, 2);
+                if suffix.is_empty() {
+                    assert_eq!(result.unwrap(), expected);
+                } else {
+                    assert!(matches!(result, Err(Error::SourceChanged)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn handle_fragmented_reads_and_preserve_chunk_and_probe_errors() {
         let layout = Layout::new(3).unwrap();
         let mut input = (&b"a"[..]).chain(&b"bc"[..]);
