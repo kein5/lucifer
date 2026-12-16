@@ -206,6 +206,7 @@ mod tests {
     #[test]
     fn reject_bad_header_fields_without_allocating_by_count() {
         for (offset, error) in [
+            (0, Error::UnsupportedVersion),
             (1, Error::UnsupportedVersion),
             (2, Error::InvalidLayout),
             (13, Error::InvalidLayout),
