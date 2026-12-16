@@ -166,6 +166,7 @@ mod tests {
         assert_eq!(manifest.chunk_digest(0), Some(&[8; 32]));
         assert_eq!(manifest.chunk_digest(1), Some(&[9; 32]));
         assert_eq!(manifest.chunk_digest(2), None);
+        assert_eq!(manifest.chunk_digest(65_536), None);
         assert_eq!(
             Manifest::parse(&bytes, Some(&[8; 32])).unwrap_err(),
             Error::ExpectationMismatch
