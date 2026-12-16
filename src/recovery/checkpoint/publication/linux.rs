@@ -245,6 +245,8 @@ impl<J: Journal> CheckpointStore for LinuxStore<J> {
         self.stage.sync_all()
     }
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
+        // Syncing the open descriptor alone cannot confirm the recorded stage name.
+        self.check_locked_stage()?;
         self.journal.append(generation, indices)
     }
     fn sync_journal(&mut self) -> io::Result<()> {
@@ -843,6 +845,60 @@ mod tests {
         drop(batch);
         drop(retry);
         fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn replaced_stage_blocks_checkpoint_append_and_ack() -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::Attempt;
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-checkpoint-swap-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 91,
+        };
+        let mut receiver = LinuxStore::recover(
+            File::open(&dir)?,
+            &saved,
+            &manifest,
+            attempt.nonce,
+            |file| {
+                let mut journal = load_fixture(file)?;
+                journal.saved = Some(saved);
+                Ok(journal)
+            },
+        )
+        .unwrap();
+        let partial = dir.join(receiver.store.journal.stage_name());
+        let original = dir.join("original");
+        let recorded = receiver.store.journal.stage_identity()?;
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let request = batch.request(attempt, 0).unwrap();
+        batch.receive(request, b"partmore").unwrap();
+        fs::rename(&partial, &original)?;
+        fs::copy(&original, &partial)?;
+        let replacement = StageIdentity::from(&fs::metadata(&partial)?);
+        assert!(replacement != recorded);
+
+        let result = batch.finish();
+        assert!(StageIdentity::from(&fs::metadata(&original)?) == recorded);
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == replacement);
+        assert_eq!(fs::read(entry)?, record);
+        assert_eq!(fs::read(&original)?, b"partmore");
+        assert_eq!(fs::read(&partial)?, b"partmore");
+        assert!(!dir.join("final").try_exists()?);
+        fs::remove_dir_all(dir)?;
+        assert_eq!(receiver.store.journal.appended, None);
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert!(receiver.batch(&manifest).is_err());
+        Ok(())
     }
 
     #[test]
