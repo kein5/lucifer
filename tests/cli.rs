@@ -105,8 +105,8 @@ fn trailing_arguments_are_not_silently_discarded() {
 }
 
 #[test]
-fn remote_files_allow_spaces_and_at_signs_but_aliases_reject_them() {
-    for remote in ["user@lab:secret", "lab host:secret"] {
+fn remote_files_allow_characters_forbidden_in_aliases() {
+    for remote in ["user@lab:secret", "lab host:secret", "lab写真:secret"] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
     }
