@@ -193,7 +193,12 @@ fn remote_paths_require_nonempty_components_without_dot_traversal() {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
     }
-    for remote in ["lab:.config/写真..jpg", r"lab:.config\写真..jpg"] {
+    for remote in [
+        "lab:.config/写真..jpg",
+        r"lab:.config\写真..jpg",
+        r"lab:dir/sub\secret",
+        r"lab:dir\sub/secret",
+    ] {
         check(&["push", "local", remote], 8);
         check(&["pull", remote, "local"], 8);
     }
