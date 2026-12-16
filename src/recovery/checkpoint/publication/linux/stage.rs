@@ -782,6 +782,17 @@ mod tests {
         let count = fs::read_dir(&dir).unwrap().count();
         let other = create_small(File::open(&dir).unwrap(), "other", |_, _, file| {
             assert_blocked(&dir, "other");
+            let mut initialized = false;
+            let failed = create_small(File::open(&dir)?, "nested", |_, _, _| {
+                assert_blocked(&dir, "nested");
+                initialized = true;
+                Err(io::ErrorKind::StorageFull.into())
+            });
+            assert!(initialized);
+            assert!(matches!(failed, Err(e) if e.kind() == io::ErrorKind::StorageFull));
+            assert_blocked(&dir, "other");
+            assert_blocked(&dir, "final");
+
             let nested = create("nested")?;
             assert_blocked(&dir, "other");
             drop(nested);
