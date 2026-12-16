@@ -25,10 +25,14 @@ fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
 fn invalid_utf8_remote_names_are_rejected_without_echoing_arguments() {
     use std::os::unix::ffi::OsStrExt;
 
-    let remote = OsStr::from_bytes(b"lab:secret-\xff");
     let local = OsStr::new("local-secret");
-    check(&[OsStr::new("push"), local, remote], 2);
-    check(&[OsStr::new("pull"), remote, local], 2);
+    for remote in [
+        OsStr::from_bytes(b"lab:secret-\xff"),
+        OsStr::from_bytes(b"lab\xff:secret"),
+    ] {
+        check(&[OsStr::new("push"), local, remote], 2);
+        check(&[OsStr::new("pull"), remote, local], 2);
+    }
 }
 
 #[cfg(unix)]
