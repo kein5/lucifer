@@ -1699,6 +1699,14 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_manifest_id_blocks_recovery_but_allows_the_original_request() -> io::Result<()>
+    {
+        check_binding_change_on_retry("manifest-id", |_, retry| {
+            retry.manifest_id[0] ^= 1;
+        })
+    }
+
+    #[test]
     fn requesting_overwrite_blocks_recovery_but_allows_the_original_request() -> io::Result<()> {
         check_binding_change_on_retry("overwrite-request", |_, retry| {
             retry.no_replace = false;
