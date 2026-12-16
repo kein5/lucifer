@@ -3612,7 +3612,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_rejects_every_incomplete_fixture_record_without_repairs() -> io::Result<()> {
+    fn resume_rejects_truncated_and_extended_fixture_records_without_repairs() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lucifer-torn-record-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
@@ -3624,24 +3624,43 @@ mod tests {
         let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
         let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
 
+        let check_rejected = |bytes: &[u8], expected| -> io::Result<()> {
+            fs::write(&entry, bytes)?;
+            assert_eq!(
+                resume().err().map(|e| e.kind()),
+                Some(expected),
+                "record length {}, last byte {:?}",
+                bytes.len(),
+                bytes.last()
+            );
+            assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
+            assert_eq!(fs::read(&entry)?, bytes);
+            assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id);
+            assert_eq!(fs::read(&partial)?, b"part");
+            assert_entry_absent(&dir.join("final"));
+            Ok(())
+        };
+
         for len in 0..record.len() {
-            fs::write(&entry, &record[..len])?;
             // The fixture loader reads two u64s before resume validates the stage name.
             let expected = if len < 2 * size_of::<u64>() {
                 io::ErrorKind::UnexpectedEof
             } else {
                 io::ErrorKind::InvalidInput
             };
-            assert_eq!(
-                resume().err().map(|e| e.kind()),
-                Some(expected),
-                "prefix length {len}"
-            );
-            assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
-            assert_eq!(fs::read(&entry)?, &record[..len]);
-            assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id);
-            assert_eq!(fs::read(&partial)?, b"part");
-            assert_entry_absent(&dir.join("final"));
+            check_rejected(&record[..len], expected)?;
+        }
+
+        for byte in u8::MIN..=u8::MAX {
+            // A single non-ASCII byte cannot complete a UTF-8 character after the ASCII name.
+            let expected = if byte.is_ascii() {
+                io::ErrorKind::InvalidInput
+            } else {
+                io::ErrorKind::InvalidData
+            };
+            let mut extended = record.clone();
+            extended.push(byte);
+            check_rejected(&extended, expected)?;
         }
 
         fs::write(&entry, record)?;
