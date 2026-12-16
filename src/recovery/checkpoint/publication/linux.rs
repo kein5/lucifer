@@ -372,6 +372,7 @@ mod tests {
     pub(super) struct Log {
         replace_on_intent: Option<std::path::PathBuf>,
         replace_on_receipt: Option<std::path::PathBuf>,
+        create_on_receipt: Option<std::path::PathBuf>,
         receipt: bool,
         pub(super) name: String,
         intent: Option<(StageIdentity, Digest)>,
@@ -434,6 +435,9 @@ mod tests {
             self.receipt = true;
             if let Some(path) = self.replace_on_receipt.take() {
                 replace_with_copy(&path)?;
+            }
+            if let Some(path) = self.create_on_receipt.take() {
+                File::create_new(path)?.write_all(b"unrelated")?;
             }
             Ok(())
         }
@@ -1766,6 +1770,36 @@ mod tests {
         assert_eq!(other_device, Some(io::ErrorKind::InvalidData));
         assert_eq!(missing, Some(io::ErrorKind::UnexpectedEof));
         assert_eq!(restored, None);
+    }
+
+    #[test]
+    fn partial_recreated_during_receipt_sync_leaves_both_files_intact() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-late-partial-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut store = synced_fixture(&dir)?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
+        let partial = dir.join(store.journal.stage_name());
+        let destination = dir.join("final");
+        store.journal.create_on_receipt = Some(partial.clone());
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
+        let mut receiver = Coordinator::new(store, map, 1, 9);
+
+        let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
+        assert!(receiver.store.journal.receipt);
+        assert!(matches!(
+            result,
+            Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(
+            StageIdentity::from(&fs::metadata(&destination)?)
+                == receiver.store.journal.stage_identity()?
+        );
+        assert_eq!(fs::read(destination)?, b"partmore");
+        assert_eq!(fs::read(partial)?, b"unrelated");
+        fs::remove_dir_all(dir)
     }
 
     #[test]
