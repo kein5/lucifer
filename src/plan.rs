@@ -84,6 +84,8 @@ mod tests {
             let mut reader = input;
             let expected = blake3::hash(input);
             let bytes = plan(&mut reader, layout, Some(expected.as_bytes())).unwrap();
+            let mut reader = input;
+            assert_eq!(plan(&mut reader, layout, None).unwrap(), bytes);
             let manifest = Manifest::parse(&bytes, Some(expected.as_bytes())).unwrap();
             assert_eq!(manifest.layout(), layout);
             for (index, part) in input.chunks(chunk).enumerate() {
