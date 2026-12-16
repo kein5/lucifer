@@ -1843,7 +1843,8 @@ mod tests {
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
-        let path = dir.join(load_fixture(File::open(&entry)?)?.stage_name());
+        let log = load_fixture(File::open(&entry)?)?;
+        let path = dir.join(log.stage_name());
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
@@ -1851,6 +1852,7 @@ mod tests {
             source: b"other",
             ..saved
         };
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let recover = |request, presented, generation, nonce| {
             LinuxStore::recover(
                 File::open(&dir).unwrap(),
@@ -1861,26 +1863,25 @@ mod tests {
                     let mut journal = load_fixture(file)?;
                     journal.saved = Some(saved);
                     journal.replayed = generation;
+                    journal.corrected = correction.clone();
                     Ok(journal)
                 },
             )
-            .err()
         };
-        let exhausted = recover(&wrong, &manifest, u64::MAX, 91);
+        let exhausted = recover(&wrong, &manifest, u64::MAX, 91).err();
         fs::write(&path, b"partmore!")?;
-        let oversized = recover(&wrong, &manifest, 0, 92);
+        let oversized = recover(&wrong, &manifest, 0, 92).err();
         let moved = dir.join("moved");
         fs::rename(&path, &moved)?;
-        let missing = recover(&wrong, &manifest, 0, 93);
+        let missing = recover(&wrong, &manifest, 0, 93).err();
         let replacement = plan(&mut &b"partMORE"[..], Layout::new(8).unwrap(), None).unwrap();
         let other = Manifest::parse(&replacement, None).unwrap();
         assert_ne!(other.id(), saved.manifest_id);
-        let mismatched = recover(&saved, &other, 0, 94);
+        let mismatched = recover(&saved, &other, 0, 94).err();
         assert_entry_absent(&path);
-        let matched = recover(&saved, &manifest, 0, 95);
+        let matched = recover(&saved, &manifest, 0, 95).err();
         assert_eq!(fs::read(&moved)?, b"partmore!");
         assert_eq!(fs::read(&entry)?, record);
-        fs::remove_dir_all(dir)?;
         assert!(
             matches!(matched, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound)
         );
@@ -1890,7 +1891,28 @@ mod tests {
                 "{error:?}"
             );
         }
-        Ok(())
+
+        fs::rename(&moved, &path)?;
+        assert!(matches!(
+            recover(&saved, &manifest, 0, 96),
+            Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(correction.get().is_none());
+        assert_eq!(fs::read(&path)?, b"partmore!");
+        assert_eq!(fs::read(&entry)?, record);
+        assert_entry_absent(&dir.join("final"));
+
+        // Only the fixture removes the extra byte before retrying.
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_len(manifest.layout().size())?;
+        let receiver = recover(&saved, &manifest, 0, 97).unwrap();
+        assert!(StageIdentity::from(&receiver.store.stage.metadata()?) == log.stage_identity()?);
+        assert_eq!(correction.get().unwrap(), &[0]);
+        assert!(receiver.bitmap().missing().next().is_none());
+        drop(receiver);
+        fs::remove_dir_all(dir)
     }
 
     #[test]
