@@ -378,6 +378,7 @@ mod tests {
                 Some(4),
                 Action::Conflict,
             ),
+            (Record::Expired, Some(4), None, Action::Unknown),
             (Record::Missing, None, Some(4), Action::Unknown),
             (Record::Expired, None, Some(4), Action::Unknown),
             (
