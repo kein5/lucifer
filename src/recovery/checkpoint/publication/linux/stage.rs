@@ -401,29 +401,50 @@ mod tests {
     }
 
     #[test]
-    fn insufficient_capacity_preserves_existing_work_and_skips_initialization() {
+    fn insufficient_capacity_preserves_existing_work_and_skips_initialization() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lucifer-capacity-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let parent = File::open(&dir).unwrap();
-        let (name, mut stage) = create_stage(&parent, 7).unwrap();
-        stage.write_all(b"keep").unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let parent = File::open(&dir)?;
+        let (name, mut stage) = create_stage(&parent, 7)?;
+        stage.write_all(b"keep")?;
         let old = dir.join(name);
-        let inode = stage.metadata().unwrap().ino();
+        let inode = stage.metadata()?.ino();
         let job = 1u128;
         let mut initialized = false;
         let result = create_fixture(parent, "final", job, b"x", u64::MAX, |_, _, _| {
             initialized = true;
             Ok(Log::default())
         });
-        assert_preserved_file(&old, inode);
-        assert_entry_absent(&dir.join("final"));
-        assert_entry_absent(&dir.join(".lucifer").join(format!("job-{job:032x}")));
-        let entries = fs::read_dir(&dir).unwrap().count();
-        assert_eq!(fs::read(old).unwrap(), b"keep");
-        fs::remove_dir_all(dir).unwrap();
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
         assert!(!initialized);
-        assert_eq!(entries, 2); // prior work and the private lock namespace
+        let journal = dir.join(".lucifer").join(format!("job-{job:032x}"));
+        assert_entry_absent(&journal);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2); // prior work and the private lock namespace
+        let check_prior_work = || -> io::Result<()> {
+            assert_preserved_file(&old, inode);
+            assert_eq!(fs::read(&old)?, b"keep");
+            assert_entry_absent(&dir.join("final"));
+            Ok(())
+        };
+        check_prior_work()?;
+
+        // A fresh handle must be able to acquire the same destination lock.
+        let retry = create_fixture(
+            File::open(&dir)?,
+            "final",
+            job,
+            b"x",
+            4096,
+            |mut file, _, stage| {
+                file.write_all(b"retry")?;
+                Log::recorded(stage)
+            },
+        )?;
+        assert_ne!(retry.stage.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&journal)?, b"retry");
+        check_prior_work()?;
+        drop(retry);
+        fs::remove_dir_all(dir)
     }
 
     fn create_small(
