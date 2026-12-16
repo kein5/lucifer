@@ -64,7 +64,7 @@ pub struct LinuxStore<J> {
     destination: CString,
     journal: J,
     // Drop last, after the journal and stage handles.
-    _lock: namespace::DestinationLock,
+    lock: namespace::DestinationLock,
 }
 
 fn component(name: &str) -> io::Result<CString> {
@@ -221,9 +221,10 @@ impl<J: Journal> LinuxStore<J> {
             partial,
             destination,
             journal,
-            _lock: lock,
+            lock,
         };
         store.check_recorded_stage()?;
+        store.lock.verify(&store.parent, &store.destination)?;
         Ok(store)
     }
 
@@ -938,6 +939,44 @@ mod tests {
                 "{error:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn namespace_replaced_during_replay_blocks_correction() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-replay-lock-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let state = dir.join(".lucifer");
+        let moved = dir.join("moved");
+        let entry = "job-00000000000000000000000000000007";
+        let record = fs::read(state.join(entry))?;
+        let partial = dir.join(load_fixture(File::open(state.join(entry))?)?.stage_name());
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+        let mut rival = None;
+        let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+            let mut journal = load_fixture(file)?;
+            journal.saved = Some(saved);
+            journal.corrected = correction.clone();
+            fs::rename(&state, &moved)?;
+            let current = namespace::open(&File::open(&dir)?)?;
+            rival = Some(namespace::lock(&current, c"final")?);
+            Ok(journal)
+        });
+        assert!(rival.is_some());
+        assert_eq!(fs::read(moved.join(entry))?, record);
+        assert!(!state.join(entry).try_exists()?);
+        assert_eq!(fs::read(partial)?, b"part");
+        assert!(!dir.join("final").try_exists()?);
+        drop(rival);
+        fs::remove_dir_all(dir)?;
+        assert!(correction.get().is_none());
+        assert!(
+            matches!(result, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
         Ok(())
     }
 
