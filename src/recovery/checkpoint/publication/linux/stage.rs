@@ -693,22 +693,24 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = File::open(&dir).unwrap();
         let mut stages = Vec::new();
-        for _ in 0..2 {
-            let result = create_small(root.try_clone().unwrap(), "final", |_, name, file| {
+        for data in [b"a", b"b"] {
+            let result = create_small(root.try_clone().unwrap(), "final", |_, name, mut file| {
                 let meta = file.metadata()?;
                 assert_eq!(meta.mode() & 0o7777, 0o600);
                 assert_eq!(meta.nlink(), 1);
                 assert!(name.starts_with(".lucifer-partial-"));
                 assert_eq!(meta.ino(), fs::metadata(dir.join(name))?.ino());
-                stages.push((dir.join(name), meta.ino()));
+                file.write_all(data)?;
+                stages.push((dir.join(name), meta.ino(), data));
                 Err(io::ErrorKind::StorageFull.into())
             });
             assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
         }
         assert_ne!(stages[0].0, stages[1].0);
         assert_ne!(stages[0].1, stages[1].1);
-        for (path, inode) in stages {
+        for (path, inode, data) in stages {
             assert_preserved_file(&path, inode);
+            assert_eq!(fs::read(&path).unwrap(), data, "stage contents at {path:?}");
         }
         assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
