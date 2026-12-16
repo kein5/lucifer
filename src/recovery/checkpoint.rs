@@ -22,6 +22,7 @@ pub trait CheckpointStore {
 pub struct Ack {
     attempt: batch::Attempt,
     generation: u64,
+    numbers: Vec<u64>,
     indices: Vec<u32>,
 }
 
@@ -30,6 +31,7 @@ impl std::fmt::Debug for Ack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ack")
             .field("generation", &self.generation)
+            .field("numbers", &self.numbers)
             .field("indices", &self.indices)
             .finish_non_exhaustive()
     }
@@ -42,6 +44,18 @@ impl Ack {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Original assignments in completion order, including across batch boundaries.
+    pub fn requests(&self) -> impl ExactSizeIterator<Item = batch::Request> + '_ {
+        self.numbers
+            .iter()
+            .zip(&self.indices)
+            .map(|(&number, &index)| batch::Request {
+                attempt: self.attempt,
+                number,
+                index,
+            })
     }
 
     pub fn indices(&self) -> &[u32] {
@@ -131,32 +145,40 @@ impl<S: CheckpointStore> Coordinator<S> {
 
     /// Submit a closed batch after all verified writes have finished.
     /// A failed append may have reached disk. Replay the journal before retrying.
-    fn checkpoint(&mut self, indices: &[u32]) -> io::Result<Ack> {
+    fn checkpoint(&mut self, pending: &[(u64, u32)]) -> io::Result<Ack> {
         let previous = self.generation.ok_or(io::ErrorKind::BrokenPipe)?;
         let generation = previous.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
-        if indices.is_empty() || indices.len() > MAX_BATCH {
+        if pending.is_empty() || pending.len() > MAX_BATCH {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        for (pos, &index) in indices.iter().enumerate() {
-            if index >= self.map.count || self.map.has(index) || indices[..pos].contains(&index) {
+        for (pos, &(number, index)) in pending.iter().enumerate() {
+            if number == 0
+                || index >= self.map.count
+                || self.map.has(index)
+                || pending[..pos]
+                    .iter()
+                    .any(|&(n, i)| n == number || i == index)
+            {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
         }
+        let (numbers, indices): (Vec<_>, Vec<_>) = pending.iter().copied().unzip();
 
         // Invalidate the attempt before any fallible I/O. Only a fully synced
         // record permits the following generation.
         self.generation = None;
         self.store.sync_data()?;
-        self.store.append(generation, indices)?;
+        self.store.append(generation, &indices)?;
         self.store.sync_journal()?;
         self.generation = Some(generation);
-        for &index in indices {
+        for &index in &indices {
             self.map.set(index, true);
         }
         Ok(Ack {
             attempt: self.attempt(),
             generation,
-            indices: indices.to_vec(),
+            numbers,
+            indices,
         })
     }
 }
@@ -313,10 +335,10 @@ mod tests {
                 ..Store::default()
             };
             let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7, 9);
-            let result = receiver.checkpoint(&[2, 0]);
+            let result = receiver.checkpoint(&[(2, 2), (1, 0)]);
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
             assert_eq!(
-                receiver.checkpoint(&[2, 0]).unwrap_err().kind(),
+                receiver.checkpoint(&[(2, 2), (1, 0)]).unwrap_err().kind(),
                 io::ErrorKind::BrokenPipe
             );
             assert_eq!(receiver.store.calls, steps[..=i]);
@@ -329,7 +351,7 @@ mod tests {
         let acknowledge = |job, nonce| {
             let map = Bitmap::new(3, job, [0; 32]);
             Coordinator::new(Store::default(), map, 7, nonce)
-                .checkpoint(&[2, 0])
+                .checkpoint(&[(2, 2), (1, 0)])
                 .unwrap()
         };
         let current = acknowledge(7, 9);
@@ -349,16 +371,21 @@ mod tests {
     fn only_the_synced_batch_is_acknowledged() {
         let store = Store::default();
         let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7, 9);
-        let ack = receiver.checkpoint(&[2, 0]).unwrap();
+        let ack = receiver.checkpoint(&[(2, 2), (1, 0)]).unwrap();
         assert_eq!(receiver.store.calls, ["data", "append", "journal"]);
         assert_eq!(ack.generation(), 8);
         assert_eq!(ack.indices(), [2, 0]);
+        assert!(
+            ack.requests()
+                .map(|r| (r.number, r.index))
+                .eq([(2, 2), (1, 0)])
+        );
         assert!(receiver.bitmap().missing().eq([1]));
         assert_eq!(
-            receiver.checkpoint(&[0]).unwrap_err().kind(),
+            receiver.checkpoint(&[(3, 0)]).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        assert_eq!(receiver.checkpoint(&[1]).unwrap().generation(), 9);
+        assert_eq!(receiver.checkpoint(&[(3, 1)]).unwrap().generation(), 9);
         assert_eq!(receiver.bitmap().missing().next(), None);
         assert_eq!(
             receiver.store.calls,
@@ -371,16 +398,24 @@ mod tests {
         let mut map = Bitmap::new(20, 0, [0; 32]);
         map.set(0, true);
         let mut receiver = Coordinator::new(Store::default(), map, 7, 9);
-        let oversized = (1..=17).collect::<Vec<_>>();
-        for indices in [&[][..], &[1, 0], &[1, 1], &[20], &oversized] {
+        let oversized = (1..=17).map(|i| (u64::from(i), i)).collect::<Vec<_>>();
+        for pending in [
+            &[][..],
+            &[(1, 1), (2, 0)],
+            &[(1, 1), (2, 1)],
+            &[(1, 20)],
+            &[(0, 1)],
+            &[(1, 1), (1, 2)],
+            &oversized,
+        ] {
             assert_eq!(
-                receiver.checkpoint(indices).unwrap_err().kind(),
+                receiver.checkpoint(pending).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
         }
         receiver.generation = Some(u64::MAX);
         assert_eq!(
-            receiver.checkpoint(&[1]).unwrap_err().kind(),
+            receiver.checkpoint(&[(3, 1)]).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
         assert!(receiver.store.calls.is_empty());
