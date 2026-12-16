@@ -170,6 +170,19 @@ mod tests {
     }
 
     #[test]
+    fn replay_rejects_a_torn_header_after_all_chunks_are_recorded() {
+        let layout = Layout::new(1).unwrap();
+        let mut bytes = encode(layout, 1, &[0]).unwrap().to_vec();
+        assert_eq!(replay(layout, 0, &bytes).unwrap().recorded, [0]);
+
+        bytes.push(b'L');
+        assert_eq!(
+            replay(layout, 0, &bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn reject_inconsistent_evidence_even_with_valid_checksums() {
         let first = encode(layout(), 1, &[0]).unwrap();
         for (generation, index) in [(1, 1), (3, 1), (2, 0)] {
