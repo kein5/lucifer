@@ -864,12 +864,20 @@ mod tests {
 
         let saved = journal.with_file_name("saved-journal");
         fs::rename(&journal, &saved)?;
-        let missing = LinuxStore::<Log>::resume::<io::Error>(File::open(&dir)?, "final", 7, |_| {
-            panic!("loader reached without the interrupted journal")
-        });
-        assert!(matches!(missing, Err(e) if e.kind() == io::ErrorKind::NotFound));
-        assert_entry_absent(&journal);
-        check_work(&saved)?;
+        let check_missing = |expected| -> io::Result<()> {
+            let result =
+                LinuxStore::<Log>::resume::<io::Error>(File::open(&dir)?, "final", 7, |_| {
+                    panic!("loader reached without the interrupted journal")
+                });
+            assert_eq!(result.err().map(|e| e.kind()), Some(expected));
+            assert_entry_absent(&journal);
+            check_work(&saved)
+        };
+        check_missing(io::ErrorKind::NotFound)?;
+        let holder = create_locked(&dir, "final")?;
+        check_missing(io::ErrorKind::WouldBlock)?;
+        drop(holder);
+        check_missing(io::ErrorKind::NotFound)?;
         fs::rename(&saved, &journal)?;
 
         // The child wrote only the stage name, without a complete journal binding.
