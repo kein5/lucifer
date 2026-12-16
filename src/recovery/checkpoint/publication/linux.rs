@@ -1,3 +1,4 @@
+mod capacity;
 mod namespace;
 mod stage;
 
