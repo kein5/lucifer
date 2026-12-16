@@ -733,54 +733,83 @@ mod tests {
         check_failed_stages();
         fs::remove_dir_all(dir).unwrap();
     }
+
+    fn assert_blocked(dir: &std::path::Path, name: &'static str) {
+        let entries = || {
+            use std::os::unix::fs::DirEntryExt;
+            fs::read_dir(dir)
+                .unwrap()
+                .chain(fs::read_dir(dir.join(".lucifer")).unwrap())
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.path(), entry.ino())
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = entries();
+        let result = create_small(File::open(dir).unwrap(), name, |_, _, _| {
+            panic!("blocked destination {name} reached initialization")
+        });
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!(
+            entries(),
+            before,
+            "entries changed after contention on {name}"
+        );
+    }
+
+    fn create_locked(dir: &std::path::Path, name: &'static str) -> io::Result<LinuxStore<Log>> {
+        create_small(File::open(dir)?, name, |_, _, file| {
+            assert_blocked(dir, name);
+            Log::recorded(file)
+        })
+    }
+
     #[test]
     fn destination_lock_precedes_staging_and_survives_initialization() {
         const CHILD: &str = "LUCIFER_TEST_LOCK_PARENT";
-        let assert_blocked = |dir: &std::path::Path, name: &'static str| {
-            let entries = || {
-                use std::os::unix::fs::DirEntryExt;
-                fs::read_dir(dir)
-                    .unwrap()
-                    .chain(fs::read_dir(dir.join(".lucifer")).unwrap())
-                    .map(|entry| {
-                        let entry = entry.unwrap();
-                        (entry.path(), entry.ino())
-                    })
-                    .collect::<std::collections::BTreeSet<_>>()
-            };
-            let before = entries();
-            let result = create_small(File::open(dir).unwrap(), name, |_, _, _| {
-                panic!("blocked destination {name} reached initialization")
-            });
-            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-            assert_eq!(
-                entries(),
-                before,
-                "entries changed after contention on {name}"
-            );
-        };
         if let Some(path) = std::env::var_os(CHILD) {
-            assert_blocked(std::path::Path::new(&path), "FINAL");
+            let dir = std::path::Path::new(&path);
+            assert_blocked(dir, "FINAL");
+            File::create_new(dir.join("child-checked")).unwrap();
             return;
         }
         let dir = std::env::temp_dir().join(format!("lucifer-lock-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let create = |name: &'static str| {
-            create_small(File::open(&dir).unwrap(), name, |_, _, file| {
-                assert_blocked(&dir, name);
-                Log::recorded(file)
-            })
-        };
-        let first = create("final").unwrap();
+        let first = create_locked(&dir, "final").unwrap();
         assert_blocked(&dir, "final");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("destination_lock_precedes_staging_and_survives_initialization")
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
             .env(CHILD, &dir)
             .status()
             .unwrap();
         assert!(status.success());
+        // A test filter matching zero tests also exits successfully.
+        fs::remove_file(dir.join("child-checked")).expect("child did not check the lock");
         let count = fs::read_dir(&dir).unwrap().count();
-        let other = create_small(File::open(&dir).unwrap(), "other", |_, _, file| {
+        let other = create_locked(&dir, "other").unwrap();
+        assert_blocked(&dir, "final");
+        assert_blocked(&dir, "other");
+
+        drop(first);
+        assert_blocked(&dir, "other");
+        let retry = create_locked(&dir, "final").unwrap();
+        assert_blocked(&dir, "other");
+
+        drop(other);
+        assert_blocked(&dir, "final");
+        drop(retry);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn nested_failure_preserves_files_and_releases_only_its_lock() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-nested-lock-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let first = create_locked(&dir, "final")?;
+        let other = create_small(File::open(&dir)?, "other", |_, _, file| {
             assert_blocked(&dir, "other");
             let job = nonce()?;
             let journal_path = dir.join(".lucifer").join(format!("job-{job:032x}"));
@@ -817,26 +846,17 @@ mod tests {
             assert_blocked(&dir, "other");
             assert_blocked(&dir, "final");
 
-            let nested = create("nested")?;
+            let nested = create_locked(&dir, "nested")?;
             assert_blocked(&dir, "other");
             drop(nested);
             check_failed_job()?;
             assert_blocked(&dir, "other");
             Log::recorded(file)
-        })
-        .unwrap();
+        })?;
         assert_blocked(&dir, "final");
         assert_blocked(&dir, "other");
 
-        drop(first);
-        assert_blocked(&dir, "other");
-        let retry = create("final").unwrap();
-        assert_blocked(&dir, "other");
-
-        drop(other);
-        assert_blocked(&dir, "final");
-        drop(retry);
-        fs::remove_dir_all(dir).unwrap();
-        assert_eq!(count, 2);
+        drop((first, other));
+        fs::remove_dir_all(dir)
     }
 }
