@@ -247,7 +247,7 @@ mod tests {
                 fail: Some(step),
                 ..Store::default()
             };
-            let mut receiver = Coordinator::new(store, Bitmap::new(3), 7);
+            let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7);
             let result = receiver.checkpoint(&[2, 0]);
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
             assert_eq!(
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn only_the_synced_batch_is_acknowledged() {
         let store = Store::default();
-        let mut receiver = Coordinator::new(store, Bitmap::new(3), 7);
+        let mut receiver = Coordinator::new(store, Bitmap::new(3, 0, [0; 32]), 7);
         let ack = receiver.checkpoint(&[2, 0]).unwrap();
         assert_eq!(receiver.store.calls, ["data", "append", "journal"]);
         assert_eq!(ack.generation(), 8);
@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn invalid_batches_do_no_io() {
-        let mut map = Bitmap::new(20);
+        let mut map = Bitmap::new(20, 0, [0; 32]);
         map.set(0, true);
         let mut receiver = Coordinator::new(Store::default(), map, 7);
         let oversized = (1..=17).collect::<Vec<_>>();

@@ -70,7 +70,9 @@ impl<S: StageStore> Batch<'_, S> {
             return Err(Error::Inactive);
         }
         let requests = &mut self.receiver.requests;
-        if requests.attempt.is_some_and(|active| active != attempt) {
+        if attempt.job != self.receiver.map.job
+            || requests.attempt.is_some_and(|active| active != attempt)
+        {
             return Err(Error::WrongAttempt);
         }
         if index >= self.receiver.map.count {
@@ -164,7 +166,10 @@ mod tests {
     use crate::{
         layout::{CHUNK_SIZE, Layout},
         plan::plan,
-        recovery::revalidate,
+        recovery::{
+            reconcile::{Binding, Direction},
+            recover,
+        },
     };
     use std::io::Cursor;
 
@@ -198,11 +203,45 @@ mod tests {
             ..Store::default()
         };
         store.data.set_position(2);
-        let map = revalidate(manifest, &mut store.data, &[], |_| Ok(())).unwrap();
+        let saved = Binding {
+            job: ATTEMPT.job,
+            initiator: b"alice",
+            agent: b"host",
+            direction: Direction::Push,
+            source: b"source",
+            parent: b"parent",
+            final_name: "result",
+            manifest_id: manifest.id(),
+            expected: None,
+            no_replace: true,
+        };
+        let map = recover(&saved, &saved, manifest, &mut store.data, &[], |_| Ok(())).unwrap();
         Coordinator::new(store, map, 0)
     }
 
     const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
+
+    #[test]
+    fn wrong_first_job_cannot_claim_a_recovered_range() {
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        for bit in 0..u128::BITS {
+            let other = Attempt {
+                job: ATTEMPT.job ^ (1 << bit),
+                ..ATTEMPT
+            };
+            assert!(
+                matches!(batch.request(other, 0), Err(Error::WrongAttempt)),
+                "accepted a different job at bit {bit}"
+            );
+        }
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        assert_eq!(first.number, 1);
+        batch.receive(first, b"abc").unwrap();
+        assert_eq!(batch.finish().unwrap().indices(), &[0]);
+    }
 
     #[test]
     fn mismatched_replies_stop_before_stage_access() {
