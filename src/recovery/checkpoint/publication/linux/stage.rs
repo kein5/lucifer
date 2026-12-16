@@ -402,7 +402,19 @@ mod tests {
 
     #[test]
     fn insufficient_capacity_preserves_existing_work_and_skips_initialization() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("lucifer-capacity-{}", std::process::id()));
+        check_capacity_retry(false)
+    }
+
+    #[test]
+    fn capacity_retry_preserves_a_new_destination_until_moved_aside() -> io::Result<()> {
+        check_capacity_retry(true)
+    }
+
+    fn check_capacity_retry(conflict: bool) -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-capacity-{conflict}-{}",
+            std::process::id()
+        ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let parent = File::open(&dir)?;
         let (name, mut stage) = create_stage(&parent, 7)?;
@@ -428,6 +440,30 @@ mod tests {
         };
         check_prior_work()?;
 
+        let preserved = dir.join("preserved");
+        let conflict_inode = if conflict {
+            let destination = dir.join("final");
+            let mut file = File::create_new(&destination)?;
+            file.write_all(b"unrelated")?;
+            let original = file.metadata()?.ino();
+            let blocked = create_fixture(File::open(&dir)?, "final", job, b"x", 4096, |_, _, _| {
+                panic!("occupied destination reached initialization")
+            });
+            assert_eq!(
+                blocked.err().map(|e| e.kind()),
+                Some(io::ErrorKind::AlreadyExists)
+            );
+            assert_entry_absent(&journal);
+            assert_eq!(fs::read_dir(&dir)?.count(), 3);
+            assert_eq!(fs::symlink_metadata(&destination)?.ino(), original);
+            assert_eq!(fs::read(&destination)?, b"unrelated");
+            fs::rename(destination, &preserved)?;
+            check_prior_work()?;
+            Some(original)
+        } else {
+            None
+        };
+
         // A fresh handle must be able to acquire the same destination lock.
         let retry = create_fixture(
             File::open(&dir)?,
@@ -443,6 +479,10 @@ mod tests {
         assert_ne!(retry.stage.metadata()?.ino(), inode);
         assert_eq!(fs::read(&journal)?, b"retry");
         check_prior_work()?;
+        if let Some(original) = conflict_inode {
+            assert_eq!(fs::symlink_metadata(&preserved)?.ino(), original);
+            assert_eq!(fs::read(&preserved)?, b"unrelated");
+        }
         drop(retry);
         fs::remove_dir_all(dir)
     }
