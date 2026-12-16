@@ -3679,6 +3679,55 @@ mod tests {
     }
 
     #[test]
+    fn resume_rejects_another_jobs_stage_name_without_changing_either_job() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-cross-job-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let create = |destination, job, data: &[u8]| -> io::Result<_> {
+            let mut store = create_fixture(
+                File::open(&dir)?,
+                destination,
+                job,
+                data,
+                4096,
+                |mut file, name, stage| {
+                    write_fixture(&mut file, name, stage)?;
+                    Log::recorded(stage)
+                },
+            )?;
+            store.stage().write_all(data)?;
+            store.sync_data()?;
+            let entry = dir.join(".lucifer").join(format!("job-{job:032x}"));
+            let record = fs::read(&entry)?;
+            let path = dir.join(store.journal.stage_name());
+            Ok((entry, record, path, store.journal.stage_identity()?))
+        };
+        let (entry, record, stage, id) = create("final", 7, b"first")?;
+        let (other_entry, other_record, other_stage, other_id) = create("other", 8, b"other")?;
+        assert!(id != other_id);
+
+        // Keep the first job's device and inode but point it at the second job's real stage.
+        let mut redirected = record.clone();
+        let name_start = 2 * size_of::<u64>();
+        redirected[name_start..].copy_from_slice(&other_record[name_start..]);
+        fs::write(&entry, &redirected)?;
+        let resume = |name, job| LinuxStore::resume(File::open(&dir)?, name, job, load_fixture);
+        assert!(matches!(resume("final", 7), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(fs::read(&entry)?, redirected);
+        assert_eq!(fs::read(&other_entry)?, other_record);
+        assert_eq!(fs::read(&stage)?, b"first");
+        assert_eq!(fs::read(&other_stage)?, b"other");
+        assert_entry_absent(&dir.join("final"));
+        assert_entry_absent(&dir.join("other"));
+
+        fs::write(&entry, record)?;
+        for (name, job, expected) in [("final", 7, id), ("other", 8, other_id)] {
+            let retry = resume(name, job)?;
+            assert!(StageIdentity::from(&retry.stage.metadata()?) == expected);
+        }
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn restart_retries_only_the_original_stage_after_load_and_identity_failures() -> io::Result<()>
     {
         use std::io::{Seek, SeekFrom};
