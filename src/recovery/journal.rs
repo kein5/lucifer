@@ -40,7 +40,8 @@ pub struct Replay {
 /// Preserve the original evidence. Only complete records advance valid_bytes.
 pub fn replay(layout: Layout, previous: u64, bytes: &[u8]) -> io::Result<Replay> {
     let invalid = io::ErrorKind::InvalidData;
-    let mut seen = Bitmap::new(layout.count());
+    // Scratch space for duplicate detection only. Replay never exports this bitmap.
+    let mut seen = Bitmap::new(layout.count(), 0, [0; 32]);
     let mut result = Replay {
         generation: previous,
         recorded: Vec::new(),
