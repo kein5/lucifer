@@ -1,7 +1,10 @@
 use std::{env, ffi::OsStr, process::ExitCode};
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    // Command, two operands, --dry-run, --transport VALUE and --hash VALUE.
+    const MAX_ARGS: usize = 8;
+    // Keep one excess argument so a valid prefix cannot hide trailing input.
+    let args: Vec<_> = env::args_os().skip(1).take(MAX_ARGS + 1).collect();
     if let [command, source, destination] = args.as_slice() {
         let valid = match command.to_str() {
             Some("push") => local(source) && remote(destination),
