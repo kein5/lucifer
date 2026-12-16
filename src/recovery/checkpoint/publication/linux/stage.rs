@@ -314,6 +314,8 @@ mod tests {
         let entry = state.join("job-00000000000000000000000000000007");
         let target = state.join("other");
         fs::write(&entry, b"keep").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::symlink_metadata(&entry).unwrap().ino();
         let create = || {
             create_fixture(
                 root.try_clone().unwrap(),
@@ -321,17 +323,25 @@ mod tests {
                 7,
                 b"x",
                 4096,
-                |_, _, stage| Log::recorded(stage),
+                |_, _, _| panic!("journal collision reached initialization"),
             )
             .err()
             .map(|e| e.kind())
         };
         let existing = create();
+        assert_preserved_file(&entry, inode);
+        assert_eq!(fs::read(&entry).unwrap(), b"keep");
         fs::rename(&entry, &target).unwrap();
         symlink("other", &entry).unwrap();
+        let link_inode = fs::symlink_metadata(&entry).unwrap().ino();
         let link = create();
         let entries = fs::read_dir(&dir).unwrap().count();
-        assert!(entry.is_symlink());
+        assert_eq!(fs::symlink_metadata(&entry).unwrap().ino(), link_inode);
+        assert_eq!(
+            fs::read_link(&entry).unwrap(),
+            std::path::Path::new("other")
+        );
+        assert_preserved_file(&target, inode);
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_entry_absent(&dir.join("final"));
         fs::remove_dir_all(dir).unwrap();
