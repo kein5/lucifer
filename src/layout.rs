@@ -48,6 +48,7 @@ mod tests {
             (chunk, 1),
             (chunk + 1, 2),
             (2 * chunk, 2),
+            (u64::from(u32::MAX), 1_024),
             (limit - chunk, 262_143),
             (limit - chunk + 1, 262_144),
             (limit - 1, 262_144),
