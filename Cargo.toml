@@ -11,3 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = { version = "=1.8.9", features = ["pure"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "=0.2.191", default-features = false }

@@ -1,3 +1,5 @@
+pub mod rooted;
+
 use super::{Attempt, Sender};
 use crate::{
     layout::Layout,
