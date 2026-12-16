@@ -1728,8 +1728,31 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_valid_replacement_manifest_cannot_reuse_an_existing_job() -> io::Result<()> {
+        let encoded = plan(&mut &b"partMORE"[..], Layout::new(8).unwrap(), None).unwrap();
+        let replacement = Manifest::parse(&encoded, None).unwrap();
+        check_retry_conflict(
+            "replacement-manifest",
+            Some(&replacement),
+            |saved, retry| {
+                retry.manifest_id = replacement.id();
+                assert_ne!(retry.manifest_id, saved.manifest_id);
+                retry.validate_manifest(&replacement).unwrap();
+            },
+        )
+    }
+
     fn check_binding_change_on_retry(
         case: &str,
+        change: impl FnOnce(&mut Binding<'static>, &mut Binding<'static>),
+    ) -> io::Result<()> {
+        check_retry_conflict(case, None, change)
+    }
+
+    fn check_retry_conflict(
+        case: &str,
+        retry_manifest: Option<&Manifest<'_>>,
         change: impl FnOnce(&mut Binding<'static>, &mut Binding<'static>),
     ) -> io::Result<()> {
         use crate::recovery::reconcile::BindingError;
@@ -1758,15 +1781,15 @@ mod tests {
             fs::rename(&entry, &retry_entry)?;
         }
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
-        let recover = |request, nonce| {
-            LinuxStore::recover(File::open(&dir)?, request, &manifest, nonce, |file| {
+        let recover = |request, presented, nonce| {
+            LinuxStore::recover(File::open(&dir)?, request, presented, nonce, |file| {
                 let mut journal = load_fixture(file)?;
                 journal.saved = Some(saved);
                 journal.corrected = correction.clone();
                 Ok(journal)
             })
         };
-        match recover(&retry, 91) {
+        match recover(&retry, retry_manifest.unwrap_or(&manifest), 91) {
             Err(RecoveryError::Binding(BindingError::Conflict)) => {}
             Err(e) => panic!("{case} expected a binding conflict, got {e:?}"),
             Ok(_) => panic!("{case} expected a binding conflict, but recovery succeeded"),
@@ -1789,7 +1812,7 @@ mod tests {
             assert_entry_absent(&entry);
             fs::rename(&retry_entry, &entry)?;
         }
-        let receiver = recover(&saved, 92)
+        let receiver = recover(&saved, &manifest, 92)
             .unwrap_or_else(|e| panic!("{case} failed to recover the original request with {e:?}"));
         assert_eq!(correction.get().unwrap(), &[0]);
         assert!(receiver.bitmap().missing().next().is_none());
