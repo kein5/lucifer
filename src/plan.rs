@@ -62,6 +62,18 @@ mod tests {
     use crate::manifest::Manifest;
 
     #[test]
+    fn reject_first_chunk_digest_as_file_digest() {
+        let chunk = CHUNK_SIZE as usize;
+        let data = vec![7; chunk + 1];
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let first = blake3::hash(&data[..chunk]);
+        assert!(matches!(
+            plan(&mut data.as_slice(), layout, Some(first.as_bytes())),
+            Err(Error::ExpectationMismatch)
+        ));
+    }
+
+    #[test]
     fn raw_file_and_independent_chunks_match_at_boundaries() {
         let chunk = CHUNK_SIZE as usize;
         let mut data = vec![7; 2 * chunk + 1];
