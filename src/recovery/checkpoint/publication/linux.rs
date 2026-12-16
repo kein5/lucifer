@@ -3968,6 +3968,32 @@ mod tests {
     }
 
     #[test]
+    fn writer_exit_before_sync_reports_eof_and_exit_status() -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "LUCIFER_TEST_EARLY_WRITER_EXIT";
+        if let Ok(code) = std::env::var(CHILD) {
+            std::process::exit(code.parse().unwrap());
+        }
+
+        // Even a successful exit cannot substitute for the sync marker.
+        for code in [0, 73] {
+            let mut child = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, code.to_string())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let error =
+                wait_for_writer_sync(&mut child, std::time::Duration::from_secs(30)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            let status = child.try_wait()?.unwrap();
+            assert_eq!(status.code(), Some(code));
+            assert!(error.to_string().contains(&status.to_string()), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn writer_sync_timeout_reaps_a_stalled_child() -> io::Result<()> {
         use std::{
             io::Read,
