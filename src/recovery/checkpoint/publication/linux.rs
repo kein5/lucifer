@@ -3963,12 +3963,28 @@ mod tests {
                 break;
             }
         }
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let journal_id = StageIdentity::from(&fs::symlink_metadata(&entry)?);
+        let record = fs::read(&entry)?;
+        let log = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(log.stage_name());
+        let stage_id = log.stage_identity()?;
+        let check_files = |expected: &[u8]| -> io::Result<()> {
+            assert!(StageIdentity::from(&fs::symlink_metadata(&entry)?) == journal_id);
+            assert_eq!(fs::read(&entry)?, record);
+            assert!(StageIdentity::from(&fs::symlink_metadata(&partial)?) == stage_id);
+            assert_eq!(fs::read(&partial)?, expected);
+            assert_entry_absent(&dir.join("final"));
+            Ok(())
+        };
+        check_files(b"part")?;
         let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
         let busy = resume().err().map(|e| e.kind());
         child.kill()?;
         let status = child.wait()?;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
+        check_files(b"part")?;
 
         let mut store = resume()?;
         let mut bytes = Vec::new();
@@ -3977,13 +3993,14 @@ mod tests {
         store.stage().seek(SeekFrom::Start(4))?;
         store.stage().write_all(b"more")?;
         store.sync_data()?;
+        check_files(b"partmore")?;
         drop(store);
         let mut reopened = resume()?;
         bytes.clear();
         reopened.stage.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"partmore");
         drop(reopened);
-        assert_entry_absent(&dir.join("final"));
+        check_files(b"partmore")?;
         fs::remove_dir_all(dir)
     }
 
