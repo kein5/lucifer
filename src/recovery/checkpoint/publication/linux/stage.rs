@@ -351,7 +351,7 @@ mod tests {
     fn separate_jobs_keep_private_journals_and_failed_initialization_preserves_both_files() {
         let dir = std::env::temp_dir().join(format!("lucifer-job-files-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let mut journals = Vec::new();
+        let mut files = Vec::new();
         for job in [7u128, 7 | (1 << 127)] {
             let path = dir.join(".lucifer").join(format!("job-{job:032x}"));
             let mut created = None;
@@ -361,7 +361,7 @@ mod tests {
                 job,
                 b"x",
                 4096,
-                |mut journal, name, stage| {
+                |mut journal, name, mut stage| {
                     let meta = journal.metadata()?;
                     created = Some((dir.join(name), stage.metadata()?.ino(), meta.ino()));
                     assert_eq!(meta.mode() & 0o7777, 0o600);
@@ -369,6 +369,7 @@ mod tests {
                     assert_preserved_file(&path, meta.ino());
                     journal.write_all(&job.to_be_bytes())?;
                     if job == 7 {
+                        stage.write_all(b"x")?;
                         return Err(io::ErrorKind::StorageFull.into());
                     }
                     Log::recorded(stage)
@@ -380,12 +381,17 @@ mod tests {
                 drop(result.unwrap());
             }
             let (partial, stage_inode, journal_inode) = created.unwrap();
-            assert_preserved_file(&partial, stage_inode);
-            journals.push((path, journal_inode, job));
-            // The second job must also preserve the first job's journal.
-            for (path, inode, job) in &journals {
+            let staged = if job == 7 { vec![b'x'] } else { Vec::new() };
+            files.push((partial, stage_inode, staged));
+            files.push((path, journal_inode, job.to_be_bytes().to_vec()));
+            // The second job must also preserve both files left by the failed job.
+            for (path, inode, expected) in &files {
                 assert_preserved_file(path, *inode);
-                assert_eq!(fs::read(path).unwrap(), job.to_be_bytes());
+                assert_eq!(
+                    fs::read(path).unwrap(),
+                    *expected,
+                    "changed file at {path:?}"
+                );
             }
         }
         assert_entry_absent(&dir.join("final"));
