@@ -142,7 +142,7 @@ impl<J: Journal> LinuxStore<J> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Log, assert_entry_absent, create_fixture};
+    use super::super::tests::{Log, assert_entry_absent, create_fixture, load_fixture};
     use super::*;
     use std::{
         fs,
@@ -862,6 +862,62 @@ mod tests {
         assert_ne!(retry.stage.metadata()?.ino(), saved.stage_inode);
         drop(retry);
         saved.assert_preserved(&dir, &journal)?;
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn exit_before_journal_write_preserves_unbound_stage() -> io::Result<()> {
+        const CHILD: &str = "LUCIFER_TEST_EXIT_BEFORE_JOURNAL";
+        const STAGED: i32 = 74;
+        if let Some(path) = std::env::var_os(CHILD) {
+            create_fixture(
+                File::open(path)?,
+                "final",
+                7,
+                b"x",
+                4096,
+                |_, _, mut stage| {
+                    stage.write_all(b"x")?;
+                    std::process::exit(STAGED);
+                },
+            )?;
+            panic!("initializer did not exit");
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-empty-journal-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env(CHILD, &dir)
+            .status()?;
+        assert_eq!(status.code(), Some(STAGED));
+
+        let journal = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let journal_inode = fs::symlink_metadata(&journal)?.ino();
+        assert_eq!(fs::read(&journal)?, b"");
+        // Only the test inspects the directory to locate the unbound stage.
+        let mut entries = fs::read_dir(&dir)?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|entry| entry.file_name() != ".lucifer");
+        let partial = entries.next().expect("missing stage").path();
+        assert!(entries.next().is_none());
+        let stage_inode = fs::symlink_metadata(&partial)?.ino();
+
+        for _ in 0..2 {
+            let result = LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                Some(io::ErrorKind::UnexpectedEof)
+            );
+            assert_preserved_file(&partial, stage_inode);
+            assert_eq!(fs::read(&partial)?, b"x");
+            assert_preserved_file(&journal, journal_inode);
+            assert_eq!(fs::read(&journal)?, b"");
+            assert_entry_absent(&dir.join("final"));
+        }
         fs::remove_dir_all(dir)
     }
 

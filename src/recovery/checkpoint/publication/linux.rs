@@ -663,7 +663,7 @@ mod tests {
     }
 
     // Test fixture only. Reconstruct the binding from disk after interruption.
-    fn load_fixture(mut file: File) -> io::Result<Log> {
+    pub(super) fn load_fixture(mut file: File) -> io::Result<Log> {
         use std::io::Read;
         let mut word = [0; 8];
         file.read_exact(&mut word)?;
