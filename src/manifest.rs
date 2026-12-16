@@ -237,6 +237,16 @@ mod tests {
     }
 
     #[test]
+    fn reject_zero_chunk_size() {
+        let mut bytes = fixture();
+        bytes[10..14].fill(0);
+        assert_eq!(
+            Manifest::parse(&bytes, None).unwrap_err(),
+            Error::InvalidLayout
+        );
+    }
+
+    #[test]
     fn reject_bad_header_fields_without_allocating_by_count() {
         for (offset, error) in [
             (0, Error::UnsupportedVersion),
