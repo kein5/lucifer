@@ -1879,12 +1879,18 @@ mod tests {
         assert_ne!(other.id(), saved.manifest_id);
         let mismatched = recover(&saved, &other, 0, 94).err();
         assert_entry_absent(&path);
-        let matched = recover(&saved, &manifest, 0, 95).err();
-        assert_eq!(fs::read(&moved)?, b"partmore!");
-        assert_eq!(fs::read(&entry)?, record);
-        assert!(
-            matches!(matched, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound)
-        );
+        for (nonce, generation) in [(95, 0), (96, u64::MAX)] {
+            let error = recover(&saved, &manifest, generation, nonce).err();
+            assert!(
+                matches!(&error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound),
+                "generation {generation}, got {error:?}"
+            );
+            assert_entry_absent(&path);
+            assert!(correction.get().is_none());
+            assert_eq!(fs::read(&moved)?, b"partmore!");
+            assert_eq!(fs::read(&entry)?, record);
+            assert_entry_absent(&dir.join("final"));
+        }
         for error in [mismatched, missing, oversized, exhausted] {
             assert!(
                 matches!(error, Some(RecoveryError::Binding(BindingError::Conflict))),
@@ -1893,7 +1899,7 @@ mod tests {
         }
 
         fs::rename(&moved, &path)?;
-        for (nonce, generation) in [(96, 0), (97, u64::MAX)] {
+        for (nonce, generation) in [(97, 0), (98, u64::MAX)] {
             let error = recover(&saved, &manifest, generation, nonce).err();
             assert!(
                 matches!(&error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData),
@@ -1911,7 +1917,7 @@ mod tests {
             .open(&path)?
             .set_len(manifest.layout().size())?;
         assert!(matches!(
-            recover(&saved, &manifest, u64::MAX, 98),
+            recover(&saved, &manifest, u64::MAX, 99),
             Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
         ));
         assert!(correction.get().is_none());
@@ -1920,7 +1926,7 @@ mod tests {
         assert_entry_absent(&dir.join("final"));
 
         // Replay the last generation that still leaves room for a correction.
-        let receiver = recover(&saved, &manifest, u64::MAX - 1, 99).unwrap();
+        let receiver = recover(&saved, &manifest, u64::MAX - 1, 100).unwrap();
         assert_eq!(receiver.generation, Some(u64::MAX));
         assert!(StageIdentity::from(&receiver.store.stage.metadata()?) == log.stage_identity()?);
         assert_eq!(correction.get().unwrap(), &[0]);
