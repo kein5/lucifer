@@ -65,6 +65,8 @@ Host lab
     PasswordAuthentication no
     KbdInteractiveAuthentication no
     UpdateHostKeys no
+    PermitLocalCommand yes
+    LocalCommand echo banner
 Host *
     ProxyCommand /bin/false
 EOF
