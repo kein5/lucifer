@@ -135,7 +135,15 @@ mod tests {
 
     #[test]
     fn round_trip_repeated_digests_at_boundaries() {
-        for size in [0, 1, 4_194_303, 4_194_304, 8_388_608, 1 << 40] {
+        for size in [
+            0,
+            1,
+            4_194_303,
+            4_194_304,
+            8_388_608,
+            4_294_967_297,
+            1 << 40,
+        ] {
             let layout = Layout::new(size).unwrap();
             let chunks = vec![[42; 32]; layout.count() as usize];
             let bytes = encode(layout, &[1; 32], &chunks).unwrap();
