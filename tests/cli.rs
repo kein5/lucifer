@@ -277,12 +277,14 @@ fn remote_paths_reject_reserved_device_components() {
         "lab:LPT9",
         "lab:Com¹.txt",
         "lab:lpt³/secret",
+        "lab:a月/CON",
     ] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
     }
     for remote in [
         "lab:console",
+        "lab:a月",
         "lab:.nul",
         "lab:com10",
         "lab:lpt0",
