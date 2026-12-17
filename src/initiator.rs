@@ -45,7 +45,7 @@ pub struct StdioOutcome<E> {
 /// Keep this error until the SSH child exits. Drop it before reopening the request.
 #[derive(Debug)]
 pub struct PreparationError {
-    pub error: io::Error,
+    error: io::Error,
     _index: LockedIndex,
 }
 

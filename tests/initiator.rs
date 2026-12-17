@@ -505,6 +505,24 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
         assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         drop(result);
     }
+    let pending = open().unwrap();
+    let index = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let displaced = path.join("displaced");
+    fs::rename(&index, &displaced).unwrap();
+    let result = pending.pull_over_stdio(
+        binding,
+        attempt,
+        dir.try_clone().unwrap(),
+        &canonical,
+        &mut std::io::empty(),
+        &mut output,
+    );
+    fs::rename(&displaced, &index).unwrap();
+    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::NotFound));
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(result);
+    assert!(open().unwrap().plan().unwrap().is_none());
+
     drop(open().unwrap().save_plan(&binding, &canonical).unwrap());
     let pending = open().unwrap();
     let attempt = pending.new_attempt().unwrap();
