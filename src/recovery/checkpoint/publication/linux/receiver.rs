@@ -1,5 +1,7 @@
 mod disk;
+mod replay;
 pub use disk::DiskJournal;
+pub use replay::{Publication, ReceiverReplay, replay};
 
 use super::{Binding, File, Manifest, StageIdentity, stage};
 use crate::recovery::{checkpoint::publication::PARTIAL_PREFIX, journal::header};
@@ -135,6 +137,119 @@ mod tests {
         expected.extend(b"LCR1");
         expected.extend(blake3::hash(&expected).as_bytes());
         assert_eq!(&bytes[saved.consumed..], &expected[saved.consumed..]);
+        let checkpoint = saved.consumed + journal::RECORD;
+        let intent = checkpoint + 68;
+        for end in saved.consumed..=bytes.len() {
+            let result = replay(&bytes[..end])?;
+            let expected = if end == bytes.len() {
+                (Publication::Receipt, end)
+            } else if end >= intent {
+                (Publication::Intent, intent)
+            } else if end >= checkpoint {
+                (Publication::Staging, checkpoint)
+            } else {
+                (Publication::Staging, saved.consumed)
+            };
+            assert_eq!(
+                (result.publication, result.valid_end),
+                expected,
+                "cut {end}"
+            );
+            assert_eq!(result.checkpoints.generation, u64::from(end >= checkpoint));
+        }
+        for index in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 1;
+            assert!(matches!(replay(&damaged), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+        let mut wrong_digest = bytes[..intent - 32].to_vec();
+        wrong_digest[checkpoint + 4] ^= 1;
+        wrong_digest.extend(blake3::hash(&wrong_digest).as_bytes());
+        assert!(replay(&wrong_digest).is_err());
+        for end in [intent - 1, bytes.len() - 1] {
+            let mut torn = bytes[..end].to_vec();
+            torn[end - 1] ^= 1;
+            assert!(replay(&torn).is_err());
+        }
+        for (offset, suffix) in [
+            (saved.consumed, b"LCI".as_slice()),
+            (checkpoint, b"LCP"),
+            (checkpoint, b"LCR1"),
+            (checkpoint, b"LX"),
+            (intent, b"LCI1"),
+            (intent, b"LCP1"),
+            (bytes.len(), b"L"),
+        ] {
+            let mut invalid = bytes[..offset].to_vec();
+            invalid.extend(suffix);
+            assert!(replay(&invalid).is_err(), "{offset} {suffix:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intent_binds_the_exact_checkpoint_history_even_when_empty() -> io::Result<()> {
+        use super::super::Journal;
+        use crate::layout::CHUNK_SIZE;
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-history-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        for size in [0, u64::from(CHUNK_SIZE) + 1] {
+            let name = format!("{PARTIAL_PREFIX}{size:032x}");
+            let stage = File::create_new(dir.join(&name))?;
+            stage.set_len(size)?;
+            let path = dir.join(format!("journal-{size}"));
+            let layout = Layout::new(size).unwrap();
+            let canonical = plan(&mut io::repeat(0).take(size), layout, None).unwrap();
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            let request = fixture_binding(&manifest);
+            let mut writer = DiskJournal::initialize(
+                File::create_new(&path)?,
+                &name,
+                &stage,
+                request,
+                &canonical,
+            )?;
+            if size != 0 {
+                writer.append(1, &[1])?;
+                writer.sync()?;
+                writer.append(2, &[0])?;
+                writer.sync()?;
+            }
+            let end = fs::read(&path)?.len();
+            writer.sync_intent(&stage, *manifest.file_digest())?;
+            writer.sync_receipt()?;
+            let mut bytes = fs::read(path)?;
+            let result = replay(&bytes)?;
+            assert!(result.header.binding == request);
+            assert!(result.header.identity == StageIdentity::from(&stage.metadata()?));
+            assert_eq!(result.header.name, name);
+            assert_eq!(result.publication, Publication::Receipt);
+            if size == 0 {
+                assert!(result.checkpoints.recorded.is_empty());
+                for cut in end..bytes.len() {
+                    assert_eq!(
+                        replay(&bytes[..cut])?.valid_end,
+                        if cut < end + 68 { end } else { end + 68 }
+                    );
+                }
+                bytes.truncate(end);
+                bytes.extend(b"LCP");
+            } else {
+                assert_eq!(result.checkpoints.recorded, [1, 0]);
+                let split = end - journal::RECORD;
+                bytes[split - journal::RECORD..split].copy_from_slice(&journal::encode(
+                    layout,
+                    1,
+                    &[0],
+                )?);
+                bytes[split..end].copy_from_slice(&journal::encode(layout, 2, &[1])?);
+                assert_eq!(replay(&bytes[..end])?.checkpoints.recorded, [0, 1]);
+            }
+            assert!(matches!(replay(&bytes), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
