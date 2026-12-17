@@ -350,3 +350,21 @@ fn remote_paths_exclude_staging_components_but_allow_similar_names() {
         check(&["pull", remote, "local"], code);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_stderr_does_not_change_ssh_exit_codes() {
+    for (args, expected) in [
+        (&["agent", "--stdio"][..], 4),
+        (&["push", "local", "missing:file"], 4),
+        (&["pull", "lab:file", "local"], 8),
+        (&["push", "local", "incompatible:file"], 8),
+        (&["push"], 2),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = xfer().args(args).stderr(writer).output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
