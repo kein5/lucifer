@@ -490,8 +490,9 @@ Repeat the retry with one change per run.
   failure (5). In all three cases, preserve the files and stop before
   opening the source.
 - Start instead from a verified, resumable stage before publication intent.
-  Change the source so its digest differs from the saved plan. Expect a
-  source change (10). Preserve the stage and leave the final name absent.
+  Change the source so its digest differs from the file digest in the
+  bound manifest. Expect a source change (10). Preserve the stage and
+  leave the final name absent.
 
 ### Recovery acceptance (P-03)
 
@@ -533,6 +534,6 @@ evidence and consequences here.
 | Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
 | Linux quota (363, 2026-12-16) | Enforce effective-user limits when available. Unsupported queries leave allocation risk. | Blocking unsupported systems prevents staging. Grace periods can expire during a transfer. |
 | Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
-| Result query (P-05, 2026-12-16) | Query before reading the source. A retry can require a full read of the final file. Success confirms the original job even if the source now differs. | Rebuilding the plan first prevents confirmation after source removal. |
+| Result query (P-05, 2026-12-16) | Query before reading the source. A retry can require a full read of the final file. Success confirms the original job even if the source now differs. If the first connection fails and only the index entry remains, the request cannot resume automatically. | Rebuilding the plan first prevents confirmation after source removal. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
