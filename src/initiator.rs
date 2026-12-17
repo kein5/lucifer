@@ -27,7 +27,7 @@ use std::{
 /// Holds the exclusive request lock until drop.
 pub struct PendingJob {
     job: u128,
-    index: File,
+    index: LockedIndex,
     directory: File,
     name: CString,
     state: JobState,
@@ -155,10 +155,10 @@ impl PendingJob {
         validate_directory(directory)?;
         let name = CString::new(format!("job-{}", blake3::hash(request)))?;
         let (mut index, job) = match reopen_private(directory, &name, libc::O_RDWR) {
-            Ok(mut index) => {
-                index.try_lock()?;
-                let id = read_id(&mut index, request)?;
-                index.sync_all()?;
+            Ok(file) => {
+                let mut index = LockedIndex::acquire(file)?;
+                let id = read_id(&mut index.0, request)?;
+                index.0.sync_all()?;
                 (index, id)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -170,7 +170,7 @@ impl PendingJob {
         let job = u128::from_be_bytes(job);
         let pending = Self {
             job,
-            state: JobState::read(&mut index, job)?,
+            state: JobState::read(&mut index.0, job)?,
             index,
             directory: directory.try_clone()?,
             name,
@@ -181,7 +181,7 @@ impl PendingJob {
 
     fn validate_index(&self) -> io::Result<()> {
         validate_directory(&self.directory)?;
-        let opened = self.index.metadata()?;
+        let opened = self.index.0.metadata()?;
         validate_private(&opened)?;
         let named = lookup(&self.directory, &self.name, libc::O_PATH)?.metadata()?;
         validate_private(&named)?;
@@ -201,8 +201,8 @@ impl PendingJob {
 
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.validate_index()?;
-        self.index.write_all(bytes)?;
-        self.index.sync_all()?;
+        self.index.0.write_all(bytes)?;
+        self.index.0.sync_all()?;
         self.validate_index()
     }
 
@@ -299,13 +299,26 @@ impl PendingJob {
     }
 }
 
-impl Drop for PendingJob {
-    fn drop(&mut self) {
-        let _ = self.index.unlock();
+struct LockedIndex(File);
+
+impl LockedIndex {
+    fn acquire(file: File) -> io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
     }
 }
 
-fn create_job(directory: &File, name: &CStr, request: &[u8]) -> io::Result<(File, [u8; 16])> {
+impl Drop for LockedIndex {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn create_job(
+    directory: &File,
+    name: &CStr,
+    request: &[u8],
+) -> io::Result<(LockedIndex, [u8; 16])> {
     let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
     // SAFETY: the directory and "." live across openat, with mode_t for O_TMPFILE.
     let fd = unsafe {
@@ -320,16 +333,16 @@ fn create_job(directory: &File, name: &CStr, request: &[u8]) -> io::Result<(File
         return Err(io::Error::last_os_error());
     }
     // SAFETY: openat returned a fresh owned descriptor.
-    let mut index = unsafe { File::from_raw_fd(fd) };
-    index.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    index.try_lock()?;
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut index = LockedIndex::acquire(file)?;
     let id = nonce()?.to_be_bytes();
-    index.write_all(&record(id, request))?;
-    index.sync_all()?;
+    index.0.write_all(&record(id, request))?;
+    index.0.sync_all()?;
     // SAFETY: both descriptors and both C strings remain live across linkat.
     if unsafe {
         libc::linkat(
-            index.as_raw_fd(),
+            index.0.as_raw_fd(),
             c"".as_ptr(),
             directory.as_raw_fd(),
             name.as_ptr(),
