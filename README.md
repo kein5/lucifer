@@ -25,9 +25,13 @@ two machines. Its command is `xfer`. After an interruption, the receiver checks
 the saved chunks and requests only the missing or damaged ones. The destination
 name appears only after the receiver has verified the whole file.
 
-**Design stage.** The scaffold recognizes basic push and pull operands but cannot transfer files yet. The commands below
-describe the planned interface. No release is available. The registry packages
-named `xfer` and `lucifer` belong to other projects.
+**Current build.** `xfer` checks command syntax only. It cannot transfer files.
+The first two examples below pass the syntax check and exit with code `8`
+(transfer unavailable). The third prints usage and exits with code `2`
+because this build does not support `--transport`.
+
+No release is available. The registry packages named `xfer` and `lucifer`
+belong to other projects.
 
 ## Planned use
 
