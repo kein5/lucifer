@@ -1,0 +1,528 @@
+mod disk;
+mod replay;
+pub use disk::DiskJournal;
+pub use replay::{Publication, ReceiverReplay, replay};
+
+use super::{Attempt, Binding, File, LinuxStore, Manifest, StageIdentity, stage};
+use crate::recovery::{
+    checkpoint::{
+        batch::ReceiveError,
+        confirmation,
+        publication::{PARTIAL_PREFIX, StdioError},
+    },
+    journal::{self, header},
+    reconcile::Direction,
+};
+use std::io;
+
+const MAGIC: &[u8; 4] = b"LST1";
+const NAME: usize = PARTIAL_PREFIX.len() + 32;
+const BODY: usize = MAGIC.len() + NAME + 8 + 8;
+pub const STAGE_BYTES: usize = BODY + 32;
+
+#[derive(Debug)]
+pub enum ReceiveNewError {
+    Start(io::Error),
+    Manifest(crate::manifest::Error),
+    Create(io::Error),
+    Receive(ReceiveError),
+    Commit(StdioError),
+}
+
+#[derive(Clone, Copy)]
+pub enum ReceiveControl {
+    Push { start: u64, completion: u64 },
+    Pull { completion: u64 },
+}
+
+/// Supply the authenticated binding, parent and stream after manifest exchange.
+/// Push waits for STRT before staging. For pull, sync the local start record first.
+pub fn receive_new_over_stdio(
+    parent: File,
+    request: Binding<'_>,
+    canonical: &[u8],
+    nonce: u128,
+    control: ReceiveControl,
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+) -> Result<(), ReceiveNewError> {
+    let manifest =
+        Manifest::parse(canonical, request.expected.as_ref()).map_err(ReceiveNewError::Manifest)?;
+    let header = header::encoded_len(&request, canonical.len()).map_err(ReceiveNewError::Create)?;
+    let number = match (request.direction, control) {
+        (Direction::Pull, ReceiveControl::Pull { completion }) => completion,
+        (Direction::Push, ReceiveControl::Push { start, completion }) if start != completion => {
+            let attempt = Attempt {
+                job: request.job,
+                nonce,
+            };
+            confirmation::read_start(input, attempt, start, request.manifest_id)
+                .map_err(ReceiveNewError::Start)?;
+            completion
+        }
+        _ => return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into())),
+    };
+    let checkpoints = manifest.layout().count() as usize * journal::RECORD;
+    const INTENT: usize = 4 + 32 + 32;
+    const RECEIPT: usize = 4 + 32;
+    let metadata = header + STAGE_BYTES + checkpoints + INTENT + RECEIPT;
+    let receiver = LinuxStore::create(
+        parent,
+        &request,
+        &manifest,
+        nonce,
+        metadata as u64,
+        |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
+    )
+    .map_err(ReceiveNewError::Create)?;
+    receiver
+        .receive_all(&manifest, &mut *input, &mut *output)
+        .map_err(ReceiveNewError::Receive)?
+        .commit_over_stdio(&manifest, request.expected.as_ref(), number, input, output)
+        .map_err(ReceiveNewError::Commit)
+}
+
+pub struct ReceiverHeader<'a> {
+    pub binding: Binding<'a>,
+    pub manifest: Manifest<'a>,
+    pub name: &'a str,
+    pub identity: StageIdentity,
+    pub consumed: usize,
+}
+
+/// Append the Linux stage identity to LJB1. The checksum covers both records.
+pub fn encode(request: &Binding, canonical: &[u8], name: &str, file: &File) -> io::Result<Vec<u8>> {
+    stage::partial_name(name)?;
+    let identity = StageIdentity::from(&file.metadata()?);
+    let mut bytes = header::encode(request, canonical)?;
+    bytes.reserve_exact(STAGE_BYTES);
+    bytes.extend(MAGIC);
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend(identity.device.to_be_bytes());
+    bytes.extend(identity.inode.to_be_bytes());
+    bytes.extend(blake3::hash(&bytes).as_bytes());
+    Ok(bytes)
+}
+
+/// Return the saved binding for LinuxStore to compare with the authenticated request
+/// before reopening the stage and checking its identity.
+pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
+    let invalid = io::ErrorKind::InvalidData;
+    let job = header::decode(bytes)?;
+    let consumed = job.consumed + STAGE_BYTES;
+    let (body, checksum) = bytes
+        .get(..consumed)
+        .ok_or(invalid)?
+        .split_last_chunk::<32>()
+        .ok_or(invalid)?;
+    if blake3::hash(body).as_bytes() != checksum {
+        return Err(invalid.into());
+    }
+    let fields = body[job.consumed..].strip_prefix(MAGIC).ok_or(invalid)?;
+    let (fields, inode) = fields.split_last_chunk::<8>().ok_or(invalid)?;
+    let (name, device) = fields.split_last_chunk::<8>().ok_or(invalid)?;
+    let name = std::str::from_utf8(name).map_err(|_| invalid)?;
+    stage::partial_name(name).map_err(|_| invalid)?;
+    Ok(ReceiverHeader {
+        binding: job.binding,
+        manifest: job.manifest,
+        name,
+        identity: StageIdentity {
+            device: u64::from_be_bytes(*device),
+            inode: u64::from_be_bytes(*inode),
+        },
+        consumed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{Log, create_fixture, fixture_binding};
+    use super::*;
+    use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
+    use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn oversized_binding_leaves_the_destination_directory_empty() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-oversize-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let source = vec![b'x'; header::MAX_HEADER];
+        let request = Binding {
+            source: &source,
+            ..fixture_binding(&manifest)
+        };
+        let mut output = Vec::new();
+        let result = receive_new_over_stdio(
+            File::open(&dir)?,
+            request,
+            &canonical,
+            91,
+            ReceiveControl::Push {
+                start: 1,
+                completion: 2,
+            },
+            &mut io::empty(),
+            &mut output,
+        );
+        let empty = fs::read_dir(&dir)?.next().is_none();
+        fs::remove_dir_all(dir)?;
+        assert!(
+            matches!(result, Err(ReceiveNewError::Create(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert!(empty);
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt() -> io::Result<()> {
+        check_stdio_completion(Direction::Push)?;
+        check_stdio_completion(Direction::Pull)
+    }
+
+    fn check_stdio_completion(direction: Direction) -> io::Result<()> {
+        use crate::initiator::PendingJob;
+        use crate::sender::linux::rooted::RootedSource;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-disk-stdio-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::write(dir.join("source"), b"payload")?;
+        let parent = File::open(&dir)?;
+        let source = RootedSource::plan(&parent, "source", None).unwrap();
+        let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
+            let (sender, peer) = UnixStream::pair()?;
+            let timeout = Some(std::time::Duration::from_secs(10));
+            sender.set_read_timeout(timeout)?;
+            peer.set_read_timeout(timeout)?;
+            let (attempt, pull) = match direction {
+                Direction::Push => {
+                    let pending = PendingJob::open(&parent, b"push")?;
+                    let attempt = pending.new_attempt()?;
+                    let request = Binding {
+                        job: attempt.job,
+                        ..fixture_binding(&Manifest::parse(source.canonical(), None).unwrap())
+                    };
+                    scope.spawn(move || {
+                        let outcome = pending
+                            .push_over_stdio(&request, attempt, source, &mut &sender, &mut &sender)
+                            .unwrap();
+                        outcome.transfer.unwrap();
+                    });
+                    (attempt, None)
+                }
+                Direction::Pull => {
+                    let pending = PendingJob::open(&parent, b"pull")?;
+                    let attempt = pending.new_attempt()?;
+                    scope.spawn(move || {
+                        let mut output = io::BufWriter::new(&sender);
+                        source
+                            .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
+                            .unwrap();
+                    });
+                    (attempt, Some(pending))
+                }
+            };
+            let canonical = crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap();
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            let request = Binding {
+                job: attempt.job,
+                direction,
+                ..fixture_binding(&manifest)
+            };
+            if let Some(pending) = pull {
+                let outcome = pending.pull_over_stdio(
+                    request,
+                    attempt,
+                    parent.try_clone()?,
+                    &canonical,
+                    &mut &peer,
+                    &mut &peer,
+                )?;
+                outcome.transfer.unwrap();
+                assert!(outcome.pending.has_started());
+            } else {
+                receive_new_over_stdio(
+                    parent.try_clone()?,
+                    request,
+                    &canonical,
+                    attempt.nonce,
+                    ReceiveControl::Push {
+                        start: 3,
+                        completion: 4,
+                    },
+                    &mut &peer,
+                    &mut &peer,
+                )
+                .unwrap();
+            }
+            Ok((request, manifest.layout()))
+        })?;
+        let destination = dir.join(request.final_name);
+        let identity = StageIdentity::from(&destination.metadata()?);
+        let bytes = fs::read(dir.join(format!(".lucifer/job-{:032x}", request.job)))?;
+        let published = fs::read(destination)?;
+        fs::remove_dir_all(dir)?;
+        assert_eq!(published, b"payload");
+        let saved = decode(&bytes)?;
+        assert!(saved.binding == request && saved.identity == identity);
+        let mut expected = bytes[..saved.consumed].to_vec();
+        expected.extend(journal::encode(layout, 1, &[0])?);
+        expected.extend(b"LCI1");
+        expected.extend(blake3::hash(b"payload").as_bytes());
+        expected.extend(blake3::hash(&expected).as_bytes());
+        expected.extend(b"LCR1");
+        expected.extend(blake3::hash(&expected).as_bytes());
+        assert_eq!(&bytes[saved.consumed..], &expected[saved.consumed..]);
+        let checkpoint = saved.consumed + journal::RECORD;
+        let intent = checkpoint + 68;
+        for end in saved.consumed..=bytes.len() {
+            let result = replay(&bytes[..end])?;
+            let expected = if end == bytes.len() {
+                (Publication::Receipt, end)
+            } else if end >= intent {
+                (Publication::Intent, intent)
+            } else if end >= checkpoint {
+                (Publication::Staging, checkpoint)
+            } else {
+                (Publication::Staging, saved.consumed)
+            };
+            assert_eq!(
+                (result.publication, result.valid_end),
+                expected,
+                "cut {end}"
+            );
+            assert_eq!(result.checkpoints.generation, u64::from(end >= checkpoint));
+        }
+        for index in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 1;
+            assert!(matches!(replay(&damaged), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+        let mut wrong_digest = bytes[..intent - 32].to_vec();
+        wrong_digest[checkpoint + 4] ^= 1;
+        wrong_digest.extend(blake3::hash(&wrong_digest).as_bytes());
+        assert!(replay(&wrong_digest).is_err());
+        for end in [intent - 1, bytes.len() - 1] {
+            let mut torn = bytes[..end].to_vec();
+            torn[end - 1] ^= 1;
+            assert!(replay(&torn).is_err());
+        }
+        for (offset, suffix) in [
+            (saved.consumed, b"LCI".as_slice()),
+            (checkpoint, b"LCP"),
+            (checkpoint, b"LCR1"),
+            (checkpoint, b"LX"),
+            (intent, b"LCI1"),
+            (intent, b"LCP1"),
+            (bytes.len(), b"L"),
+        ] {
+            let mut invalid = bytes[..offset].to_vec();
+            invalid.extend(suffix);
+            assert!(replay(&invalid).is_err(), "{offset} {suffix:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intent_binds_the_exact_checkpoint_history_even_when_empty() -> io::Result<()> {
+        use super::super::Journal;
+        use crate::layout::CHUNK_SIZE;
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-history-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        for size in [0, u64::from(CHUNK_SIZE) + 1] {
+            let name = format!("{PARTIAL_PREFIX}{size:032x}");
+            let stage = File::create_new(dir.join(&name))?;
+            stage.set_len(size)?;
+            let path = dir.join(format!("journal-{size}"));
+            let layout = Layout::new(size).unwrap();
+            let canonical = plan(&mut io::repeat(0).take(size), layout, None).unwrap();
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            let request = fixture_binding(&manifest);
+            let mut writer = DiskJournal::initialize(
+                File::create_new(&path)?,
+                &name,
+                &stage,
+                request,
+                &canonical,
+            )?;
+            if size != 0 {
+                writer.append(1, &[1])?;
+                writer.sync()?;
+                writer.append(2, &[0])?;
+                writer.sync()?;
+            }
+            let end = fs::read(&path)?.len();
+            writer.sync_intent(&stage, *manifest.file_digest())?;
+            writer.sync_receipt()?;
+            let mut bytes = fs::read(path)?;
+            let result = replay(&bytes)?;
+            assert!(result.header.binding == request);
+            assert!(result.header.identity == StageIdentity::from(&stage.metadata()?));
+            assert_eq!(result.header.name, name);
+            assert_eq!(result.publication, Publication::Receipt);
+            if size == 0 {
+                assert!(result.checkpoints.recorded.is_empty());
+                for cut in end..bytes.len() {
+                    assert_eq!(
+                        replay(&bytes[..cut])?.valid_end,
+                        if cut < end + 68 { end } else { end + 68 }
+                    );
+                }
+                bytes.truncate(end);
+                bytes.extend(b"LCP");
+            } else {
+                assert_eq!(result.checkpoints.recorded, [1, 0]);
+                let split = end - journal::RECORD;
+                bytes[split - journal::RECORD..split].copy_from_slice(&journal::encode(
+                    layout,
+                    1,
+                    &[0],
+                )?);
+                bytes[split..end].copy_from_slice(&journal::encode(layout, 2, &[1])?);
+                assert_eq!(replay(&bytes[..end])?.checkpoints.recorded, [0, 1]);
+            }
+            assert!(matches!(replay(&bytes), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restores_the_recorded_stage_and_preserves_the_first_checkpoint() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-record-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let layout = Layout::new(1).unwrap();
+        let canonical = plan(&mut &b"x"[..], layout, None).unwrap();
+        let request = fixture_binding(&Manifest::parse(&canonical, None).unwrap());
+        let mut created = None;
+        drop(create_fixture(
+            File::open(&dir)?,
+            request.final_name,
+            request.job,
+            b"x",
+            4096,
+            |_, _| Ok(()),
+            |mut file, name, stage| {
+                created = Some((name.to_owned(), StageIdentity::from(&stage.metadata()?)));
+                file.write_all(&encode(&request, &canonical, name, stage)?)?;
+                file.write_all(&journal::encode(layout, 1, &[0])?)?;
+                Log::recorded(stage)
+            },
+        )?);
+        let bytes = fs::read(dir.join(format!(".lucifer/job-{:032x}", request.job)))?;
+        let saved = decode(&bytes)?;
+        let (name, identity) = created.unwrap();
+        assert!(saved.binding == request);
+        assert_eq!(saved.name, name);
+        assert!(saved.identity == identity);
+        assert_eq!(
+            journal::replay(saved.manifest.layout(), 0, &bytes[saved.consumed..])?.recorded,
+            [0]
+        );
+        fs::remove_dir_all(dir)?;
+        check_invalid_records(&bytes[..saved.consumed], request, &canonical)
+    }
+
+    fn check_invalid_records(bytes: &[u8], request: Binding, canonical: &[u8]) -> io::Result<()> {
+        let other_agent = Binding {
+            agent: b"other",
+            ..request
+        };
+        assert!(matches!(
+            decode(bytes)?
+                .binding
+                .validate_request(&other_agent, &Manifest::parse(canonical, None).unwrap()),
+            Err(crate::recovery::reconcile::BindingError::Conflict)
+        ));
+        let header_len = header::decode(bytes)?.consumed;
+        for end in header_len..bytes.len() {
+            assert!(decode(&bytes[..end]).is_err());
+        }
+        let other = Binding { job: 8, ..request };
+        let mut spliced = header::encode(&other, canonical)?;
+        spliced.extend_from_slice(&bytes[header_len..]);
+        assert!(decode(&spliced).is_err());
+        let mut invalid = bytes.to_vec();
+        let (body, checksum) = invalid.split_last_chunk_mut::<32>().unwrap();
+        body[header_len + MAGIC.len()] = b'/';
+        *checksum = *blake3::hash(body).as_bytes();
+        assert!(matches!(decode(&invalid), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        Ok(())
+    }
+
+    #[test]
+    fn receive_push_requires_current_permission_before_staging() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-push-start-{}", std::process::id()));
+        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let request = fixture_binding(&Manifest::parse(&canonical, None).unwrap());
+        let start = |nonce, manifest_id| {
+            let mut frame = Vec::new();
+            let attempt = Attempt {
+                job: request.job,
+                nonce,
+            };
+            confirmation::write_start(&mut frame, attempt, 1, manifest_id).unwrap();
+            frame
+        };
+        let pull = Binding {
+            direction: Direction::Pull,
+            ..request
+        };
+        let current = start(91, request.manifest_id);
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let push = ReceiveControl::Push {
+            start: 1,
+            completion: 2,
+        };
+        for (case, request, control, input) in [
+            ("missing", request, push, Vec::new()),
+            ("stale", request, push, start(90, request.manifest_id)),
+            ("other manifest", request, push, start(91, [0; 32])),
+            (
+                "other number",
+                request,
+                ReceiveControl::Push {
+                    start: 3,
+                    completion: 2,
+                },
+                current.clone(),
+            ),
+            (
+                "reused number",
+                request,
+                ReceiveControl::Push {
+                    start: 1,
+                    completion: 1,
+                },
+                current.clone(),
+            ),
+            ("pull", pull, push, current.clone()),
+            (
+                "local authorization",
+                request,
+                ReceiveControl::Pull { completion: 2 },
+                current,
+            ),
+        ] {
+            let mut output = Vec::new();
+            let result = receive_new_over_stdio(
+                File::open(&dir)?,
+                request,
+                &canonical,
+                91,
+                control,
+                &mut input.as_slice(),
+                &mut output,
+            );
+            let empty = fs::read_dir(&dir)?.next().is_none();
+            assert!(empty && output.is_empty(), "{case}: {result:?}");
+            assert!(matches!(result, Err(ReceiveNewError::Start(_))), "{case}");
+        }
+        fs::remove_dir_all(dir)
+    }
+}

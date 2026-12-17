@@ -1,0 +1,387 @@
+//! The initiator's private index of pending transfers.
+
+use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
+use crate::recovery::{
+    checkpoint::{
+        batch::Attempt,
+        publication::linux::receiver::{ReceiveControl, ReceiveNewError, receive_new_over_stdio},
+    },
+    journal::header,
+    reconcile::{Binding, Direction},
+};
+use crate::sender::linux::rooted::{RootedSource, StdioError};
+use std::{
+    ffi::{CStr, CString},
+    fs::File,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
+    },
+    path::{self, Path},
+};
+
+/// Holds the exclusive request lock until drop.
+pub struct PendingJob {
+    job: u128,
+    index: LockedIndex,
+    directory: File,
+    name: CString,
+    state: JobState,
+}
+
+pub type PushOutcome = StdioOutcome<StdioError>;
+
+#[must_use]
+pub struct StdioOutcome<E> {
+    /// Keep the request locked until the SSH child exits, even on transfer failure.
+    pub pending: PendingJob,
+    pub transfer: Result<(), E>,
+}
+
+enum JobState {
+    Requested,
+    Planned(Vec<u8>),
+    Started(Vec<u8>),
+}
+
+/// Open or create `.xfer` for [`PendingJob::open`] before connecting.
+/// Supply an absolute home path with trusted ancestors. Neither the home
+/// directory itself nor `.xfer` may be a symlink.
+pub fn open_index_directory(home: &std::path::Path) -> io::Result<File> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+    if !home.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let home = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(home.components().as_path())?;
+    let meta = home.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // SAFETY: the home descriptor and the C string stay live across mkdirat.
+    if unsafe { libc::mkdirat(home.as_raw_fd(), c".xfer".as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let directory = lookup(&home, c".xfer", libc::O_DIRECTORY)?;
+    validate_directory(&directory)?;
+    home.sync_all()?;
+    Ok(directory)
+}
+
+fn start_record(plan: &[u8]) -> [u8; blake3::OUT_LEN] {
+    blake3::derive_key("lucifer xfer pending job start v1", plan)
+}
+
+impl JobState {
+    fn read(index: &mut File, job: u128) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        index
+            .take((header::MAX_HEADER + blake3::OUT_LEN + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() {
+            return Ok(Self::Requested);
+        }
+        let saved = header::decode(&bytes)?;
+        if saved.binding.job != job {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let len = saved.consumed;
+        let (plan, tail) = bytes.split_at(len);
+        if tail.is_empty() {
+            return Ok(Self::Planned(bytes));
+        }
+        if tail != start_record(plan) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        bytes.truncate(len);
+        Ok(Self::Started(bytes))
+    }
+}
+
+impl PendingJob {
+    /// Open a pending copy from validated CLI operands before connecting.
+    /// The local path need not exist when retrying a completed transfer.
+    pub fn open_copy(
+        directory: &File,
+        direction: Direction,
+        local: &Path,
+        alias: &str,
+        remote: &str,
+    ) -> io::Result<Self> {
+        let local = path::absolute(local)?;
+        let mut request = b"LRQ1".to_vec();
+        request.push(match direction {
+            Direction::Push => 1,
+            Direction::Pull => 2,
+        });
+        for field in [
+            local.as_os_str().as_bytes(),
+            alias.as_bytes(),
+            remote.as_bytes(),
+        ] {
+            request.extend((field.len() as u64).to_be_bytes());
+            request.extend_from_slice(field);
+        }
+        Self::open(directory, &request)
+    }
+
+    /// Create one attempt for the SSH request and all its subsequent frames.
+    pub fn new_attempt(&self) -> io::Result<Attempt> {
+        Ok(Attempt {
+            job: self.job,
+            nonce: nonce()?,
+        })
+    }
+
+    /// Supply a stable, private directory and the canonical bytes of one request.
+    /// Exclude the attempt nonce. Keep the handle for the entire attempt.
+    /// Connect only after this returns a synced job ID.
+    pub fn open(directory: &File, request: &[u8]) -> io::Result<Self> {
+        if request.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        validate_directory(directory)?;
+        let name = CString::new(format!("job-{}", blake3::hash(request)))?;
+        let (mut index, job) = match reopen_private(directory, &name, libc::O_RDWR) {
+            Ok(file) => {
+                let mut index = LockedIndex::acquire(file)?;
+                let id = read_id(&mut index.0, request)?;
+                index.0.sync_all()?;
+                (index, id)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                create_job(directory, &name, request)?
+            }
+            Err(error) => return Err(error),
+        };
+        directory.sync_all()?;
+        let job = u128::from_be_bytes(job);
+        let pending = Self {
+            job,
+            state: JobState::read(&mut index.0, job)?,
+            index,
+            directory: directory.try_clone()?,
+            name,
+        };
+        pending.validate_index()?;
+        Ok(pending)
+    }
+
+    fn validate_index(&self) -> io::Result<()> {
+        validate_directory(&self.directory)?;
+        let opened = self.index.0.metadata()?;
+        validate_private(&opened)?;
+        let named = lookup(&self.directory, &self.name, libc::O_PATH)?.metadata()?;
+        validate_private(&named)?;
+        if named.dev() != opened.dev() || named.ino() != opened.ino() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    /// Compare the saved binding with the authenticated request before using the plan.
+    pub fn plan(&self) -> io::Result<Option<header::Header<'_>>> {
+        match &self.state {
+            JobState::Requested => Ok(None),
+            JobState::Planned(plan) | JobState::Started(plan) => header::decode(plan).map(Some),
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.validate_index()?;
+        self.index.0.write_all(bytes)?;
+        self.index.0.sync_all()?;
+        self.validate_index()
+    }
+
+    /// Supply the authenticated binding. Saving the plan does not grant permission to start.
+    pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
+        if binding.job != self.job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let plan = header::encode(binding, canonical)?;
+        match &self.state {
+            JobState::Requested => {
+                self.append(&plan)?;
+                self.state = JobState::Planned(plan);
+            }
+            JobState::Planned(saved) | JobState::Started(saved) => {
+                self.validate_index()?;
+                if saved != &plan {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// True means the receiver may have acted. Query the saved job before any resend.
+    pub fn has_started(&self) -> bool {
+        matches!(self.state, JobState::Started(_))
+    }
+
+    /// Grant first permission only after this succeeds. An existing start returns AlreadyExists.
+    pub fn record_start(mut self) -> io::Result<Self> {
+        let plan = match &mut self.state {
+            JobState::Requested => return Err(io::ErrorKind::InvalidInput.into()),
+            JobState::Started(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            JobState::Planned(plan) => std::mem::take(plan),
+        };
+        self.append(&start_record(&plan))?;
+        self.state = JobState::Started(plan);
+        Ok(self)
+    }
+
+    /// Supply the authenticated binding and attempt from request 1.
+    /// The peer must use manifest 2, start 3 and completion 4.
+    /// A preparation error releases the lock before any frame is sent.
+    /// Check [`Self::has_started`] before planning the source. Query a started job first.
+    pub fn push_over_stdio(
+        self,
+        binding: &Binding<'_>,
+        attempt: Attempt,
+        source: RootedSource<'_>,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<PushOutcome> {
+        if binding.direction != Direction::Push || attempt.job != self.job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pending = self
+            .save_plan(binding, source.canonical())?
+            .record_start()?;
+        let transfer = source.serve_push_over_stdio(attempt, 2, 3, 4, input, output);
+        Ok(StdioOutcome { pending, transfer })
+    }
+
+    /// Supply the authenticated binding and parent after reading manifest 2
+    /// with the attempt from request 1. The sender must expect completion 3.
+    /// Query a started job before requesting another manifest.
+    pub fn pull_over_stdio(
+        self,
+        binding: Binding<'_>,
+        attempt: Attempt,
+        parent: File,
+        canonical: &[u8],
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<StdioOutcome<ReceiveNewError>> {
+        if binding.direction != Direction::Pull || attempt.job != self.job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pending = self.save_plan(&binding, canonical)?.record_start()?;
+        let transfer = receive_new_over_stdio(
+            parent,
+            binding,
+            canonical,
+            attempt.nonce,
+            ReceiveControl::Pull { completion: 3 },
+            input,
+            output,
+        );
+        Ok(StdioOutcome { pending, transfer })
+    }
+
+    pub fn job(&self) -> u128 {
+        self.job
+    }
+}
+
+struct LockedIndex(File);
+
+impl LockedIndex {
+    fn acquire(file: File) -> io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LockedIndex {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn create_job(
+    directory: &File,
+    name: &CStr,
+    request: &[u8],
+) -> io::Result<(LockedIndex, [u8; 16])> {
+    let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
+    // SAFETY: the directory and "." live across openat, with mode_t for O_TMPFILE.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            flags,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a fresh owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut index = LockedIndex::acquire(file)?;
+    let id = nonce()?.to_be_bytes();
+    index.0.write_all(&record(id, request))?;
+    index.0.sync_all()?;
+    // SAFETY: both descriptors and both C strings remain live across linkat.
+    if unsafe {
+        libc::linkat(
+            index.0.as_raw_fd(),
+            c"".as_ptr(),
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        )
+    } != 0
+    {
+        let error = io::Error::last_os_error();
+        return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+            io::ErrorKind::WouldBlock.into()
+        } else {
+            error
+        });
+    }
+    Ok((index, id))
+}
+
+const MAGIC: &[u8] = b"XFERJOB\x01";
+
+fn record(id: [u8; 16], request: &[u8]) -> Vec<u8> {
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend(id);
+    bytes.extend((request.len() as u64).to_be_bytes());
+    bytes.extend(request);
+    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+    bytes
+}
+
+fn read_id(index: &mut File, request: &[u8]) -> io::Result<[u8; 16]> {
+    let mut header = [0; MAGIC.len()];
+    let mut id = [0; 16];
+    index.read_exact(&mut header)?;
+    index.read_exact(&mut id)?;
+    let expected = record(id, request);
+    let mut tail = Vec::new();
+    let body = &expected[header.len() + id.len()..];
+    index.take(body.len() as u64).read_to_end(&mut tail)?;
+    if header != MAGIC || tail != body {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(id)
+}

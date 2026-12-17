@@ -2,6 +2,7 @@
 pub mod linux;
 
 use super::{CheckpointStore, Coordinator, Digest, Manifest, SourceConfirmation, readback};
+use crate::recovery::reconcile::{Action, Binding, Record, reconcile};
 use std::{fs::File, io};
 
 const PARTIAL_PREFIX: &str = ".lucifer-partial-";
@@ -48,6 +49,61 @@ pub enum Error {
     PublishedUncertain(io::Error),
 }
 
+#[derive(Debug)]
+pub enum StdioError {
+    /// No valid source confirmation arrived. Nothing was published.
+    Confirmation(io::Error),
+    /// Publication failed. The inner error says whether the file may be published.
+    Publication(Error),
+    /// The file is published and its receipt synced, but DONE may not have
+    /// reached the sender. The sender must query the receiver.
+    Published(io::Error),
+}
+
+/// Proof that the receiver synced the publication and its receipt.
+pub struct Completion {
+    attempt: super::batch::Attempt,
+    digest: Digest,
+}
+
+#[derive(Debug)]
+pub enum ReconcileError {
+    Action(Action),
+    Verification(readback::Error),
+}
+
+impl Completion {
+    /// Answer an authenticated retry under the original destination lock.
+    /// Supply a fresh attempt nonce and only report a receipt after sync.
+    /// Pass `None` only for confirmed absence, never for lookup errors.
+    pub fn reconcile<I: Eq>(
+        record: Record<'_, I>,
+        stage: Option<I>,
+        destination: Option<(I, &mut (impl io::Read + io::Seek))>,
+        manifest: &Manifest<'_>,
+        request: &Binding<'_>,
+        nonce: u128,
+    ) -> Result<Self, ReconcileError> {
+        let action = reconcile(record, stage, destination, manifest, request)
+            .map_err(ReconcileError::Verification)?;
+        if action != Action::Completed {
+            return Err(ReconcileError::Action(action));
+        }
+        Ok(Self {
+            attempt: super::batch::Attempt {
+                job: request.job,
+                nonce,
+            },
+            digest: *manifest.file_digest(),
+        })
+    }
+
+    /// Flush the result to the sender. A write error leaves the file published.
+    pub fn write(self, output: &mut impl io::Write, number: u64) -> io::Result<()> {
+        super::confirmation::send(output, self.attempt, number, b"DONE", self.digest)
+    }
+}
+
 impl<S: PublicationStore> Coordinator<S> {
     /// Use only a source confirmation authenticated for this job and attempt.
     /// Recover under the same binding after an uncertain outcome.
@@ -56,7 +112,7 @@ impl<S: PublicationStore> Coordinator<S> {
         manifest: &Manifest<'_>,
         confirmed: Option<SourceConfirmation>,
         expected: Option<&Digest>,
-    ) -> Result<(), Error> {
+    ) -> Result<Completion, Error> {
         let digest = self
             .verify(manifest, confirmed, expected, S::finish_writes)
             .map_err(Error::Verification)?;
@@ -73,7 +129,43 @@ impl<S: PublicationStore> Coordinator<S> {
         self.store
             .sync_publication()
             .map_err(Error::PublishedUncertain)?;
-        self.store.sync_receipt().map_err(Error::PublishedUncertain)
+        self.store
+            .sync_receipt()
+            .map_err(Error::PublishedUncertain)?;
+        Ok(Completion {
+            attempt: self.attempt(),
+            digest,
+        })
+    }
+
+    /// Read CONF for this attempt and manifest, publish, then reply DONE under
+    /// the same control number. Reject an inactive, mismatched or incomplete
+    /// receiver without consuming input.
+    pub fn commit_over_stdio(
+        mut self,
+        manifest: &Manifest<'_>,
+        expected: Option<&Digest>,
+        number: u64,
+        input: &mut impl io::Read,
+        output: &mut impl io::Write,
+    ) -> Result<(), StdioError> {
+        let invalid = |cause| StdioError::Publication(Error::Verification(cause));
+        if self.generation.is_none() {
+            return Err(invalid(readback::Error::Inactive));
+        }
+        if self.map.manifest_id != manifest.id() {
+            return Err(invalid(readback::Error::ManifestMismatch));
+        }
+        if self.map.missing().next().is_some() {
+            return Err(invalid(readback::Error::Incomplete));
+        }
+        let confirmed =
+            super::confirmation::read(input, self.attempt(), number, self.map.manifest_id)
+                .map_err(StdioError::Confirmation)?;
+        self.commit(manifest, Some(confirmed), expected)
+            .map_err(StdioError::Publication)?
+            .write(output, number)
+            .map_err(StdioError::Published)
     }
 }
 
@@ -84,13 +176,16 @@ mod tests {
     use crate::{layout::Layout, plan::plan, recovery::revalidate};
     use std::io::Write;
 
-    struct Store {
+    const STEPS: [&str; 5] = ["join", "intent", "rename", "sync", "receipt"];
+    const NUMBER: u64 = 7;
+
+    struct Store<'a> {
         stage: File,
         fail: &'static str,
-        calls: Vec<&'static str>,
+        calls: &'a mut Vec<&'static str>,
     }
 
-    impl Store {
+    impl Store<'_> {
         fn step(&mut self, name: &'static str) -> io::Result<()> {
             self.calls.push(name);
             if self.fail == name {
@@ -100,7 +195,7 @@ mod tests {
         }
     }
 
-    impl CheckpointStore for Store {
+    impl CheckpointStore for Store<'_> {
         fn sync_data(&mut self) -> io::Result<()> {
             unreachable!()
         }
@@ -112,7 +207,7 @@ mod tests {
         }
     }
 
-    impl PublicationStore for Store {
+    impl PublicationStore for Store<'_> {
         fn finish_writes(&mut self) -> io::Result<&mut File> {
             self.step("join")?;
             Ok(&mut self.stage)
@@ -142,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_confirmation_cannot_start_readback_or_publication() {
+    fn only_current_source_confirmation_allows_publication_and_completion() {
         let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let path = std::env::temp_dir().join(format!("lucifer-confirm-{}", std::process::id()));
@@ -152,7 +247,7 @@ mod tests {
         let store = Store {
             stage,
             fail: "",
-            calls: Vec::new(),
+            calls: &mut Vec::new(),
         };
         let mut receiver = Coordinator::new(store, map, 1, 9);
         let current = confirmation(manifest.id());
@@ -173,20 +268,49 @@ mod tests {
             ));
             assert!(receiver.store.calls.is_empty());
         }
-        receiver.commit(&manifest, Some(current), None).unwrap();
-        assert_eq!(
-            receiver.store.calls,
-            ["join", "intent", "rename", "sync", "receipt"]
-        );
+        let completed = receiver.commit(&manifest, Some(current), None).unwrap();
+        assert_eq!(*receiver.store.calls, STEPS);
         drop(receiver);
         std::fs::remove_file(path).unwrap();
+
+        let digest = *manifest.file_digest();
+        let mut output = io::BufWriter::new(Vec::new());
+        completed.write(&mut output, 1).unwrap();
+        let frame = output.get_ref();
+        let mut expected = 76_u32.to_be_bytes().to_vec();
+        expected.extend(0_u128.to_be_bytes());
+        expected.extend(9_u128.to_be_bytes());
+        expected.extend(1_u64.to_be_bytes());
+        expected.extend(b"DONE");
+        expected.extend(digest);
+        assert_eq!(*frame, expected);
+        confirmation::read_completion(&mut frame.as_slice(), current.attempt, 1, digest).unwrap();
+        assert!(matches!(
+            confirmation::read_completion(&mut frame.as_slice(), current.attempt, 2, digest),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            confirmation::read(&mut frame.as_slice(), current.attempt, 1, digest),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        let mut source = Vec::new();
+        confirmation::write(&mut source, 1, current).unwrap();
+        for (mut bytes, expected_digest, kind) in [
+            (&source[..], manifest.id(), io::ErrorKind::InvalidData),
+            (frame.as_slice(), [0; 32], io::ErrorKind::InvalidData),
+            (&frame[..79], digest, io::ErrorKind::UnexpectedEof),
+        ] {
+            let error =
+                confirmation::read_completion(&mut bytes, current.attempt, 1, expected_digest)
+                    .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
     }
 
     #[test]
     fn failures_stop_at_the_first_cause_and_never_repeat_rename() {
         let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        let steps = ["join", "intent", "rename", "sync", "receipt"];
         let path = std::env::temp_dir().join(format!("lucifer-commit-{}", std::process::id()));
         let mut file = File::create_new(&path).unwrap();
         file.write_all(b"a").unwrap();
@@ -205,7 +329,7 @@ mod tests {
             let store = Store {
                 stage: file,
                 fail,
-                calls: Vec::new(),
+                calls: &mut Vec::new(),
             };
             let mut receiver = Coordinator::new(store, map, 1, 9);
             let expected = (fail == "wrong_hash").then_some(&[0u8; 32]);
@@ -233,10 +357,137 @@ mod tests {
                 receiver.commit(&manifest, Some(confirmation(manifest.id())), None),
                 Err(Error::Verification(readback::Error::Inactive))
             ));
-            assert_eq!(receiver.store.calls, steps[..end]);
+            assert_eq!(*receiver.store.calls, STEPS[..end]);
             file = receiver.store.stage;
         }
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn over_stdio(
+        name: &str,
+        conf: Option<u64>,
+        expected: Option<&Digest>,
+        output: &mut impl io::Write,
+    ) -> (Result<(), StdioError>, Vec<&'static str>, Digest) {
+        let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut input = Vec::new();
+        if let Some(number) = conf {
+            confirmation::write(&mut input, number, confirmation(manifest.id())).unwrap();
+        }
+        let path = std::env::temp_dir().join(format!("lucifer-{name}-{}", std::process::id()));
+        let mut stage = File::create_new(&path).unwrap();
+        stage.write_all(b"a").unwrap();
+        let map = revalidate(&manifest, &mut stage, &[0], |_| Ok(())).unwrap();
+        let mut calls = Vec::new();
+        let store = Store {
+            stage,
+            fail: "",
+            calls: &mut calls,
+        };
+        let result = Coordinator::new(store, map, 1, 9).commit_over_stdio(
+            &manifest,
+            expected,
+            NUMBER,
+            &mut input.as_slice(),
+            output,
+        );
+        std::fs::remove_file(path).unwrap();
+        (result, calls, *manifest.file_digest())
+    }
+
+    #[test]
+    fn an_invalid_conf_publishes_nothing_and_sends_no_reply() {
+        for (conf, kind) in [
+            (Some(NUMBER + 1), io::ErrorKind::InvalidData),
+            (None, io::ErrorKind::UnexpectedEof),
+        ] {
+            let mut output = Vec::new();
+            let (result, calls, _) = over_stdio("stdio-invalid", conf, None, &mut output);
+            assert!(matches!(result, Err(StdioError::Confirmation(e)) if e.kind() == kind));
+            assert!(calls.is_empty());
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_valid_conf_publishes_and_replies_done_for_the_same_number() {
+        let mut output = Vec::new();
+        let (result, calls, digest) = over_stdio("stdio-done", Some(NUMBER), None, &mut output);
+        result.unwrap();
+        assert_eq!(calls, STEPS);
+        let attempt = Attempt { job: 0, nonce: 9 };
+        confirmation::read_completion(&mut output.as_slice(), attempt, NUMBER, digest).unwrap();
+    }
+
+    #[test]
+    fn a_failed_digest_expectation_sends_no_done() {
+        let mut output = Vec::new();
+        let (result, calls, _) =
+            over_stdio("stdio-digest", Some(NUMBER), Some(&[0; 32]), &mut output);
+        assert!(matches!(
+            result,
+            Err(StdioError::Publication(Error::Verification(
+                readback::Error::Expectation
+            )))
+        ));
+        assert_eq!(calls, ["join"]);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn a_lost_done_reply_is_reported_as_published() {
+        let mut closed: &mut [u8] = &mut [];
+        let (result, calls, _) = over_stdio("stdio-lost", Some(NUMBER), None, &mut closed);
+        assert!(matches!(
+            result,
+            Err(StdioError::Published(e)) if e.kind() == io::ErrorKind::WriteZero
+        ));
+        assert_eq!(calls, STEPS);
+    }
+
+    #[test]
+    fn an_unready_receiver_rejects_commit_before_reading_conf() {
+        let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let other = plan(&mut &b"b"[..], Layout::new(1).unwrap(), None).unwrap();
+        let other = Manifest::parse(&other, None).unwrap();
+        let path = std::env::temp_dir().join(format!("lucifer-unready-{}", std::process::id()));
+        for state in ["inactive", "mismatch", "incomplete"] {
+            let mut stage = File::create_new(&path).unwrap();
+            let map = revalidate(&manifest, &mut stage, &[], |_| Ok(())).unwrap();
+            let mut calls = Vec::new();
+            let store = Store {
+                stage,
+                fail: "",
+                calls: &mut calls,
+            };
+            let mut receiver = Coordinator::new(store, map, 1, 9);
+            if state == "inactive" {
+                receiver.generation = None;
+            }
+            let supplied = if state == "mismatch" {
+                &other
+            } else {
+                &manifest
+            };
+            let mut input = &[42u8][..];
+            let mut output = Vec::new();
+            let result =
+                receiver.commit_over_stdio(supplied, None, NUMBER, &mut input, &mut output);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(input, [42]);
+            assert!(calls.is_empty() && output.is_empty());
+            let Err(StdioError::Publication(Error::Verification(error))) = result else {
+                panic!("expected local verification failure, got {result:?}");
+            };
+            assert!(matches!(
+                (state, error),
+                ("inactive", readback::Error::Inactive)
+                    | ("mismatch", readback::Error::ManifestMismatch)
+                    | ("incomplete", readback::Error::Incomplete)
+            ));
+        }
     }
 }

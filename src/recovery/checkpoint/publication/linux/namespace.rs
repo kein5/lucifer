@@ -1,19 +1,9 @@
-use crate::linux::lookup;
+use crate::linux::{create_private, lookup, validate_directory as validate};
 use std::{
     fs::File,
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
 };
-
-pub(super) fn validate(directory: &File) -> io::Result<()> {
-    let meta = directory.metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    let owner = unsafe { libc::geteuid() };
-    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o777 != 0o700 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
-}
 
 /// Execution only. Dry runs must never create the namespace.
 pub(super) fn open(parent: &File) -> io::Result<File> {
@@ -69,7 +59,7 @@ fn lock_name(destination: &std::ffi::CStr) -> io::Result<std::ffi::CString> {
 
 pub(super) fn lock(directory: &File, destination: &std::ffi::CStr) -> io::Result<DestinationLock> {
     let name = lock_name(destination)?;
-    let file = match super::stage::create_private(directory, &name) {
+    let file = match create_private(directory, &name) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let entry = lookup(directory, &name, libc::O_PATH)?.metadata()?;
