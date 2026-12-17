@@ -75,7 +75,7 @@ mod tests {
     #[test]
     fn stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt() -> io::Result<()> {
         use super::super::{Attempt, Coordinator, LinuxStore};
-        use crate::{chunk, recovery::Bitmap, sender::linux::rooted::RootedSource};
+        use crate::{recovery::Bitmap, sender::linux::rooted::RootedSource};
         use std::os::unix::net::UnixStream;
 
         let dir = std::env::temp_dir().join(format!("lucifer-disk-stdio-{}", std::process::id()));
@@ -107,9 +107,7 @@ mod tests {
             peer.set_read_timeout(timeout)?;
             scope.spawn(move || {
                 source
-                    .transfer_over_stdio(attempt, 1, &mut &sender, &mut &sender, |s, i, o| {
-                        chunk::serve_all(i, o, s)
-                    })
+                    .transfer_over_stdio(attempt, 1, &mut &sender, &mut &sender)
                     .unwrap();
             });
             let mut input = &peer;
