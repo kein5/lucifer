@@ -61,6 +61,7 @@ impl<'a> RootedSource<'a> {
         })
     }
 
+    /// Serve chunk requests until a matching end frame arrives.
     /// Send `CONF` after final revalidation, then
     /// require `DONE` for the planned file digest.
     pub fn transfer_over_stdio<I: Read, O: Write>(
