@@ -221,8 +221,10 @@ fn remote_paths_require_nonempty_components_without_dot_traversal() {
 
 #[test]
 fn numeric_prefixes_are_not_local_drives() {
-    check(&["push", "7:/secret", "lab:file"], 2);
-    check(&["pull", "lab:file", "7:/secret"], 2);
+    for local in ["7:/secret", r"7:\secret"] {
+        check(&["push", local, "lab:file"], 2);
+        check(&["pull", "lab:file", local], 2);
+    }
 }
 
 #[test]
