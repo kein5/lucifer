@@ -13,6 +13,30 @@ pub struct Header<'a> {
 const MAGIC: &[u8; 4] = b"LJB1";
 pub const MAX_HEADER: usize = 10 * 1024 * 1024;
 
+fn fields<'a>(binding: &Binding<'a>) -> [&'a [u8]; 5] {
+    [
+        binding.initiator,
+        binding.agent,
+        binding.source,
+        binding.parent,
+        binding.final_name.as_bytes(),
+    ]
+}
+
+pub(crate) fn encoded_len(binding: &Binding, canonical_len: usize) -> io::Result<usize> {
+    let invalid = io::ErrorKind::InvalidInput;
+    let fixed = 4 + 4 + 16 + 1 + 32 + 1 + binding.expected.as_slice().len() * 32 + 32;
+    let mut size = canonical_len.checked_add(fixed).ok_or(invalid)?;
+    for field in fields(binding) {
+        size = size
+            .checked_add(4)
+            .and_then(|n| n.checked_add(field.len()))
+            .filter(|n| *n <= MAX_HEADER)
+            .ok_or(invalid)?;
+    }
+    Ok(size)
+}
+
 /// Encode one no-replace job from validated identities and canonical manifest bytes.
 /// LJB1 stores the total record length as a big-endian u32 after the magic.
 /// The length includes the trailing BLAKE3 checksum of all preceding bytes.
@@ -20,22 +44,7 @@ pub fn encode(binding: &Binding, canonical: &[u8]) -> io::Result<Vec<u8>> {
     let invalid = io::ErrorKind::InvalidInput;
     let manifest = Manifest::parse(canonical, None).map_err(|_| invalid)?;
     binding.validate_manifest(&manifest).map_err(|_| invalid)?;
-    let fields = [
-        binding.initiator,
-        binding.agent,
-        binding.source,
-        binding.parent,
-        binding.final_name.as_bytes(),
-    ];
-    let fixed = 4 + 4 + 16 + 1 + 32 + 1 + binding.expected.as_slice().len() * 32 + 32;
-    let mut size = fixed + canonical.len();
-    for field in fields {
-        size = size
-            .checked_add(4)
-            .and_then(|n| n.checked_add(field.len()))
-            .filter(|n| *n <= MAX_HEADER)
-            .ok_or(invalid)?;
-    }
+    let size = encoded_len(binding, canonical.len())?;
     let mut bytes = Vec::with_capacity(size);
     bytes.extend(MAGIC);
     bytes.extend((size as u32).to_be_bytes());
@@ -49,7 +58,7 @@ pub fn encode(binding: &Binding, canonical: &[u8]) -> io::Result<Vec<u8>> {
     if let Some(expected) = binding.expected {
         bytes.extend(expected);
     }
-    for field in fields {
+    for field in fields(binding) {
         bytes.extend((field.len() as u32).to_be_bytes());
         bytes.extend_from_slice(field);
     }
@@ -152,6 +161,7 @@ mod tests {
             },
         ] {
             let mut bytes = encode(&job, &canonical).unwrap();
+            assert_eq!(encoded_len(&job, canonical.len()).unwrap(), bytes.len());
             bytes.extend(journal::encode(Layout::new(3).unwrap(), 1, &[0]).unwrap());
             let header = decode(&bytes).unwrap();
             assert!(header.binding == job);
