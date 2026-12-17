@@ -162,6 +162,13 @@ mod tests {
             damaged[index] ^= 1;
             assert!(matches!(replay(&damaged), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         }
+        let mut wrong_digest = bytes[..intent - 32].to_vec();
+        wrong_digest[checkpoint + 4] ^= 1;
+        wrong_digest.extend(blake3::hash(&wrong_digest).as_bytes());
+        assert!(replay(&wrong_digest).is_err());
+        let mut torn = bytes[..bytes.len() - 1].to_vec();
+        *torn.last_mut().unwrap() ^= 1;
+        assert!(replay(&torn).is_err());
         let mut trailing = bytes.clone();
         trailing.push(b'L');
         assert!(replay(&trailing).is_err());
