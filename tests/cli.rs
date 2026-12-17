@@ -55,6 +55,7 @@ fn non_utf8_local_paths_still_obey_operand_rules() {
         (OsStr::from_bytes(b"./lab:secret-\xff"), 8),
         (OsStr::from_bytes(b"C:/secret-\xff"), 8),
         (OsStr::from_bytes(b"lab:secret-\xff"), 2),
+        (OsStr::from_bytes(b"lab\xff:secret"), 2),
         (OsStr::from_bytes(b"-secret-\xff"), 2),
     ] {
         check(&[OsStr::new("push"), local, remote], code);
