@@ -162,34 +162,36 @@ mod tests {
         fs::write(dir.join("source"), b"payload")?;
         let parent = File::open(&dir)?;
         let source = RootedSource::plan(&parent, "source", None).unwrap();
-        let canonical = source.canonical().to_vec();
-        let manifest = Manifest::parse(&canonical, None).unwrap();
-        let request = fixture_binding(&manifest);
-        let attempt = Attempt {
-            job: request.job,
-            nonce: 91,
-        };
-        std::thread::scope(|scope| -> io::Result<()> {
+        let attempt = Attempt { job: 7, nonce: 91 };
+        let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
             let (sender, peer) = UnixStream::pair()?;
             let timeout = Some(std::time::Duration::from_secs(10));
             sender.set_read_timeout(timeout)?;
             peer.set_read_timeout(timeout)?;
             scope.spawn(move || {
+                let mut output = io::BufWriter::new(&sender);
                 source
-                    .transfer_over_stdio(attempt, 1, &mut &sender, &mut &sender)
+                    .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
                     .unwrap();
             });
+            let canonical = crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap();
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            let request = Binding {
+                job: attempt.job,
+                direction: crate::recovery::reconcile::Direction::Pull,
+                ..fixture_binding(&manifest)
+            };
             receive_new_over_stdio(
                 parent.try_clone()?,
                 request,
                 &canonical,
                 attempt.nonce,
-                1,
+                3,
                 &mut &peer,
                 &mut &peer,
             )
             .unwrap();
-            Ok(())
+            Ok((request, manifest.layout()))
         })?;
         let destination = dir.join(request.final_name);
         let identity = StageIdentity::from(&destination.metadata()?);
@@ -200,7 +202,7 @@ mod tests {
         let saved = decode(&bytes)?;
         assert!(saved.binding == request && saved.identity == identity);
         let mut expected = bytes[..saved.consumed].to_vec();
-        expected.extend(journal::encode(manifest.layout(), 1, &[0])?);
+        expected.extend(journal::encode(layout, 1, &[0])?);
         expected.extend(b"LCI1");
         expected.extend(blake3::hash(b"payload").as_bytes());
         expected.extend(blake3::hash(&expected).as_bytes());

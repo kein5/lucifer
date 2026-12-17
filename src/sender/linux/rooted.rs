@@ -61,6 +61,32 @@ impl<'a> RootedSource<'a> {
         })
     }
 
+    fn manifest(&self) -> Result<Manifest<'_>, StdioError> {
+        Manifest::parse(self.canonical(), None)
+            .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))
+    }
+
+    /// Send the planned manifest before waiting for the pull receiver's first request.
+    pub fn serve_pull_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        if manifest_number == completion_number {
+            return Err(StdioError::Source(Error::Io(
+                io::ErrorKind::InvalidInput.into(),
+            )));
+        }
+        let manifest = self.manifest()?;
+        crate::manifest::wire::write(output, attempt, manifest_number, &manifest)
+            .map_err(|e| StdioError::Source(Error::Io(e)))?;
+        let digest = *manifest.file_digest();
+        self.serve_chunks(attempt, completion_number, digest, input, output)
+    }
+
     /// Serve chunk requests until a matching end frame arrives.
     /// Send `CONF` after final revalidation, then
     /// require `DONE` for the planned file digest.
@@ -71,9 +97,18 @@ impl<'a> RootedSource<'a> {
         input: &mut I,
         output: &mut O,
     ) -> Result<(), StdioError> {
-        let digest = *Manifest::parse(self.canonical(), None)
-            .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))?
-            .file_digest();
+        let digest = *self.manifest()?.file_digest();
+        self.serve_chunks(attempt, number, digest, input, output)
+    }
+
+    fn serve_chunks<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        number: u64,
+        digest: Digest,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
         let confirmed = self
             .transfer(attempt, |sender| {
                 crate::chunk::serve_all(&mut *input, &mut *output, sender)
@@ -235,6 +270,30 @@ mod tests {
         );
         assert!(replies.is_empty());
         assert!(matches!(result, Err(StdioError::Source(Error::Changed))));
+        Ok(())
+    }
+
+    #[test]
+    fn pull_rejects_reused_control_numbers_before_sending_the_manifest() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-pull-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let source = RootedSource::plan(&root, "data", None).unwrap();
+        let mut output = Vec::new();
+        let result = source.serve_pull_over_stdio(
+            Attempt { job: 1, nonce: 2 },
+            2,
+            2,
+            &mut io::empty(),
+            &mut output,
+        );
+        fs::remove_dir_all(dir)?;
+        assert!(matches!(
+            result,
+            Err(StdioError::Source(Error::Io(e))) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(output.is_empty());
         Ok(())
     }
 
