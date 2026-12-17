@@ -1,0 +1,132 @@
+use super::{Binding, File, Manifest, StageIdentity, stage};
+use crate::recovery::{checkpoint::publication::PARTIAL_PREFIX, journal::header};
+use std::io;
+
+const MAGIC: &[u8; 4] = b"LST1";
+const NAME: usize = PARTIAL_PREFIX.len() + 32;
+const BODY: usize = MAGIC.len() + NAME + 8 + 8;
+pub const STAGE_BYTES: usize = BODY + 32;
+
+pub struct ReceiverHeader<'a> {
+    pub binding: Binding<'a>,
+    pub manifest: Manifest<'a>,
+    pub name: &'a str,
+    pub identity: StageIdentity,
+    pub consumed: usize,
+}
+
+/// Append the Linux stage identity to LJB1. The checksum covers both records.
+pub fn encode(request: &Binding, canonical: &[u8], name: &str, file: &File) -> io::Result<Vec<u8>> {
+    stage::partial_name(name)?;
+    let identity = StageIdentity::from(&file.metadata()?);
+    let mut bytes = header::encode(request, canonical)?;
+    bytes.reserve_exact(STAGE_BYTES);
+    bytes.extend(MAGIC);
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend(identity.device.to_be_bytes());
+    bytes.extend(identity.inode.to_be_bytes());
+    bytes.extend(blake3::hash(&bytes).as_bytes());
+    Ok(bytes)
+}
+
+/// Return the saved binding for LinuxStore to compare with the authenticated request
+/// before reopening the stage and checking its identity.
+pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
+    let invalid = io::ErrorKind::InvalidData;
+    let job = header::decode(bytes)?;
+    let consumed = job.consumed + STAGE_BYTES;
+    let (body, checksum) = bytes
+        .get(..consumed)
+        .ok_or(invalid)?
+        .split_last_chunk::<32>()
+        .ok_or(invalid)?;
+    if blake3::hash(body).as_bytes() != checksum {
+        return Err(invalid.into());
+    }
+    let fields = body[job.consumed..].strip_prefix(MAGIC).ok_or(invalid)?;
+    let (fields, inode) = fields.split_last_chunk::<8>().ok_or(invalid)?;
+    let (name, device) = fields.split_last_chunk::<8>().ok_or(invalid)?;
+    let name = std::str::from_utf8(name).map_err(|_| invalid)?;
+    stage::partial_name(name).map_err(|_| invalid)?;
+    Ok(ReceiverHeader {
+        binding: job.binding,
+        manifest: job.manifest,
+        name,
+        identity: StageIdentity {
+            device: u64::from_be_bytes(*device),
+            inode: u64::from_be_bytes(*inode),
+        },
+        consumed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{Log, create_fixture, fixture_binding};
+    use super::*;
+    use crate::{layout::Layout, plan::plan, recovery::journal};
+    use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn restores_the_recorded_stage_and_preserves_the_first_checkpoint() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-record-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let layout = Layout::new(1).unwrap();
+        let canonical = plan(&mut &b"x"[..], layout, None).unwrap();
+        let request = fixture_binding(&Manifest::parse(&canonical, None).unwrap());
+        let mut created = None;
+        drop(create_fixture(
+            File::open(&dir)?,
+            request.final_name,
+            request.job,
+            b"x",
+            4096,
+            |_, _| Ok(()),
+            |mut file, name, stage| {
+                created = Some((name.to_owned(), StageIdentity::from(&stage.metadata()?)));
+                file.write_all(&encode(&request, &canonical, name, stage)?)?;
+                file.write_all(&journal::encode(layout, 1, &[0])?)?;
+                Log::recorded(stage)
+            },
+        )?);
+        let bytes = fs::read(dir.join(format!(".lucifer/job-{:032x}", request.job)))?;
+        let saved = decode(&bytes)?;
+        let (name, identity) = created.unwrap();
+        assert!(saved.binding == request);
+        assert_eq!(saved.name, name);
+        assert!(saved.identity == identity);
+        assert_eq!(
+            journal::replay(saved.manifest.layout(), 0, &bytes[saved.consumed..])?.recorded,
+            [0]
+        );
+        fs::remove_dir_all(dir)?;
+        check_invalid_records(&bytes[..saved.consumed], request, &canonical)
+    }
+
+    fn check_invalid_records(bytes: &[u8], request: Binding, canonical: &[u8]) -> io::Result<()> {
+        let other_agent = Binding {
+            agent: b"other",
+            ..request
+        };
+        assert!(matches!(
+            decode(bytes)?
+                .binding
+                .validate_request(&other_agent, &Manifest::parse(canonical, None).unwrap()),
+            Err(crate::recovery::reconcile::BindingError::Conflict)
+        ));
+        let header_len = header::decode(bytes)?.consumed;
+        for end in header_len..bytes.len() {
+            assert!(decode(&bytes[..end]).is_err());
+        }
+        let other = Binding { job: 8, ..request };
+        let mut spliced = header::encode(&other, canonical)?;
+        spliced.extend_from_slice(&bytes[header_len..]);
+        assert!(decode(&spliced).is_err());
+        let mut invalid = bytes.to_vec();
+        let (body, checksum) = invalid.split_last_chunk_mut::<32>().unwrap();
+        body[header_len + MAGIC.len()] = b'/';
+        *checksum = *blake3::hash(body).as_bytes();
+        assert!(matches!(decode(&invalid), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        Ok(())
+    }
+}
