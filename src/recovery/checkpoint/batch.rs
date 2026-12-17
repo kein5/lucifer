@@ -43,7 +43,7 @@ pub(super) struct Requests {
 pub struct Batch<'a, S> {
     receiver: &'a mut Coordinator<S>,
     manifest: &'a Manifest<'a>,
-    pending: Vec<u32>,
+    pending: Vec<(u64, u32)>,
 }
 
 impl<S: StageStore> Coordinator<S> {
@@ -76,7 +76,7 @@ impl<S: StageStore> Batch<'_, S> {
             return Err(Error::InvalidIndex);
         }
         if self.receiver.map.has(index)
-            || self.pending.contains(&index)
+            || self.pending.iter().any(|&(_, i)| i == index)
             || requests.outstanding.iter().any(|r| r.index == index)
         {
             return Err(Error::Duplicate);
@@ -107,17 +107,17 @@ impl<S: StageStore> Batch<'_, S> {
             return Err(Error::Unsolicited);
         };
         outstanding.swap_remove(pos);
-        self.write(reply.index, bytes)
+        self.write(reply.number, reply.index, bytes)
     }
 
-    fn write(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> {
+    fn write(&mut self, number: u64, index: u32, bytes: &[u8]) -> Result<(), Error> {
         let generation = self.receiver.generation.take().ok_or(Error::Inactive)?;
         let range = self
             .manifest
             .layout()
             .range(index)
             .ok_or(Error::InvalidIndex)?;
-        if self.receiver.map.has(index) || self.pending.contains(&index) {
+        if self.receiver.map.has(index) || self.pending.iter().any(|&(_, i)| i == index) {
             return Err(Error::Duplicate);
         }
         if self.pending.len() == MAX_BATCH {
@@ -134,7 +134,7 @@ impl<S: StageStore> Batch<'_, S> {
             .seek(SeekFrom::Start(range.start))
             .map_err(Error::Io)?;
         stage.write_all(bytes).map_err(Error::Io)?;
-        self.pending.push(index);
+        self.pending.push((number, index));
         self.receiver.generation = Some(generation);
         Ok(())
     }
@@ -322,15 +322,15 @@ mod tests {
         let mut coordinator = receiver(&manifest);
         {
             let mut batch = coordinator.batch(&manifest).unwrap();
-            batch.write(0, b"abc").unwrap();
+            batch.write(1, 0, b"abc").unwrap();
         }
         assert!(coordinator.bitmap().missing().eq([0]));
         assert!(coordinator.store.logged.is_empty());
         assert!(matches!(coordinator.batch(&manifest), Err(Error::Inactive)));
         let mut coordinator = receiver(&manifest);
         let mut batch = coordinator.batch(&manifest).unwrap();
-        batch.write(0, b"abc").unwrap();
-        assert!(matches!(batch.write(0, b"abc"), Err(Error::Duplicate)));
+        batch.write(1, 0, b"abc").unwrap();
+        assert!(matches!(batch.write(1, 0, b"abc"), Err(Error::Duplicate)));
         assert!(batch.finish().is_err());
         assert!(coordinator.store.logged.is_empty());
         assert!(coordinator.bitmap().missing().eq([0]));
@@ -349,14 +349,61 @@ mod tests {
         ] {
             let mut coordinator = receiver(&manifest);
             let mut batch = coordinator.batch(&manifest).unwrap();
-            assert!(batch.write(index, bytes).is_err());
-            assert!(batch.write(0, b"abc").is_err());
+            assert!(batch.write(1, index, bytes).is_err());
+            assert!(batch.write(1, 0, b"abc").is_err());
             assert!(batch.finish().is_err());
             assert_eq!(coordinator.store.data.position(), 2);
             assert_eq!(coordinator.store.data.get_ref(), b"old");
             assert!(coordinator.store.logged.is_empty());
             assert!(coordinator.bitmap().missing().eq([0]));
         }
+    }
+
+    #[test]
+    fn same_chunk_and_generation_can_acknowledge_different_requests() {
+        let layout = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
+        let encoded =
+            crate::manifest::encode(layout, &[0; 32], &[[0; 32], *blake3::hash(b"x").as_bytes()])
+                .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let acknowledge = |pipeline_first| {
+            let mut coordinator = receiver(&manifest);
+            let mut batch = coordinator.batch(&manifest).unwrap();
+            if pipeline_first {
+                batch.request(ATTEMPT, 0).unwrap();
+            }
+            let request = batch.request(ATTEMPT, 1).unwrap();
+            batch.receive(request, b"x").unwrap();
+            let ack = batch.finish().unwrap();
+            assert_eq!(coordinator.store.logged, [1]);
+            ack
+        };
+        let first = acknowledge(false);
+        let second = acknowledge(true);
+        assert_eq!(first.generation(), second.generation());
+        assert_eq!(first.indices(), second.indices());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn one_ack_preserves_reverse_completion_order_and_journal_indices() {
+        let data = vec![3; CHUNK_SIZE as usize];
+        let layout = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
+        let hashes = [
+            *blake3::hash(&data).as_bytes(),
+            *blake3::hash(b"x").as_bytes(),
+        ];
+        let encoded = crate::manifest::encode(layout, &[0; 32], &hashes).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        let second = batch.request(ATTEMPT, 1).unwrap();
+        batch.receive(second, b"x").unwrap();
+        batch.receive(first, &data).unwrap();
+        let ack = batch.finish().unwrap();
+        assert!(ack.requests().eq([second, first]));
+        assert_eq!(coordinator.store.logged, [1, 0]);
     }
 
     #[test]
@@ -376,7 +423,7 @@ mod tests {
         let last = batch.request(ATTEMPT, 1).unwrap();
         batch.receive(last, &[9]).unwrap();
         let ack = batch.finish().unwrap();
-        assert!(ack.attempt() == last.attempt);
+        assert!(ack.requests().eq([last]));
         assert_eq!(ack.indices(), &[1]);
         assert_eq!(coordinator.store.data.get_ref()[CHUNK_SIZE as usize], 9);
         assert_eq!(&coordinator.store.data.get_ref()[..3], b"old");
@@ -385,7 +432,7 @@ mod tests {
         assert!(matches!(batch.request(ATTEMPT, 1), Err(Error::Duplicate)));
         batch.receive(first, &data[..CHUNK_SIZE as usize]).unwrap();
         let ack = batch.finish().unwrap();
-        assert!(ack.attempt() == first.attempt);
+        assert!(ack.requests().eq([first]));
         assert_eq!(ack.indices(), &[0]);
         let mut batch = coordinator.batch(&manifest).unwrap();
         assert!(matches!(batch.receive(last, &[9]), Err(Error::Unsolicited)));
