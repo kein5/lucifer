@@ -1,13 +1,14 @@
 //! The initiator's private index of pending transfers.
 
-use crate::linux::{
-    create_private, lookup, nonce, reopen_private, validate_directory, validate_private,
-};
+use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::File,
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
 };
 
 /// Holds the exclusive request lock until drop.
@@ -26,24 +27,20 @@ impl PendingJob {
         }
         validate_directory(directory)?;
         let name = CString::new(format!("job-{}", blake3::hash(request)))?;
-        let (mut index, fresh) = match create_private(directory, &name) {
-            Ok(file) => (file, true),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                (reopen_private(directory, &name, libc::O_RDWR)?, false)
+        let (index, job) = match reopen_private(directory, &name, libc::O_RDWR) {
+            Ok(mut index) => {
+                index.try_lock()?;
+                let id = read_id(&mut index, request)?;
+                index.sync_all()?;
+                (index, id)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                create_job(directory, &name, request)?
             }
             Err(error) => return Err(error),
         };
-        index.try_lock()?;
         let opened = index.metadata()?;
         validate_private(&opened)?;
-        let job = if fresh {
-            let id = nonce()?.to_be_bytes();
-            index.write_all(&record(id, request))?;
-            id
-        } else {
-            read_id(&mut index, request)?
-        };
-        index.sync_all()?;
         directory.sync_all()?;
         let named = lookup(directory, &name, libc::O_PATH)?.metadata()?;
         validate_private(&named)?;
@@ -65,6 +62,48 @@ impl Drop for PendingJob {
     fn drop(&mut self) {
         let _ = self.index.unlock();
     }
+}
+
+fn create_job(directory: &File, name: &CStr, request: &[u8]) -> io::Result<(File, [u8; 16])> {
+    let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
+    // SAFETY: the directory and "." live across openat, with mode_t for O_TMPFILE.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            flags,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a fresh owned descriptor.
+    let mut index = unsafe { File::from_raw_fd(fd) };
+    index.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    index.try_lock()?;
+    let id = nonce()?.to_be_bytes();
+    index.write_all(&record(id, request))?;
+    index.sync_all()?;
+    // SAFETY: both descriptors and both C strings remain live across linkat.
+    if unsafe {
+        libc::linkat(
+            index.as_raw_fd(),
+            c"".as_ptr(),
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        )
+    } != 0
+    {
+        let error = io::Error::last_os_error();
+        return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+            io::ErrorKind::WouldBlock.into()
+        } else {
+            error
+        });
+    }
+    Ok((index, id))
 }
 
 const MAGIC: &[u8] = b"XFERJOB\x01";
