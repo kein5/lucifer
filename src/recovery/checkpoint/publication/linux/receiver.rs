@@ -8,6 +8,7 @@ const BODY: usize = MAGIC.len() + NAME + 8 + 8;
 pub const STAGE_BYTES: usize = BODY + 32;
 
 pub struct ReceiverHeader<'a> {
+    pub binding: Binding<'a>,
     pub manifest: Manifest<'a>,
     pub name: &'a str,
     pub identity: StageIdentity,
@@ -28,14 +29,11 @@ pub fn encode(request: &Binding, canonical: &[u8], name: &str, file: &File) -> i
     Ok(bytes)
 }
 
-/// Compare the saved job with the authenticated request before returning the stage name.
-/// The caller must still check the reopened file against the recorded identity.
-pub fn decode<'a>(bytes: &'a [u8], request: &Binding) -> io::Result<ReceiverHeader<'a>> {
+/// Return the saved binding for LinuxStore to compare with the authenticated request
+/// before reopening the stage and checking its identity.
+pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
     let invalid = io::ErrorKind::InvalidData;
     let job = header::decode(bytes)?;
-    if job.binding != *request {
-        return Err(invalid.into());
-    }
     let consumed = job.consumed + STAGE_BYTES;
     let (body, checksum) = bytes
         .get(..consumed)
@@ -51,6 +49,7 @@ pub fn decode<'a>(bytes: &'a [u8], request: &Binding) -> io::Result<ReceiverHead
     let name = std::str::from_utf8(name).map_err(|_| invalid)?;
     stage::partial_name(name).map_err(|_| invalid)?;
     Ok(ReceiverHeader {
+        binding: job.binding,
         manifest: job.manifest,
         name,
         identity: StageIdentity {
@@ -91,8 +90,9 @@ mod tests {
             },
         )?);
         let bytes = fs::read(dir.join(format!(".lucifer/job-{:032x}", request.job)))?;
-        let saved = decode(&bytes, &request)?;
+        let saved = decode(&bytes)?;
         let (name, identity) = created.unwrap();
+        assert!(saved.binding == request);
         assert_eq!(saved.name, name);
         assert!(saved.identity == identity);
         assert_eq!(
@@ -108,24 +108,25 @@ mod tests {
             agent: b"other",
             ..request
         };
-        assert!(
-            matches!(decode(bytes, &other_agent), Err(e) if e.kind() == io::ErrorKind::InvalidData)
-        );
+        assert!(matches!(
+            decode(bytes)?
+                .binding
+                .validate_request(&other_agent, &Manifest::parse(canonical, None).unwrap()),
+            Err(crate::recovery::reconcile::BindingError::Conflict)
+        ));
         let header_len = header::decode(bytes)?.consumed;
         for end in header_len..bytes.len() {
-            assert!(decode(&bytes[..end], &request).is_err());
+            assert!(decode(&bytes[..end]).is_err());
         }
         let other = Binding { job: 8, ..request };
         let mut spliced = header::encode(&other, canonical)?;
         spliced.extend_from_slice(&bytes[header_len..]);
-        assert!(decode(&spliced, &other).is_err());
+        assert!(decode(&spliced).is_err());
         let mut invalid = bytes.to_vec();
         let (body, checksum) = invalid.split_last_chunk_mut::<32>().unwrap();
         body[header_len + MAGIC.len()] = b'/';
         *checksum = *blake3::hash(body).as_bytes();
-        assert!(
-            matches!(decode(&invalid, &request), Err(e) if e.kind() == io::ErrorKind::InvalidData)
-        );
+        assert!(matches!(decode(&invalid), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         Ok(())
     }
 }
