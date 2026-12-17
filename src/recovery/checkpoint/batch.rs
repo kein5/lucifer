@@ -699,6 +699,33 @@ mod tests {
     }
 
     #[test]
+    fn outstanding_requests_reserve_batch_capacity_until_checkpoint() {
+        let layout = Layout::new(17 * u64::from(CHUNK_SIZE)).unwrap();
+        let chunk = vec![3; CHUNK_SIZE as usize];
+        let digests = [*blake3::hash(&chunk).as_bytes(); 17];
+        let encoded = crate::manifest::encode(layout, &[0; 32], &digests).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+
+        // Model fifteen completed writes without allocating a 60 MiB stage.
+        coordinator.requests.last = 15;
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        batch.deadline = Some(deadline);
+        batch.pending.extend((1..16).map(|i| (u64::from(i), i)));
+        let outstanding = batch.request(ATTEMPT, 0).unwrap();
+        assert_eq!(outstanding.number, 16);
+        assert!(matches!(batch.request(ATTEMPT, 16), Err(Error::Full)));
+
+        let ack = batch.flush_if_due(deadline, false).unwrap().unwrap();
+        assert!(ack.indices().iter().copied().eq(1..16));
+        assert_eq!(batch.request(ATTEMPT, 16).unwrap().number, 17);
+        batch.receive(outstanding, &chunk).unwrap();
+        assert!(batch.finish().unwrap().requests().eq([outstanding]));
+        assert!(coordinator.bitmap().missing().eq([16]));
+    }
+
+    #[test]
     fn full_batch_syncs_before_the_timer() {
         let layout = Layout::new(64 * 1024 * 1024).unwrap();
         let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 16]).unwrap();
