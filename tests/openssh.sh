@@ -65,6 +65,9 @@ Host lab
     PasswordAuthentication no
     KbdInteractiveAuthentication no
     UpdateHostKeys no
+    StdinNull yes
+    SessionType none
+    RemoteCommand pwd
 Host *
     ProxyCommand /bin/false
 EOF

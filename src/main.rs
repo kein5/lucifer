@@ -113,6 +113,9 @@ fn connect(alias: &str, direction: control::Direction, name: &str) -> std::io::R
     let mut child = Command::new("ssh")
         .args([
             "-T",
+            "-oStdinNull=no",
+            "-oSessionType=default",
+            "-oRemoteCommand=none",
             "-oBatchMode=yes",
             "-oStrictHostKeyChecking=yes",
             "-oClearAllForwardings=yes",
