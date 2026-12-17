@@ -157,6 +157,16 @@ mod tests {
     }
 
     #[test]
+    fn torn_tail_rejects_nonzero_padding_before_the_checksum() {
+        let mut record = encode(layout(), 1, &[3]).unwrap();
+        record[BODY - 1] = 1;
+        assert_eq!(
+            replay(layout(), 0, &record[..BODY]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn torn_index_must_allow_an_unused_chunk() {
         let mut record = encode(layout(), 1, &[0]).unwrap();
         for len in 1..4 {
