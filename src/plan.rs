@@ -116,6 +116,15 @@ mod tests {
     }
 
     #[test]
+    fn file_digest_includes_repeated_chunks() {
+        let data = vec![7; 2 * CHUNK_SIZE as usize];
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let bytes = plan(&mut data.as_slice(), layout, None).unwrap();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        assert_eq!(manifest.file_digest(), blake3::hash(&data).as_bytes());
+    }
+
+    #[test]
     fn reject_short_extra_and_conflicting_input() {
         for size in [0, 2] {
             assert!(matches!(
