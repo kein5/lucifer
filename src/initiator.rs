@@ -1,15 +1,23 @@
 //! The initiator's private index of pending transfers.
 
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
-use crate::recovery::{journal::header, reconcile::Binding};
+use crate::recovery::{
+    checkpoint::batch::Attempt,
+    journal::header,
+    reconcile::{Binding, Direction},
+};
 use std::{
     ffi::{CStr, CString},
     fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{MetadataExt, PermissionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
     },
+    path::{self, Path},
 };
 
 /// Holds the exclusive request lock until drop.
@@ -58,6 +66,40 @@ impl JobState {
 }
 
 impl PendingJob {
+    /// Open a pending copy from validated CLI operands before connecting.
+    /// The local path need not exist when retrying a completed transfer.
+    pub fn open_copy(
+        directory: &File,
+        direction: Direction,
+        local: &Path,
+        alias: &str,
+        remote: &str,
+    ) -> io::Result<Self> {
+        let local = path::absolute(local)?;
+        let mut request = b"LRQ1".to_vec();
+        request.push(match direction {
+            Direction::Push => 1,
+            Direction::Pull => 2,
+        });
+        for field in [
+            local.as_os_str().as_bytes(),
+            alias.as_bytes(),
+            remote.as_bytes(),
+        ] {
+            request.extend((field.len() as u64).to_be_bytes());
+            request.extend_from_slice(field);
+        }
+        Self::open(directory, &request)
+    }
+
+    /// Create one attempt for the SSH request and all its subsequent frames.
+    pub fn new_attempt(&self) -> io::Result<Attempt> {
+        Ok(Attempt {
+            job: self.job,
+            nonce: nonce()?,
+        })
+    }
+
     /// Supply a stable, private directory and the canonical bytes of one request.
     /// Exclude the attempt nonce. Keep the handle for the entire attempt.
     /// Connect only after this returns a synced job ID.
