@@ -197,3 +197,23 @@ fn retries_keep_the_original_binding_and_manifest() {
     assert_eq!(saved.manifest.chunk_digest(0), Some(&[7; 32]));
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn planning_cannot_append_to_a_displaced_index() {
+    let path = std::env::temp_dir().join(format!("xfer-displaced-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let pending = PendingJob::open(&dir, b"push\0source\0server:result").unwrap();
+    let (binding, canonical) = plan(pending.job());
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let original = fs::read(&record).unwrap();
+    let displaced = path.join("displaced");
+    fs::rename(&record, &displaced).unwrap();
+    fs::copy(&displaced, &record).unwrap();
+    assert!(
+        matches!(pending.save_plan(&binding, &canonical), Err(e) if e.kind() == ErrorKind::InvalidData)
+    );
+    assert_eq!(fs::read(displaced).unwrap(), original);
+    assert_eq!(fs::read(record).unwrap(), original);
+    fs::remove_dir_all(path).unwrap();
+}

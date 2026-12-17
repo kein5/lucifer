@@ -16,6 +16,8 @@ use std::{
 pub struct PendingJob {
     job: u128,
     index: File,
+    directory: File,
+    name: CString,
     plan: Vec<u8>,
 }
 
@@ -41,14 +43,7 @@ impl PendingJob {
             }
             Err(error) => return Err(error),
         };
-        let opened = index.metadata()?;
-        validate_private(&opened)?;
         directory.sync_all()?;
-        let named = lookup(directory, &name, libc::O_PATH)?.metadata()?;
-        validate_private(&named)?;
-        if named.dev() != opened.dev() || named.ino() != opened.ino() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         let mut plan = Vec::new();
         (&mut index)
             .take(header::MAX_HEADER as u64 + 1)
@@ -56,12 +51,28 @@ impl PendingJob {
         let pending = Self {
             job: u128::from_be_bytes(job),
             index,
+            directory: directory.try_clone()?,
+            name,
             plan,
         };
         pending.plan()?;
+        pending.validate_index()?;
         Ok(pending)
     }
 
+    fn validate_index(&self) -> io::Result<()> {
+        validate_directory(&self.directory)?;
+        let opened = self.index.metadata()?;
+        validate_private(&opened)?;
+        let named = lookup(&self.directory, &self.name, libc::O_PATH)?.metadata()?;
+        validate_private(&named)?;
+        if named.dev() != opened.dev() || named.ino() != opened.ino() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    /// Compare the saved binding with the authenticated request before using the plan.
     pub fn plan(&self) -> io::Result<Option<header::Header<'_>>> {
         if self.plan.is_empty() {
             return Ok(None);
@@ -79,9 +90,11 @@ impl PendingJob {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let plan = header::encode(binding, canonical)?;
+        self.validate_index()?;
         if self.plan.is_empty() {
             self.index.write_all(&plan)?;
             self.index.sync_all()?;
+            self.validate_index()?;
             self.plan = plan;
         } else if self.plan != plan {
             return Err(io::ErrorKind::AlreadyExists.into());
