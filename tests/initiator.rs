@@ -366,6 +366,16 @@ fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
     assert_eq!(attempt.job, job);
     drop(first);
 
+    for suffix in [".", "", ".."] {
+        let directory = local.join(suffix);
+        let result = PendingJob::open_copy(&dir, Push, &directory, "lab", "file");
+        assert!(
+            matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput),
+            "directory operand {directory:?} for job {job} returned {:?}",
+            result.map(|job| job.job())
+        );
+    }
+
     let absolute = std::env::current_dir()
         .unwrap()
         .join(local.file_name().unwrap());
@@ -415,7 +425,9 @@ fn interrupted_push_requires_a_query_before_another_start() {
         &mut std::io::empty(),
         &mut output,
     );
-    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(result);
     assert!(output.is_empty());
 
     let pull = lucifer_xfer::recovery::reconcile::Binding {
@@ -463,7 +475,9 @@ fn interrupted_push_requires_a_query_before_another_start() {
     output.clear();
     let result =
         retry.push_over_stdio(&binding, next, source(), &mut std::io::empty(), &mut output);
-    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(result);
     assert!(output.is_empty());
     fs::remove_dir_all(path).unwrap();
 }
@@ -486,7 +500,9 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
         direction: Direction::Pull,
         ..push
     };
-    for (request, id) in [(push, attempt), (binding, unrelated)] {
+    let mut wrong_job = binding;
+    wrong_job.job ^= 1;
+    for (request, id) in [(push, attempt), (binding, unrelated), (wrong_job, attempt)] {
         let result = open().unwrap().pull_over_stdio(
             request,
             id,
@@ -495,8 +511,28 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
             &mut std::io::empty(),
             &mut output,
         );
-        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        drop(result);
     }
+    let pending = open().unwrap();
+    let index = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let displaced = path.join("displaced");
+    fs::rename(&index, &displaced).unwrap();
+    let result = pending.pull_over_stdio(
+        binding,
+        attempt,
+        dir.try_clone().unwrap(),
+        &canonical,
+        &mut std::io::empty(),
+        &mut output,
+    );
+    fs::rename(&displaced, &index).unwrap();
+    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::NotFound));
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(result);
+    assert!(open().unwrap().plan().unwrap().is_none());
+
     drop(open().unwrap().save_plan(&binding, &canonical).unwrap());
     let pending = open().unwrap();
     let attempt = pending.new_attempt().unwrap();
@@ -527,12 +563,14 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     let result = retry.pull_over_stdio(
         binding,
         next,
-        dir,
+        dir.try_clone().unwrap(),
         &canonical,
         &mut std::io::empty(),
         &mut output,
     );
-    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(result);
     assert!(output.is_empty());
     fs::remove_dir_all(path).unwrap();
 }

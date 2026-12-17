@@ -233,14 +233,16 @@ mod tests {
                 ..fixture_binding(&manifest)
             };
             if let Some(pending) = pull {
-                let outcome = pending.pull_over_stdio(
-                    request,
-                    attempt,
-                    parent.try_clone()?,
-                    &canonical,
-                    &mut &peer,
-                    &mut &peer,
-                )?;
+                let outcome = pending
+                    .pull_over_stdio(
+                        request,
+                        attempt,
+                        parent.try_clone()?,
+                        &canonical,
+                        &mut &peer,
+                        &mut &peer,
+                    )
+                    .unwrap();
                 outcome.transfer.unwrap();
                 assert!(outcome.pending.has_started());
             } else {
