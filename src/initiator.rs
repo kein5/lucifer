@@ -27,6 +27,38 @@ enum JobState {
     Started(Vec<u8>),
 }
 
+/// Open or create `.xfer` for [`PendingJob::open`] before connecting.
+/// Supply an absolute home path with trusted ancestors. Neither the home
+/// directory itself nor `.xfer` may be a symlink.
+pub fn open_index_directory(home: &std::path::Path) -> io::Result<File> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+    if !home.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let home = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(home.components().as_path())?;
+    let meta = home.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // SAFETY: the home descriptor and the C string stay live across mkdirat.
+    if unsafe { libc::mkdirat(home.as_raw_fd(), c".xfer".as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let directory = lookup(&home, c".xfer", libc::O_DIRECTORY)?;
+    validate_directory(&directory)?;
+    home.sync_all()?;
+    Ok(directory)
+}
+
 fn start_record(plan: &[u8]) -> [u8; blake3::OUT_LEN] {
     blake3::derive_key("lucifer xfer pending job start v1", plan)
 }
