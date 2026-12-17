@@ -1,3 +1,6 @@
+mod disk;
+pub use disk::DiskJournal;
+
 use super::{Binding, File, Manifest, StageIdentity, stage};
 use crate::recovery::{checkpoint::publication::PARTIAL_PREFIX, journal::header};
 use std::io;
@@ -66,6 +69,74 @@ mod tests {
     use super::*;
     use crate::{layout::Layout, plan::plan, recovery::journal};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt() -> io::Result<()> {
+        use super::super::{Attempt, Coordinator, LinuxStore};
+        use crate::{chunk, recovery::Bitmap, sender::linux::rooted::RootedSource};
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-disk-stdio-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::write(dir.join("source"), b"payload")?;
+        let parent = File::open(&dir)?;
+        let source = RootedSource::plan(&parent, "source", None).unwrap();
+        let canonical = source.canonical().to_vec();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = fixture_binding(&manifest);
+        let attempt = Attempt {
+            job: request.job,
+            nonce: 91,
+        };
+        let store = LinuxStore::create_checked(
+            parent.try_clone()?,
+            &request,
+            &manifest,
+            4096,
+            |_, _| Ok(()),
+            |file, name, stage| DiskJournal::initialize(file, name, stage, request, &canonical),
+        )?;
+        let map = Bitmap::new(manifest.layout().count(), request.job, request.manifest_id);
+        let receiver = Coordinator::new(store, map, 0, attempt.nonce);
+        std::thread::scope(|scope| -> io::Result<()> {
+            let (sender, peer) = UnixStream::pair()?;
+            let timeout = Some(std::time::Duration::from_secs(10));
+            sender.set_read_timeout(timeout)?;
+            peer.set_read_timeout(timeout)?;
+            scope.spawn(move || {
+                source
+                    .transfer_over_stdio(attempt, 1, &mut &sender, &mut &sender, |s, i, o| {
+                        chunk::serve_all(i, o, s)
+                    })
+                    .unwrap();
+            });
+            let mut input = &peer;
+            let mut output = &peer;
+            receiver
+                .receive_all(&manifest, &mut input, &mut output)
+                .unwrap()
+                .commit_over_stdio(&manifest, None, 1, &mut input, &mut output)
+                .unwrap();
+            Ok(())
+        })?;
+        let destination = dir.join(request.final_name);
+        let identity = StageIdentity::from(&destination.metadata()?);
+        let bytes = fs::read(dir.join(format!(".lucifer/job-{:032x}", request.job)))?;
+        let published = fs::read(destination)?;
+        fs::remove_dir_all(dir)?;
+        assert_eq!(published, b"payload");
+        let saved = decode(&bytes)?;
+        assert!(saved.binding == request && saved.identity == identity);
+        let mut expected = bytes[..saved.consumed].to_vec();
+        expected.extend(journal::encode(manifest.layout(), 1, &[0])?);
+        expected.extend(b"LCI1");
+        expected.extend(blake3::hash(b"payload").as_bytes());
+        expected.extend(blake3::hash(&expected).as_bytes());
+        expected.extend(b"LCR1");
+        expected.extend(blake3::hash(&expected).as_bytes());
+        assert_eq!(&bytes[saved.consumed..], &expected[saved.consumed..]);
+        Ok(())
+    }
 
     #[test]
     fn restores_the_recorded_stage_and_preserves_the_first_checkpoint() -> io::Result<()> {
