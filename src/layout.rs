@@ -44,6 +44,7 @@ mod tests {
         for (size, count) in [
             (0, 0),
             (1, 1),
+            (chunk / 2, 1),
             (chunk - 1, 1),
             (chunk, 1),
             (chunk + 1, 2),
