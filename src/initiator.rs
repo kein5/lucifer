@@ -42,6 +42,19 @@ pub struct StdioOutcome<E> {
     pub transfer: Result<(), E>,
 }
 
+/// Keep this error until the SSH child exits. Drop it before reopening the request.
+#[derive(Debug)]
+pub struct PreparationError {
+    pub error: io::Error,
+    _index: LockedIndex,
+}
+
+impl PreparationError {
+    pub fn kind(&self) -> io::ErrorKind {
+        self.error.kind()
+    }
+}
+
 enum JobState {
     Requested,
     Planned(Vec<u8>),
@@ -208,6 +221,11 @@ impl PendingJob {
 
     /// Supply the authenticated binding. Saving the plan does not grant permission to start.
     pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
+        self.save_plan_inner(binding, canonical)?;
+        Ok(self)
+    }
+
+    fn save_plan_inner(&mut self, binding: &Binding, canonical: &[u8]) -> io::Result<()> {
         if binding.job != self.job {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -224,7 +242,7 @@ impl PendingJob {
                 }
             }
         }
-        Ok(self)
+        Ok(())
     }
 
     /// True means the receiver may have acted. Query the saved job before any resend.
@@ -234,6 +252,11 @@ impl PendingJob {
 
     /// Grant first permission only after this succeeds. An existing start returns AlreadyExists.
     pub fn record_start(mut self) -> io::Result<Self> {
+        self.record_start_inner()?;
+        Ok(self)
+    }
+
+    fn record_start_inner(&mut self) -> io::Result<()> {
         let plan = match &mut self.state {
             JobState::Requested => return Err(io::ErrorKind::InvalidInput.into()),
             JobState::Started(_) => return Err(io::ErrorKind::AlreadyExists.into()),
@@ -241,12 +264,33 @@ impl PendingJob {
         };
         self.append(&start_record(&plan))?;
         self.state = JobState::Started(plan);
-        Ok(self)
+        Ok(())
+    }
+
+    fn prepare_stdio(
+        mut self,
+        direction: Direction,
+        binding: &Binding<'_>,
+        attempt: Attempt,
+        canonical: &[u8],
+    ) -> Result<Self, PreparationError> {
+        let result = if binding.direction != direction || attempt.job != self.job {
+            Err(io::ErrorKind::InvalidInput.into())
+        } else {
+            self.save_plan_inner(binding, canonical)
+                .and_then(|()| self.record_start_inner())
+        };
+        match result {
+            Ok(()) => Ok(self),
+            Err(error) => Err(PreparationError {
+                error,
+                _index: self.index,
+            }),
+        }
     }
 
     /// Supply the authenticated binding and attempt from request 1.
     /// The peer must use manifest 2, start 3 and completion 4.
-    /// A preparation error releases the lock before any frame is sent.
     /// Check [`Self::has_started`] before planning the source. Query a started job first.
     pub fn push_over_stdio(
         self,
@@ -255,13 +299,8 @@ impl PendingJob {
         source: RootedSource<'_>,
         input: &mut impl Read,
         output: &mut impl Write,
-    ) -> io::Result<PushOutcome> {
-        if binding.direction != Direction::Push || attempt.job != self.job {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let pending = self
-            .save_plan(binding, source.canonical())?
-            .record_start()?;
+    ) -> Result<PushOutcome, PreparationError> {
+        let pending = self.prepare_stdio(Direction::Push, binding, attempt, source.canonical())?;
         let transfer = source.serve_push_over_stdio(attempt, 2, 3, 4, input, output);
         Ok(StdioOutcome { pending, transfer })
     }
@@ -277,11 +316,8 @@ impl PendingJob {
         canonical: &[u8],
         input: &mut impl Read,
         output: &mut impl Write,
-    ) -> io::Result<StdioOutcome<ReceiveNewError>> {
-        if binding.direction != Direction::Pull || attempt.job != self.job {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let pending = self.save_plan(&binding, canonical)?.record_start()?;
+    ) -> Result<StdioOutcome<ReceiveNewError>, PreparationError> {
+        let pending = self.prepare_stdio(Direction::Pull, &binding, attempt, canonical)?;
         let transfer = receive_new_over_stdio(
             parent,
             binding,
@@ -299,6 +335,7 @@ impl PendingJob {
     }
 }
 
+#[derive(Debug)]
 struct LockedIndex(File);
 
 impl LockedIndex {
