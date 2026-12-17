@@ -291,6 +291,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct Log {
         receipt: bool,
+        intent: Option<(StageIdentity, Digest)>,
         saved: Option<Binding<'static>>,
         corrected: std::cell::OnceCell<Vec<u32>>,
         fail_sync: bool,
@@ -324,7 +325,8 @@ mod tests {
             }
             Ok(())
         }
-        fn sync_intent(&mut self, _: &File, _: Digest) -> io::Result<()> {
+        fn sync_intent(&mut self, stage: &File, digest: Digest) -> io::Result<()> {
+            self.intent = Some((StageIdentity::from(&stage.metadata()?), digest));
             Ok(())
         }
         fn sync_receipt(&mut self) -> io::Result<()> {
@@ -470,6 +472,91 @@ mod tests {
             expected: None,
             no_replace: true,
         }
+    }
+
+    #[test]
+    fn recovered_stage_publishes_only_after_repair_and_current_confirmation() -> io::Result<()> {
+        use crate::recovery::{
+            checkpoint::{SourceConfirmation, batch::Attempt},
+            readback,
+        };
+        let dir = std::env::temp_dir().join(format!("lucifer-repair-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let (name, log) = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(name);
+        let destination = dir.join("final");
+        fs::write(&partial, b"partMORE")?;
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let attempt = Attempt {
+            job: saved.job,
+            nonce: 91,
+        };
+        let current = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        let stale = SourceConfirmation {
+            attempt: Attempt {
+                nonce: attempt.nonce ^ (1 << 127),
+                ..attempt
+            },
+            ..current
+        };
+        let mut receiver = LinuxStore::recover(
+            File::open(&dir)?,
+            &saved,
+            &manifest,
+            attempt.nonce,
+            |file| {
+                let (name, mut journal) = load_fixture(file)?;
+                journal.saved = Some(saved);
+                journal.recorded = &[0];
+                journal.replayed = 41;
+                Ok((name, journal))
+            },
+        )
+        .unwrap();
+        assert!(receiver.store.journal.corrected.get().unwrap().is_empty());
+        assert!(receiver.bitmap().missing().eq([0]));
+        assert!(matches!(
+            receiver.commit(&manifest, Some(current), None),
+            Err(Error::Verification(readback::Error::Incomplete))
+        ));
+        assert!(receiver.store.journal.intent.is_none());
+        assert!(!receiver.store.journal.receipt);
+        assert_eq!(fs::read(&partial)?, b"partMORE");
+        assert!(!destination.try_exists()?);
+
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let request = batch.request(attempt, 0).unwrap();
+        batch.receive(request, b"partmore").unwrap();
+        let ack = batch.finish()?;
+        assert_eq!(ack.generation(), 43);
+        assert!(ack.requests().eq([request]));
+        let rejected = receiver.commit(&manifest, Some(stale), None);
+        assert!(matches!(
+            rejected,
+            Err(Error::Verification(readback::Error::Unconfirmed))
+        ));
+        assert!(receiver.store.journal.intent.is_none());
+        assert!(!receiver.store.journal.receipt);
+        assert_eq!(fs::read(&partial)?, b"partmore");
+        assert!(!destination.try_exists()?);
+
+        receiver.commit(&manifest, Some(current), None).unwrap();
+        assert!(
+            receiver.store.journal.intent == Some((log.stage_identity()?, *manifest.file_digest()))
+        );
+        assert!(receiver.store.journal.receipt);
+        assert!(!partial.try_exists()?);
+        assert_eq!(fs::read(&destination)?, b"partmore");
+        assert!(StageIdentity::from(&fs::metadata(&destination)?) == log.stage_identity()?);
+        drop(receiver);
+        fs::remove_dir_all(dir)
     }
 
     #[test]
