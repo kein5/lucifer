@@ -38,7 +38,6 @@ pub enum Error {
     PublishedUncertain(io::Error),
 }
 
-/// Where a commit driven over SSH stdio stopped.
 #[derive(Debug)]
 pub enum StdioError {
     /// No valid source confirmation arrived. Nothing was published.
@@ -98,7 +97,8 @@ impl<S: PublicationStore> Coordinator<S> {
     }
 
     /// Read CONF for this attempt and manifest, publish, then reply DONE under
-    /// the same control number. The coordinator ends with the attempt.
+    /// the same control number. Reject an inactive, mismatched or incomplete
+    /// receiver without consuming input.
     pub fn commit_over_stdio(
         mut self,
         manifest: &Manifest<'_>,
@@ -107,8 +107,19 @@ impl<S: PublicationStore> Coordinator<S> {
         input: &mut impl io::Read,
         output: &mut impl io::Write,
     ) -> Result<(), StdioError> {
-        let confirmed = super::confirmation::read(input, self.attempt(), number, manifest.id())
-            .map_err(StdioError::Confirmation)?;
+        let invalid = |cause| StdioError::Publication(Error::Verification(cause));
+        if self.generation.is_none() {
+            return Err(invalid(readback::Error::Inactive));
+        }
+        if self.map.manifest_id != manifest.id() {
+            return Err(invalid(readback::Error::ManifestMismatch));
+        }
+        if self.map.missing().next().is_some() {
+            return Err(invalid(readback::Error::Incomplete));
+        }
+        let confirmed =
+            super::confirmation::read(input, self.attempt(), number, self.map.manifest_id)
+                .map_err(StdioError::Confirmation)?;
         self.commit(manifest, Some(confirmed), expected)
             .map_err(StdioError::Publication)?
             .write(output, number)
@@ -392,5 +403,49 @@ mod tests {
             Err(StdioError::Published(e)) if e.kind() == io::ErrorKind::WriteZero
         ));
         assert_eq!(calls, STEPS);
+    }
+
+    #[test]
+    fn an_unready_receiver_rejects_commit_before_reading_conf() {
+        let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let other = plan(&mut &b"b"[..], Layout::new(1).unwrap(), None).unwrap();
+        let other = Manifest::parse(&other, None).unwrap();
+        let path = std::env::temp_dir().join(format!("lucifer-unready-{}", std::process::id()));
+        for state in ["inactive", "mismatch", "incomplete"] {
+            let mut stage = File::create_new(&path).unwrap();
+            let map = revalidate(&manifest, &mut stage, &[], |_| Ok(())).unwrap();
+            let mut calls = Vec::new();
+            let store = Store {
+                stage,
+                fail: "",
+                calls: &mut calls,
+            };
+            let mut receiver = Coordinator::new(store, map, 1, 9);
+            if state == "inactive" {
+                receiver.generation = None;
+            }
+            let supplied = if state == "mismatch" {
+                &other
+            } else {
+                &manifest
+            };
+            let mut input = &[42u8][..];
+            let mut output = Vec::new();
+            let result =
+                receiver.commit_over_stdio(supplied, None, NUMBER, &mut input, &mut output);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(input, [42]);
+            assert!(calls.is_empty() && output.is_empty());
+            let Err(StdioError::Publication(Error::Verification(error))) = result else {
+                panic!("expected local verification failure, got {result:?}");
+            };
+            assert!(matches!(
+                (state, error),
+                ("inactive", readback::Error::Inactive)
+                    | ("mismatch", readback::Error::ManifestMismatch)
+                    | ("incomplete", readback::Error::Incomplete)
+            ));
+        }
     }
 }
