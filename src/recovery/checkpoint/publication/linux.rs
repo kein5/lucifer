@@ -412,7 +412,7 @@ mod tests {
             Ok(())
         }
         fn sync(&self) -> io::Result<()> {
-            assert!(self.corrected.get().is_some());
+            assert!(self.corrected.get().is_some() || self.appended == Some(1));
             if let Some(path) = &self.replace_on_sync {
                 replace_with_copy(path)?;
             }
@@ -516,6 +516,7 @@ mod tests {
                 File::open(&dir)?,
                 &request,
                 &manifest,
+                9,
                 4096,
                 |_, _, _| panic!(),
             );
