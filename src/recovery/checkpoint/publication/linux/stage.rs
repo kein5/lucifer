@@ -1,69 +1,12 @@
 use super::super::{PARTIAL_PREFIX as PREFIX, is_staging_name};
-use super::{Binding, Journal, LinuxStore, Manifest, component};
-use std::{
-    fs::File,
-    io,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::{MetadataExt, PermissionsExt},
-    },
-};
-
-pub(super) fn nonce() -> io::Result<u128> {
-    let mut bytes = [0u8; 16];
-    loop {
-        // SAFETY: the entire buffer is writable for the duration of getrandom.
-        let n = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-        if n == bytes.len() as isize {
-            return Ok(u128::from_be_bytes(bytes));
-        }
-        if n >= 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
+use super::{Binding, Coordinator, Journal, LinuxStore, Manifest, component, recovery};
+use crate::linux::{create_private, nonce};
+use std::{fs::File, io, os::fd::AsRawFd};
 
 fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
     let name = format!("{PREFIX}{nonce:032x}");
     let path = partial_name(&name)?;
     Ok((name, create_private(parent, &path)?))
-}
-
-pub(super) fn create_private(parent: &File, path: &std::ffi::CStr) -> io::Result<File> {
-    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_RDWR | libc::O_CLOEXEC;
-    // SAFETY: the parent and single-component C string stay live. O_CREAT
-    // requires the mode argument, supplied as Linux mode_t.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            path.as_ptr(),
-            flags,
-            0o600 as libc::mode_t,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful exclusive creation returned a new owned descriptor.
-    let file = unsafe { File::from_raw_fd(fd) };
-    // A restrictive umask may have removed owner permissions needed on retry.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    validate_private(&file.metadata()?)?;
-    Ok(file)
-}
-
-pub(super) fn validate_private(meta: &std::fs::Metadata) -> io::Result<()> {
-    // SAFETY: geteuid has no preconditions.
-    let owner = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != owner || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
 }
 
 pub(super) fn partial_name(name: &str) -> io::Result<std::ffi::CString> {
@@ -89,6 +32,7 @@ pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
 
 impl<J: Journal> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
+    /// Start with all chunks missing and the fresh authenticated attempt nonce.
     /// Supply the authenticated request, manifest and estimated additional metadata bytes.
     /// Check free space and the effective user quota where supported. Later writes can still fail.
     /// The initializer receives the exclusive journal file, stage name and
@@ -99,17 +43,21 @@ impl<J: Journal> LinuxStore<J> {
         parent: File,
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
+        attempt_nonce: u128,
         metadata_bytes: u64,
         initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
-    ) -> io::Result<Self> {
-        Self::create_checked(
+    ) -> io::Result<Coordinator<Self>> {
+        let store = Self::create_checked(
             parent,
             request,
             manifest,
             metadata_bytes,
             super::quota::query,
             initialize,
-        )
+        )?;
+        let map =
+            recovery::Bitmap::new(manifest.layout().count(), request.job, request.manifest_id);
+        Ok(Coordinator::new(store, map, 0, attempt_nonce))
     }
 
     pub(super) fn create_checked(
@@ -166,6 +114,7 @@ impl<J: Journal> LinuxStore<J> {
 mod tests {
     use super::super::tests::{Log, create_fixture};
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::{
         fs,
         io::Write,
@@ -550,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn public_create_respects_user_quota_policy() {
+    fn public_create_checks_quota_before_the_first_checkpoint() {
         let dir = std::env::temp_dir().join(format!("lucifer-quota-probe-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let parent = File::open(&dir).unwrap();
@@ -561,23 +510,41 @@ mod tests {
                 .unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let request = super::super::tests::fixture_binding(&manifest);
-        let result = LinuxStore::create(parent, &request, &manifest, 4096, |_, name, file| {
-            let mut log = Log::recorded(file)?;
-            log.name = name.to_owned();
-            log.saved = Some(request);
-            Ok(log)
-        });
+        let attempt = crate::recovery::checkpoint::batch::Attempt {
+            job: request.job,
+            nonce: 9,
+        };
+        let result = LinuxStore::create(
+            parent,
+            &request,
+            &manifest,
+            attempt.nonce,
+            4096,
+            |_, name, file| {
+                let mut log = Log::recorded(file)?;
+                log.name = name.to_owned();
+                log.saved = Some(request);
+                Ok(log)
+            },
+        );
         let entries = fs::read_dir(&dir).unwrap().count();
-        fs::remove_dir_all(dir).unwrap();
         match probe {
             Err(e) => {
                 assert_eq!(result.err().unwrap().kind(), e.kind());
                 assert_eq!(entries, 1);
             }
             Ok(()) => {
-                result.unwrap();
+                let mut receiver = result.unwrap();
+                let mut batch = receiver.batch(&manifest).unwrap();
+                let chunk = batch.request(attempt, 0).unwrap();
+                batch.receive(chunk, b"x").unwrap();
+                let ack = batch.finish().unwrap();
+                assert_eq!(ack.generation(), 1);
+                assert!(ack.attempt() == attempt);
+                assert_eq!(ack.indices(), &[0]);
             }
         }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn create_small(
