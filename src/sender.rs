@@ -254,6 +254,20 @@ mod tests {
                 attempt: Attempt { job: 7, nonce: 8 },
                 ..request(1, 0)
             },
+            Request {
+                attempt: Attempt {
+                    job: ATTEMPT.job ^ (1 << 64),
+                    ..ATTEMPT
+                },
+                ..request(1, 0)
+            },
+            Request {
+                attempt: Attempt {
+                    nonce: ATTEMPT.nonce ^ (1 << 64),
+                    ..ATTEMPT
+                },
+                ..request(1, 0)
+            },
             request(0, 0),
             request(1, u32::MAX),
         ] {
