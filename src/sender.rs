@@ -177,6 +177,16 @@ mod tests {
     }
 
     #[test]
+    fn request_numbers_with_the_high_bit_set_are_valid() {
+        let bytes = fixture(b"abc");
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let mut source = Cursor::new(b"abc");
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+
+        assert_eq!(sender.serve(request(1 << 63, 0)).unwrap(), b"abc");
+    }
+
+    #[test]
     fn changed_or_short_source_aborts_before_returning_payload() {
         let bytes = fixture(b"abc");
         let manifest = Manifest::parse(&bytes, None).unwrap();
