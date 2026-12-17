@@ -292,7 +292,7 @@ fn starting_refuses_a_displaced_plan() {
 
 #[test]
 fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
-    use lucifer_xfer::initiator::Direction::{Pull, Push};
+    use lucifer_xfer::recovery::reconcile::Direction::{Pull, Push};
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
     let path = std::env::temp_dir().join(format!("xfer-copy-{}", std::process::id()));
@@ -305,18 +305,16 @@ fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
     };
     let first = open(Push, local, "lab", "file");
     let job = first.job();
-    let attempt = first.attempt_identity().unwrap();
-    assert_eq!(attempt[..16], job.to_be_bytes());
+    let attempt = first.new_attempt().unwrap();
+    assert_eq!(attempt.job, job);
     drop(first);
 
     let absolute = std::env::current_dir()
         .unwrap()
         .join(local.file_name().unwrap());
-    let retry = open(Push, &absolute, "lab", "file")
-        .attempt_identity()
-        .unwrap();
-    assert_eq!(retry[..16], job.to_be_bytes());
-    assert_ne!(retry[16..], attempt[16..]);
+    let retry = open(Push, &absolute, "lab", "file").new_attempt().unwrap();
+    assert_eq!(retry.job, job);
+    assert_ne!(retry.nonce, attempt.nonce);
     for (direction, file, alias, name) in [
         (Pull, local, "lab", "file"),
         (Push, other, "lab", "file"),

@@ -1,7 +1,11 @@
 //! The initiator's private index of pending transfers.
 
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
-use crate::recovery::{journal::header, reconcile::Binding};
+use crate::recovery::{
+    checkpoint::batch::Attempt,
+    journal::header,
+    reconcile::{Binding, Direction},
+};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -15,12 +19,6 @@ use std::{
     },
     path::{self, Path},
 };
-
-#[derive(Clone, Copy)]
-pub enum Direction {
-    Push,
-    Pull,
-}
 
 /// Holds the exclusive request lock until drop.
 pub struct PendingJob {
@@ -78,7 +76,7 @@ impl PendingJob {
         remote: &str,
     ) -> io::Result<Self> {
         let local = path::absolute(local)?;
-        let mut request = b"LCP1".to_vec();
+        let mut request = b"LRQ1".to_vec();
         request.push(match direction {
             Direction::Push => 1,
             Direction::Pull => 2,
@@ -94,12 +92,12 @@ impl PendingJob {
         Self::open(directory, &request)
     }
 
-    /// Return the job ID followed by a fresh nonce for one SSH attempt.
-    pub fn attempt_identity(&self) -> io::Result<[u8; 32]> {
-        let mut identity = [0; 32];
-        identity[..16].copy_from_slice(&self.job.to_be_bytes());
-        identity[16..].copy_from_slice(&nonce()?.to_be_bytes());
-        Ok(identity)
+    /// Create one attempt for the SSH request and all its subsequent frames.
+    pub fn new_attempt(&self) -> io::Result<Attempt> {
+        Ok(Attempt {
+            job: self.job,
+            nonce: nonce()?,
+        })
     }
 
     /// Supply a stable, private directory and the canonical bytes of one request.
