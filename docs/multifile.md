@@ -1,10 +1,37 @@
 # Single-file support for batch transfers
 
-This inventory covers the single-file code at `7012ba4`. The
+The batch decisions and shared request API below postdate the single-file
+inventory at `7012ba4`. The
 [first release design](design.md) describes the intended behavior.
-Batch syntax, scheduling, failure policy and resume rules remain open.
 
-## What a caller can run
+## Batch transfer decisions
+
+For push and pull, `--batch` takes two base paths. List relative names
+as arguments or supply them with `--files-from`. The first version
+requires an explicit list and existing parent directories.
+
+Run two files concurrently by default. Each file uses a separate
+connection. All files share eight payload slots. The cause of a failure
+determines which transfers stop.
+
+Keep the principals and file order fixed for `--resume-batch`.
+Only failures known to have left the file unpublished qualify for
+`--failed-only`. Keep the batch records for seven days after resolution.
+
+## Shared request limit
+
+Pass clones of one [`RequestBudget`](../src/recovery/checkpoint/batch.rs)
+to [`Coordinator::with_request_budget`](../src/recovery/checkpoint.rs)
+for all files in a batch. The ninth outstanding request returns
+`Error::Full`. A request keeps its slot across checkpoints until the
+receiver processes a matching reply, even if verification or writing fails.
+Drop a stopped coordinator promptly to release its remaining slots.
+
+`Coordinator::new` and `LinuxStore::recover` still use a separate budget
+per file. The request limit alone does not bound transport buffers or
+schedule files.
+
+## What a caller can run at `7012ba4`
 
 [The CLI](../src/main.rs) checks two operands for `push` and `pull`.
 A valid invocation exits with 8 before opening a file. Invalid usage,
@@ -53,7 +80,7 @@ never started. The caller supplies the expiry classification. The design's
 seven-day retention period requires a receipt store and a clock outside
 this function. The CLI has no persistent index or authenticated query path.
 
-## Limits apply to one file
+## Single-file limits at `7012ba4`
 
 - [`Layout`](../src/layout.rs) allows 1 TiB in at most 262,144 chunks
   of 4 MiB. The last chunk can be shorter.
