@@ -72,6 +72,7 @@ mod tests {
     #[test]
     fn oversized_files_are_rejected_before_rounding() {
         assert_eq!(Layout::new(1_099_511_627_777), None);
+        assert_eq!(Layout::new((1_u64 << 32) * 4_194_304), None);
         assert_eq!(Layout::new(u64::MAX), None);
     }
 }
