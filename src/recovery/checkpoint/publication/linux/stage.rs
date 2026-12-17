@@ -512,7 +512,7 @@ mod tests {
                 |_, _| Err(io::Error::from_raw_os_error(code)),
                 |_, _, file| Log::recorded(file),
             )?;
-            result.verified_namespace_for_stage()?;
+            result.check_locked_files()?;
         }
         fs::remove_dir_all(dir)
     }
