@@ -180,7 +180,7 @@ mod tests {
     fn changed_or_short_source_aborts_before_returning_payload() {
         let bytes = fixture(b"abc");
         let manifest = Manifest::parse(&bytes, None).unwrap();
-        for changed in [b"axc".as_slice(), b"ab"] {
+        for changed in [b"axc".as_slice(), b"ab", b""] {
             let mut source = Cursor::new(changed);
             let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
             assert!(matches!(
