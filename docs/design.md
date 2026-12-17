@@ -203,11 +203,9 @@ identity, final name, manifest ID, expected hash and no-replace policy. Route
 and fresh attempt nonce are deliberately separate. Reject ID reuse with a
 different binding. A new request cannot adopt a completed file by hash alone.
 
-A result query needs the original binding and canonical manifest to
-validate the receiver record without reading the source. One option is
-to sync both to the private index before the receiver starts staging.
-If the plan is missing or inconsistent, preserve the evidence and report
-unknown or conflict.
+The current `reconcile` API needs the original binding and canonical
+manifest to check publication without reading the source. A manifest ID
+alone cannot supply these inputs.
 
 **Staging.** Hold an interprocess lock on parent identity and normalized final
 name. Create a random, exclusive sibling partial file and a private per-job
@@ -348,6 +346,7 @@ commit evidence automatically.
 
 | Observation after interruption | Recovery under the same lock and identity |
 | --- | --- |
+| Valid bound journal proves staging only, matching stage, final absent | Follow restart and repair (P-03). A missing intent alone cannot prove this state. |
 | Intent, matching stage, final absent | Repeat verification and the no-replace commit. |
 | Intent, stage absent, matching final identity and digest | Finish outstanding sync and receipt work without publishing again. |
 | Rename succeeded but required sync failed | Report published with uncertain durability. Preserve evidence for recovery. |
@@ -357,14 +356,16 @@ commit evidence automatically.
 **Result query (P-05).** When a repeated request matches a pending entry
 in the local index, query the receiver by saved job ID before reopening or
 rehashing the source. Use authenticated SSH for push and the local receiver
-for pull. Apply the recovery table under the same lock and binding checks.
-Resolve any outstanding publication work first. Confirm completion only
-after checking the receipt against the final file's identity and digest,
-even if the source has moved or disappeared. Show progress during long
-final file reads. Report the confirmed job ID and digest. They identify
-the original transfer even if the source path now names a different file.
-Only an unpublished job that can resume proceeds to source validation
-and planning.
+for pull. Inspect the evidence under the destination lock. If a durable
+record proves the receiver could not have started, resume planning with
+the saved job ID. An index entry alone does not prove this.
+
+Otherwise check the binding and follow the recovery table. If publication
+is possible and the original binding or manifest is unavailable, preserve
+the evidence and report unknown. Confirm the original job only after
+checking the receipt against the final file's identity and digest, even
+if the source has moved or changed. Only a confirmed unpublished job may
+proceed to source validation and planning for another transfer attempt.
 
 ## 6. Boundaries and dependency review
 
@@ -477,11 +478,19 @@ before installation.
 
 **OPS-01.** For both push and pull, drop the final reply after the receiver
 syncs the receipt. Move or delete the source and repeat the request.
-Confirm the original job ID and digest from the receipt and verified final
-file without opening the source or publishing again. Repeat with an
-expired receipt or a replaced final file. Expect unknown or conflict.
-For a resumable job with no publication intent, remove the source before
-retrying. Stop at source validation and preserve the stage without publishing.
+Confirm the original job from the receipt and verified final file without
+opening the source or publishing again.
+
+Repeat the retry with one change per run.
+
+- Expire the receipt. Expect unknown (4).
+- Replace the final file with a different identity. Expect conflict (6).
+- Keep the identity and change the length or digest. Expect integrity
+  failure (5). In all three cases, preserve the files and stop before
+  opening the source.
+- Start instead from a verified, resumable stage before publication intent.
+  Remove the source. Expect source validation to fail without publication
+  or loss of the stage.
 
 ### Recovery acceptance (P-03)
 
@@ -523,6 +532,6 @@ evidence and consequences here.
 | Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
 | Linux quota (363, 2026-12-16) | Enforce effective-user limits when available. Unsupported queries leave allocation risk. | Blocking unsupported systems prevents staging. Grace periods can expire during a transfer. |
 | Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
-| Result query (P-05, 2026-12-16) | Check the saved job before reading the source. The original plan must remain available. | Rebuilding the plan first prevents confirmation after source removal. |
+| Result query (P-05, 2026-12-16) | Query before reading the source. A retry can require a full read of the final file. | Rebuilding the plan first prevents confirmation after source removal. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
