@@ -125,8 +125,8 @@ mod tests {
     }
 
     #[test]
-    fn reject_versions_adjacent_to_v1() {
-        for version in [0u16, 2] {
+    fn reject_unsupported_versions() {
+        for version in [0u16, 2, 0x8001] {
             let mut bytes = fixture();
             bytes[..2].copy_from_slice(&version.to_be_bytes());
             assert_eq!(
