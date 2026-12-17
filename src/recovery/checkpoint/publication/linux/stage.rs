@@ -10,7 +10,7 @@ use std::{
 
 const PREFIX: &str = ".lucifer-partial-";
 
-fn nonce() -> io::Result<u128> {
+pub(super) fn nonce() -> io::Result<u128> {
     let mut bytes = [0u8; 16];
     loop {
         // SAFETY: the entire buffer is writable for the duration of getrandom.
@@ -152,7 +152,15 @@ impl<J: Journal> LinuxStore<J> {
         if journal.binding() != *request || journal.stage_name() != name {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Self::from_locked_stage(parent, stage, component(&name)?, destination, journal, lock)
+        Self::from_locked_stage(
+            parent,
+            stage,
+            component(&name)?,
+            destination,
+            journal,
+            super::JournalEntry { name: entry, file },
+            lock,
+        )
     }
 }
 
@@ -504,7 +512,7 @@ mod tests {
                 |_, _| Err(io::Error::from_raw_os_error(code)),
                 |_, _, file| Log::recorded(file),
             )?;
-            result.check_locked_stage()?;
+            result.verified_namespace_for_stage()?;
         }
         fs::remove_dir_all(dir)
     }
