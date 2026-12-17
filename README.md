@@ -70,6 +70,15 @@ cargo test --locked
 cargo deny --locked check
 ```
 
+On Linux, run the SSH handshake test as a non-root user with OpenSSH
+client and server tools installed. The test starts a private `sshd` over
+stdio with temporary keys. It needs no listening port or remote account.
+
+```sh
+cargo build --locked
+tests/openssh.sh target/debug/xfer
+```
+
 Use Conventional Commits. CI checks the PR range with Cocogitto.
 
 ## License
