@@ -1,5 +1,6 @@
 use super::{CheckpointStore, Coordinator, MAX_BATCH, Manifest};
-use std::io::{self, Seek, SeekFrom, Write};
+use crate::chunk;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -52,6 +53,7 @@ impl Default for RequestBudget {
 pub(super) struct Requests {
     budget: RequestBudget,
     last: u64,
+    ended: bool,
     outstanding: Vec<Request>,
 }
 
@@ -60,6 +62,7 @@ impl Requests {
         Self {
             budget,
             last: 0,
+            ended: false,
             outstanding: Vec::new(),
         }
     }
@@ -81,7 +84,49 @@ pub struct Batch<'a, S> {
     deadline: Option<Instant>,
 }
 
+#[derive(Debug)]
+pub enum ReceiveError {
+    Transport(io::Error),
+    Batch(Error),
+    Checkpoint(io::Error),
+}
+
 impl<S: StageStore> Coordinator<S> {
+    /// Checkpoint each reply before the next blocking request. The stream
+    /// carries requests and a final end frame, without per-chunk acknowledgments.
+    ///
+    /// Receive missing chunks on a fresh stream. On failure, recover the stage
+    /// before retrying. Success still requires source confirmation and readback.
+    pub fn receive_all(
+        mut self,
+        manifest: &Manifest<'_>,
+        mut input: impl Read,
+        mut output: impl Write,
+    ) -> Result<Self, ReceiveError> {
+        if self.requests.ended || self.requests.last != 0 {
+            return Err(ReceiveError::Batch(Error::WrongAttempt));
+        }
+        let attempt = self.attempt();
+        let mut batch = self.batch(manifest).map_err(ReceiveError::Batch)?;
+        for index in 0..manifest.layout().count() {
+            if batch.receiver.map.has(index) {
+                continue;
+            }
+            let request = batch.request(attempt, index).map_err(ReceiveError::Batch)?;
+            chunk::request(&mut output, request).map_err(ReceiveError::Transport)?;
+            let bytes = chunk::read_reply(&mut input, request, manifest.layout())
+                .map_err(ReceiveError::Transport)?;
+            batch
+                .receive(request, &bytes)
+                .map_err(ReceiveError::Batch)?;
+            batch.flush().map_err(ReceiveError::Checkpoint)?;
+        }
+        drop(batch);
+        chunk::finish(output, attempt, self.requests.last).map_err(ReceiveError::Transport)?;
+        self.requests.ended = true;
+        Ok(self)
+    }
+
     pub fn batch<'a>(&'a mut self, manifest: &'a Manifest<'a>) -> Result<Batch<'a, S>, Error> {
         if self.generation.is_none() {
             return Err(Error::Inactive);
@@ -256,6 +301,7 @@ mod tests {
         data: Cursor<Vec<u8>>,
         logged: Vec<u32>,
         write_budget: Option<usize>,
+        fail_sync: bool,
     }
 
     impl CheckpointStore for Store {
@@ -267,6 +313,9 @@ mod tests {
             Ok(())
         }
         fn sync_journal(&mut self) -> io::Result<()> {
+            if self.fail_sync {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             Ok(())
         }
     }
@@ -332,6 +381,107 @@ mod tests {
     }
 
     const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
+
+    #[test]
+    fn receive_all_checks_the_attempt_even_without_missing_chunks() {
+        let empty = plan(&mut &b""[..], Layout::new(0).unwrap(), None).unwrap();
+        let empty = Manifest::parse(&empty, None).unwrap();
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            receiver(&empty).receive_all(&manifest, io::empty(), &mut output),
+            Err(ReceiveError::Batch(Error::WrongManifest))
+        ));
+        let mut inactive = receiver(&empty);
+        inactive.generation = None;
+        assert!(matches!(
+            inactive.receive_all(&empty, io::empty(), &mut output),
+            Err(ReceiveError::Batch(Error::Inactive))
+        ));
+        let mut used = receiver(&manifest);
+        let mut batch = used.batch(&manifest).unwrap();
+        let request = batch.request(ATTEMPT, 0).unwrap();
+        batch.receive(request, b"abc").unwrap();
+        batch.finish().unwrap();
+        assert!(matches!(
+            used.receive_all(&manifest, io::empty(), &mut output),
+            Err(ReceiveError::Batch(Error::WrongAttempt))
+        ));
+        assert!(output.is_empty());
+        let mut input = &b"confirmation"[..];
+        let complete = receiver(&empty)
+            .receive_all(&empty, &mut input, &mut output)
+            .unwrap();
+        assert_eq!(input, b"confirmation");
+        assert!(complete.store.logged.is_empty());
+        assert!(matches!(
+            complete.receive_all(&empty, &mut input, &mut output),
+            Err(ReceiveError::Batch(Error::WrongAttempt))
+        ));
+        let mut end = Vec::new();
+        chunk::finish(&mut end, ATTEMPT, 0).unwrap();
+        assert_eq!(output, end);
+    }
+
+    #[test]
+    fn receive_all_skips_recovered_chunks_and_stops_on_failed_sync() {
+        let size = CHUNK_SIZE as usize;
+        let mut data = vec![1; size * 2 + 1];
+        data[size * 2] = 3;
+        let mut source = Cursor::new(&data);
+        let encoded = plan(&mut source, Layout::new(data.len() as u64).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = binding(&manifest);
+        let mut expected = Vec::new();
+        let first = Request {
+            attempt: ATTEMPT,
+            number: 1,
+            index: 0,
+        };
+        chunk::request(&mut expected, first).unwrap();
+        let first_only = expected.clone();
+        chunk::request(
+            &mut expected,
+            Request {
+                number: 2,
+                index: 2,
+                ..first
+            },
+        )
+        .unwrap();
+        chunk::finish(&mut expected, ATTEMPT, 2).unwrap();
+        let mut replies = Vec::new();
+        let mut sender = crate::sender::Sender::new(&mut source, &manifest, ATTEMPT);
+        chunk::serve_all(&expected[..], &mut replies, &mut sender).unwrap();
+
+        for fail_sync in [false, true] {
+            let mut store = Store {
+                fail_sync,
+                data: Cursor::new(data.clone()),
+                ..Store::default()
+            };
+            store.data.get_mut()[0] = 0;
+            store.data.get_mut()[size * 2] = 0;
+            let map =
+                recover(&saved, &saved, &manifest, &mut store.data, &[1], |_| Ok(())).unwrap();
+            let receiver = Coordinator::new(store, map, 0, ATTEMPT.nonce);
+            let mut output = Vec::new();
+            let result = receiver.receive_all(&manifest, &replies[..], &mut output);
+            if fail_sync {
+                assert!(
+                    matches!(result, Err(ReceiveError::Checkpoint(e)) if e.kind() == io::ErrorKind::StorageFull)
+                );
+                assert_eq!(output, first_only);
+            } else {
+                let complete = result.unwrap();
+                assert_eq!(output, expected);
+                assert_eq!(complete.bitmap().missing().next(), None);
+                assert_eq!(complete.store.logged, [0, 2]);
+                assert_eq!(complete.store.data.into_inner(), data);
+            }
+        }
+    }
 
     #[test]
     fn coordinators_sharing_a_budget_keep_eight_requests_in_flight() {
