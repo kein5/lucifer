@@ -9,7 +9,7 @@ use super::{
     RenameError, io,
 };
 use crate::{
-    linux::lookup,
+    linux::{lookup, reopen_private, validate_private},
     manifest::Manifest,
     recovery::{
         self, RecoveryError,
@@ -108,26 +108,12 @@ fn check_named_private(
 ) -> io::Result<StageIdentity> {
     let named = lookup(parent, name, libc::O_PATH)?.metadata()?;
     let verified = file.metadata()?;
-    stage::validate_private(&verified)?;
+    validate_private(&verified)?;
     let identity = StageIdentity::from(&verified);
     if StageIdentity::from(&named) != identity {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(identity)
-}
-
-fn reopen_private(parent: &File, name: &std::ffi::CStr, access: libc::c_int) -> io::Result<File> {
-    // Inspect before opening for I/O so devices and FIFOs are rejected.
-    let pinned = lookup(parent, name, libc::O_PATH)?;
-    let before = pinned.metadata()?;
-    stage::validate_private(&before)?;
-    let file = lookup(parent, name, access | libc::O_NONBLOCK | libc::O_NOCTTY)?;
-    let opened = file.metadata()?;
-    stage::validate_private(&opened)?;
-    if StageIdentity::from(&before) != StageIdentity::from(&opened) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(file)
 }
 
 fn lock_job<T, E: From<io::Error>>(
@@ -316,8 +302,8 @@ impl<J: Journal> LinuxStore<J> {
         let destination = stage::destination_name(destination)?;
         let namespace = namespace::open(&parent)?;
         let lock = namespace::lock(&namespace, &destination)?;
-        let name = journal_name(stage::nonce()?)?;
-        let file = stage::create_private(&namespace, &name)?;
+        let name = journal_name(crate::linux::nonce()?)?;
+        let file = crate::linux::create_private(&namespace, &name)?;
         Self::from_locked_stage(
             parent,
             stage,

@@ -1,6 +1,8 @@
 //! Shared transfer primitives for the sender and receiver.
 
 pub mod chunk;
+#[cfg(target_os = "linux")]
+pub mod initiator;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux;
