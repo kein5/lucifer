@@ -2,6 +2,7 @@
 pub mod linux;
 
 use super::{CheckpointStore, Coordinator, Digest, Manifest, SourceConfirmation, readback};
+use crate::recovery::reconcile::{Action, Binding, Record, reconcile};
 use std::{fs::File, io};
 
 /// Issued only after the coordinator verifies the stage and syncs intent.
@@ -44,7 +45,38 @@ pub struct Completion {
     digest: Digest,
 }
 
+#[derive(Debug)]
+pub enum ReconcileError {
+    Action(Action),
+    Verification(readback::Error),
+}
+
 impl Completion {
+    /// Answer an authenticated retry under the original destination lock.
+    /// Supply a fresh attempt nonce and only report a receipt after sync.
+    /// Pass `None` only for confirmed absence, never for lookup errors.
+    pub fn reconcile<I: Eq>(
+        record: Record<'_, I>,
+        stage: Option<I>,
+        destination: Option<(I, &mut (impl io::Read + io::Seek))>,
+        manifest: &Manifest<'_>,
+        request: &Binding<'_>,
+        nonce: u128,
+    ) -> Result<Self, ReconcileError> {
+        let action = reconcile(record, stage, destination, manifest, request)
+            .map_err(ReconcileError::Verification)?;
+        if action != Action::Completed {
+            return Err(ReconcileError::Action(action));
+        }
+        Ok(Self {
+            attempt: super::batch::Attempt {
+                job: request.job,
+                nonce,
+            },
+            digest: *manifest.file_digest(),
+        })
+    }
+
     /// Flush the result to the sender. A write error leaves the file published.
     pub fn write(self, output: &mut impl io::Write, number: u64) -> io::Result<()> {
         super::confirmation::send(output, self.attempt, number, b"DONE", self.digest)

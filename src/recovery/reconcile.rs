@@ -447,25 +447,43 @@ mod tests {
             expected: saved.expected,
             ..binding(&manifest)
         };
-        for (record, expected) in [
-            (
-                Record::Intent(4, *manifest.file_digest(), &saved),
-                Action::FinishSync,
-            ),
-            (
-                Record::Receipt(4, *manifest.file_digest(), &saved),
-                Action::Completed,
-            ),
-        ] {
-            let mut file = Cursor::new(*b"abc");
-            assert_eq!(
-                reconcile(record, None, Some((4, &mut file)), &manifest, &retry).unwrap(),
-                expected
-            );
-            file.get_mut()[1] ^= 1;
+        use crate::recovery::checkpoint::{
+            confirmation,
+            publication::{Completion, ReconcileError},
+        };
+        let digest = *manifest.file_digest();
+        let query = |record, file: &mut Cursor<[u8; 3]>| {
+            Completion::reconcile(
+                record,
+                None,
+                Some((4, file)),
+                &manifest,
+                &retry,
+                attempt.nonce,
+            )
+        };
+        let mut file = Cursor::new(*b"abc");
+        assert!(matches!(
+            query(Record::Intent(4, digest, &saved), &mut file),
+            Err(ReconcileError::Action(Action::FinishSync))
+        ));
+        assert!(matches!(
+            query(Record::Receipt(5, digest, &saved), &mut file),
+            Err(ReconcileError::Action(Action::Conflict))
+        ));
+        let receipt = Record::Receipt(4, digest, &saved);
+        let mut reply = Vec::new();
+        query(receipt, &mut file)
+            .unwrap()
+            .write(&mut reply, 1)
+            .unwrap();
+        confirmation::read_completion(&mut reply.as_slice(), attempt, 1, digest).unwrap();
+
+        file.get_mut()[1] ^= 1;
+        for record in [Record::Intent(4, digest, &saved), receipt] {
             assert!(matches!(
-                reconcile(record, None, Some((4, &mut file)), &manifest, &retry),
-                Err(readback::Error::Digest)
+                query(record, &mut file),
+                Err(ReconcileError::Verification(readback::Error::Digest))
             ));
         }
     }
