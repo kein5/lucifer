@@ -55,8 +55,8 @@ xfer push --dry-run ./model.gguf lab:incoming/model.gguf
 ```
 
 Repeat the same push or pull to resume implicitly. Resolve an uncertain
-publication through the saved job ID before scheduling more data. A route
-change alone does not create a new request.
+publication through the saved job ID before reopening or rehashing
+the source. A route change alone does not create a new request.
 
 - Exactly one operand is remote. Use an SSH alias and a root-relative UTF-8
   file name. A local drive path or explicit `./` stays local. Reject ambiguous
@@ -202,6 +202,12 @@ ID. Bind the receiver record to both principals, direction, source, parent
 identity, final name, manifest ID, expected hash and no-replace policy. Route
 and fresh attempt nonce are deliberately separate. Reject ID reuse with a
 different binding. A new request cannot adopt a completed file by hash alone.
+
+A result query needs the original binding and canonical manifest to
+validate the receiver record without reading the source. One option is
+to sync both to the private index before the receiver starts staging.
+If the plan is missing or inconsistent, preserve the evidence and report
+unknown or conflict.
 
 **Staging.** Hold an interprocess lock on parent identity and normalized final
 name. Create a random, exclusive sibling partial file and a private per-job
@@ -354,8 +360,11 @@ rehashing the source. Use authenticated SSH for push and the local receiver
 for pull. Apply the recovery table under the same lock and binding checks.
 Resolve any outstanding publication work first. Confirm completion only
 after checking the receipt against the final file's identity and digest,
-even if the source has moved or disappeared. Only an unpublished job that
-can resume proceeds to source validation and planning.
+even if the source has moved or disappeared. Show progress during long
+final file reads. Report the confirmed job ID and digest. They identify
+the original transfer even if the source path now names a different file.
+Only an unpublished job that can resume proceeds to source validation
+and planning.
 
 ## 6. Boundaries and dependency review
 
@@ -467,9 +476,12 @@ before installation.
 ### Result query acceptance (P-05)
 
 **OPS-01.** For both push and pull, drop the final reply after the receiver
-syncs the receipt. Delete the source and repeat the request. Confirm
-completion from the receipt and the verified final file without opening
-the source or publishing again.
+syncs the receipt. Move or delete the source and repeat the request.
+Confirm the original job ID and digest from the receipt and verified final
+file without opening the source or publishing again. Repeat with an
+expired receipt or a replaced final file. Expect unknown or conflict.
+For a resumable job with no publication intent, remove the source before
+retrying. Stop at source validation and preserve the stage without publishing.
 
 ### Recovery acceptance (P-03)
 
@@ -511,5 +523,6 @@ evidence and consequences here.
 | Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
 | Linux quota (363, 2026-12-16) | Enforce effective-user limits when available. Unsupported queries leave allocation risk. | Blocking unsupported systems prevents staging. Grace periods can expire during a transfer. |
 | Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
+| Result query (P-05, 2026-12-16) | Check the saved job before reading the source. The original plan must remain available. | Rebuilding the plan first prevents confirmation after source removal. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
