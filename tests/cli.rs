@@ -138,6 +138,7 @@ fn trailing_arguments_are_not_silently_discarded() {
         2,
     );
     for mut args in [vec!["push", "a", "lab:b"], vec!["pull", "lab:b", "a"]] {
+        check(&[args[0], args[1], args[2], ""], 2);
         args.extend(["secret"; 128]);
         check(&args, 2);
     }
@@ -277,12 +278,14 @@ fn remote_paths_reject_reserved_device_components() {
         "lab:LPT9",
         "lab:Com¹.txt",
         "lab:lpt³/secret",
+        "lab:a月/CON",
     ] {
         check(&["push", "local", remote], 2);
         check(&["pull", remote, "local"], 2);
     }
     for remote in [
         "lab:console",
+        "lab:a月",
         "lab:.nul",
         "lab:com10",
         "lab:lpt0",

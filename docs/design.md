@@ -4,6 +4,9 @@
 behavior. The repository currently contains a development scaffold. Section 8
 records the decisions that supersede the XFER proposal and Phase 0 hold.
 
+The [single-file API inventory at `7012ba4`](multifile.md) lists the
+per-file limits relevant to batch transfers.
+
 ## 1. One file and one owner of publication
 
 Copy one immutable regular file over an unreliable link. On a retry the user
@@ -157,6 +160,29 @@ After rename, finish local sync and receipt work where possible or preserve
 the uncertain result. Never report a known publication as unpublished.
 A caller missing the result must query before retrying. Negotiate required
 control features and reject unsupported versions before processing frames.
+
+### Resume progress (P-04)
+
+In control reports, show the active phases among `planning`, `resume-verification`, `transfer`,
+`final-verification`, `publication` and `receipt-confirmation`. At 100% payload
+transfer, keep showing any unfinished work. Report success only after the
+caller confirms completion.
+
+Measure both delays from the start of the retry. Record when the sender
+starts sending the first missing range and when the caller confirms completion.
+If no ranges are missing, report `N/A` for the first delay and still time
+confirmation. Count payload bytes sent during the retry separately.
+
+Record start and end events, work completed and bytes requested for reads
+and writes per phase. Phases can overlap. Measure total elapsed time directly
+without adding phase durations.
+The receiver rereads saved ranges during resume verification and the whole
+file before publication. Record bytes and elapsed time for each readback.
+Report OS disk counters separately from application I/O.
+Do not count reads served from cache as physical disk reads.
+
+Distinguish waits for buffers, unsynced data budget, network, hashing, writes
+and syncs. Keep all verification steps even when size and timestamps match.
 
 ## 4. Manifest and transfer contract
 
@@ -436,10 +462,13 @@ before installation.
    payload interval P. Require G = D without damage and a sum of zero bytes
    over intersections of each P with G. With damage require repair of the
    failed ranges. Missing interval evidence leaves the result unverified.
-5. Report time from startup through receipt, payload rate, CPU, peak RSS per
-   side including SSH, disk traffic and retry bytes separately for loopback,
-   wired LAN and lossy Wi-Fi. Record encryption, hash implementation and cache
-   state. Treat 256 MiB per endpoint as a measurement target. CI smoke tests
+5. For loopback, wired LAN and lossy Wi-Fi, report time from startup through
+   receipt, payload rate, CPU, disk traffic and retry bytes. Include all
+   measurements and wait reasons from P-04. Record encryption, hash
+   implementation and cache state. Measure peak RSS at each endpoint across
+   the application and its SSH processes together. Report their individual
+   peaks separately. Do not add individual peaks to estimate the combined
+   peak. Treat 256 MiB per endpoint as a measurement target. CI smoke tests
    cannot establish network or storage guarantees.
 
 ### Liveness and flow acceptance (P-01, P-02)
@@ -476,6 +505,13 @@ ranges, verification and exit outcome. Exclude secrets and sensitive paths.
 | REC-06 | Interrupt index, stage and internal directory creation at every boundary. Reconcile names and records without inferring success from absence. |
 | REC-07 | Interrupt rename, parent sync and receipt persistence on both sides of each step. Diagnose the actual publication state and never replace an existing name. |
 
+### Resume progress acceptance (P-04)
+
+| Case | Injection and required observation |
+| --- | --- |
+| OBS-01 | Vary the interruption point and cache state. Record both delays, retry payload bytes and the bytes and time for each verification phase separately. |
+| OBS-02 | Resume with no missing ranges. Delay final readback and sync. Show `N/A` for time to first send and the unfinished phase even at 100% payload. Record elapsed time through confirmation. |
+
 ## 8. First release decisions
 
 Decisions of 2026-12-15, amended 2026-12-16. Changes to these choices require recording the
@@ -490,6 +526,7 @@ evidence and consequences here.
 | Fallback | SSH stdio, also the first implementation milestone. Lower observed throughput. | Live switching adds overlapping writer and authorization risks. |
 | Liveness (P-01, 2026-12-16) | Maintain both active channels and time actual work separately. Costs probe traffic and tuning. | A single timer can interrupt long verification or let probes conceal a stall. |
 | Flow (P-02, 2026-12-16) | Recycle payloads while tracking unsynced ranges separately. Costs bounded metadata and accounting. | Holding eight buffers until ACK can stall at 32 MiB before a full batch. |
+| Resume progress (P-04, 2026-12-16) | Record phase events and I/O counters. This adds accounting work. | Retry payload alone hides time spent rereading data and confirming publication. |
 | Integrity | Fixed 4 MiB BLAKE3 chunks and independent whole-file readback. Costs extra reads. | Prefix-only resume has smaller state but discards valid work after damage. |
 | Recovery | Receiver-owned bitmap, synced journal and queryable receipts. Requires private storage. | A length or success code cannot prove range integrity or resolve a lost reply. |
 | Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
