@@ -29,20 +29,39 @@ pub enum ReceiveNewError {
     Commit(StdioError),
 }
 
-/// Receive a fresh job after the initiator has synced its start record
-/// and authorized this attempt. Supply the authenticated binding and parent.
+#[derive(Clone, Copy)]
+pub enum ReceiveControl {
+    Push { start: u64, completion: u64 },
+    Pull { completion: u64 },
+}
+
+/// Supply the authenticated binding, parent and stream after manifest exchange.
+/// Push waits for STRT before staging. For pull, sync the local start record first.
 pub fn receive_new_over_stdio(
     parent: File,
     request: Binding<'_>,
     canonical: &[u8],
     nonce: u128,
-    number: u64,
+    control: ReceiveControl,
     input: &mut impl io::Read,
     output: &mut impl io::Write,
 ) -> Result<(), ReceiveNewError> {
     let manifest =
         Manifest::parse(canonical, request.expected.as_ref()).map_err(ReceiveNewError::Manifest)?;
     let header = header::encoded_len(&request, canonical.len()).map_err(ReceiveNewError::Create)?;
+    let number = match (request.direction, control) {
+        (Direction::Pull, ReceiveControl::Pull { completion }) => completion,
+        (Direction::Push, ReceiveControl::Push { start, completion }) if start != completion => {
+            let attempt = Attempt {
+                job: request.job,
+                nonce,
+            };
+            confirmation::read_start(input, attempt, start, request.manifest_id)
+                .map_err(ReceiveNewError::Start)?;
+            completion
+        }
+        _ => return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into())),
+    };
     let checkpoints = manifest.layout().count() as usize * journal::RECORD;
     const INTENT: usize = 4 + 32 + 32;
     const RECEIPT: usize = 4 + 32;
@@ -61,30 +80,6 @@ pub fn receive_new_over_stdio(
         .map_err(ReceiveNewError::Receive)?
         .commit_over_stdio(&manifest, request.expected.as_ref(), number, input, output)
         .map_err(ReceiveNewError::Commit)
-}
-
-/// Receive a fresh push once its initiator grants start permission on this stdio.
-/// Supply the authenticated binding, parent and stream after manifest exchange.
-/// The start and completion control numbers must differ.
-pub fn receive_push_over_stdio(
-    parent: File,
-    request: Binding<'_>,
-    canonical: &[u8],
-    nonce: u128,
-    (start, completion): (u64, u64),
-    input: &mut impl io::Read,
-    output: &mut impl io::Write,
-) -> Result<(), ReceiveNewError> {
-    if request.direction != Direction::Push || start == completion {
-        return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into()));
-    }
-    let attempt = Attempt {
-        job: request.job,
-        nonce,
-    };
-    confirmation::read_start(input, attempt, start, request.manifest_id)
-        .map_err(ReceiveNewError::Start)?;
-    receive_new_over_stdio(parent, request, canonical, nonce, completion, input, output)
 }
 
 pub struct ReceiverHeader<'a> {
@@ -164,7 +159,10 @@ mod tests {
             request,
             &canonical,
             91,
-            1,
+            ReceiveControl::Push {
+                start: 1,
+                completion: 2,
+            },
             &mut io::empty(),
             &mut output,
         );
@@ -203,7 +201,9 @@ mod tests {
             let canonical = match direction {
                 Direction::Push => {
                     let bytes = source.canonical().to_vec();
+                    let id = Manifest::parse(&bytes, None).unwrap().id();
                     scope.spawn(move || {
+                        confirmation::write_start(&mut &sender, attempt, 2, id).unwrap();
                         source
                             .transfer_over_stdio(attempt, 3, &mut &sender, &mut &sender)
                             .unwrap();
@@ -231,7 +231,13 @@ mod tests {
                 request,
                 &canonical,
                 attempt.nonce,
-                3,
+                match direction {
+                    Direction::Push => ReceiveControl::Push {
+                        start: 2,
+                        completion: 3,
+                    },
+                    Direction::Pull => ReceiveControl::Pull { completion: 3 },
+                },
                 &mut &peer,
                 &mut &peer,
             )
@@ -451,23 +457,49 @@ mod tests {
             direction: Direction::Pull,
             ..request
         };
-        let mut current = start(91, request.manifest_id);
+        let current = start(91, request.manifest_id);
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        for (case, request, numbers, input) in [
-            ("missing", request, (1, 2), Vec::new()),
-            ("stale", request, (1, 2), start(90, request.manifest_id)),
-            ("other manifest", request, (1, 2), start(91, [0; 32])),
-            ("other number", request, (3, 2), current.clone()),
-            ("reused number", request, (1, 1), current.clone()),
-            ("pull", pull, (1, 2), current.clone()),
+        let push = ReceiveControl::Push {
+            start: 1,
+            completion: 2,
+        };
+        for (case, request, control, input) in [
+            ("missing", request, push, Vec::new()),
+            ("stale", request, push, start(90, request.manifest_id)),
+            ("other manifest", request, push, start(91, [0; 32])),
+            (
+                "other number",
+                request,
+                ReceiveControl::Push {
+                    start: 3,
+                    completion: 2,
+                },
+                current.clone(),
+            ),
+            (
+                "reused number",
+                request,
+                ReceiveControl::Push {
+                    start: 1,
+                    completion: 1,
+                },
+                current.clone(),
+            ),
+            ("pull", pull, push, current.clone()),
+            (
+                "local authorization",
+                request,
+                ReceiveControl::Pull { completion: 2 },
+                current,
+            ),
         ] {
             let mut output = Vec::new();
-            let result = receive_push_over_stdio(
+            let result = receive_new_over_stdio(
                 File::open(&dir)?,
                 request,
                 &canonical,
                 91,
-                numbers,
+                control,
                 &mut input.as_slice(),
                 &mut output,
             );
@@ -475,28 +507,6 @@ mod tests {
             assert!(empty && output.is_empty(), "{case}: {result:?}");
             assert!(matches!(result, Err(ReceiveNewError::Start(_))), "{case}");
         }
-        confirmation::write(
-            &mut current,
-            2,
-            crate::recovery::checkpoint::SourceConfirmation {
-                attempt: Attempt {
-                    job: request.job,
-                    nonce: 91,
-                },
-                manifest_id: request.manifest_id,
-            },
-        )?;
-        receive_push_over_stdio(
-            File::open(&dir)?,
-            request,
-            &canonical,
-            91,
-            (1, 2),
-            &mut current.as_slice(),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(fs::read(dir.join(request.final_name))?, b"");
         fs::remove_dir_all(dir)
     }
 }
