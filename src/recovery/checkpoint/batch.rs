@@ -259,13 +259,8 @@ mod tests {
         }
     }
 
-    fn receiver(manifest: &Manifest<'_>) -> Coordinator<Store> {
-        let mut store = Store {
-            data: Cursor::new(b"old".to_vec()),
-            ..Store::default()
-        };
-        store.data.set_position(2);
-        let saved = Binding {
+    fn binding(manifest: &Manifest<'_>) -> Binding<'static> {
+        Binding {
             job: ATTEMPT.job,
             initiator: b"alice",
             agent: b"host",
@@ -276,7 +271,16 @@ mod tests {
             manifest_id: manifest.id(),
             expected: None,
             no_replace: true,
+        }
+    }
+
+    fn receiver(manifest: &Manifest<'_>) -> Coordinator<Store> {
+        let mut store = Store {
+            data: Cursor::new(b"old".to_vec()),
+            ..Store::default()
         };
+        store.data.set_position(2);
+        let saved = binding(manifest);
         let map = recover(&saved, &saved, manifest, &mut store.data, &[], |_| Ok(())).unwrap();
         Coordinator::new(store, map, 0, ATTEMPT.nonce)
     }
@@ -488,6 +492,74 @@ mod tests {
         assert!(coordinator.store.logged.is_empty());
         assert!(coordinator.bitmap().missing().eq([0, 1]));
         assert!(matches!(coordinator.batch(&manifest), Err(Error::Inactive)));
+    }
+
+    #[test]
+    fn restart_after_partial_write_retries_only_the_unlogged_chunk() {
+        let split = CHUNK_SIZE as usize;
+        let mut data = vec![0; split + 1];
+        data[..3].copy_from_slice(b"abc");
+        data[split] = 9;
+        let encoded = plan(
+            &mut data.as_slice(),
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        // The tail extends the stage with zeros. A three-byte prefix then
+        // makes the entire first chunk match even though its write fails.
+        coordinator.store.write_budget = Some(4);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let tail = batch.request(ATTEMPT, 1).unwrap();
+        batch.receive(tail, &data[split..]).unwrap();
+        let ack = batch.finish().unwrap();
+        assert!(ack.requests().eq([tail]));
+
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        assert!(matches!(
+            batch.receive(first, &data[..split]),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(1234)
+        ));
+        assert!(matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
+        let mut store = coordinator.store;
+        assert_eq!(store.data.get_ref(), &data);
+        assert_eq!(store.logged, [1]);
+
+        let saved = binding(&manifest);
+        let mut corrected = Vec::new();
+        let map = recover(
+            &saved,
+            &saved,
+            &manifest,
+            &mut store.data,
+            &store.logged,
+            |indices| {
+                corrected.extend(indices);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(corrected, [1]);
+        store.logged = corrected;
+        store.write_budget = None;
+        let retry = Attempt {
+            nonce: ATTEMPT.nonce + 1,
+            ..ATTEMPT
+        };
+        let mut resumed = Coordinator::new(store, map, ack.generation() + 1, retry.nonce);
+        assert!(resumed.bitmap().missing().eq([0]));
+        let mut batch = resumed.batch(&manifest).unwrap();
+        assert!(matches!(batch.request(retry, 1), Err(Error::Duplicate)));
+        let request = batch.request(retry, 0).unwrap();
+        batch.receive(request, &data[..split]).unwrap();
+        let retry_ack = batch.finish().unwrap();
+        assert_eq!(retry_ack.generation(), ack.generation() + 2);
+        assert!(retry_ack.requests().eq([request]));
+        assert_eq!(resumed.store.logged, [1, 0]);
+        assert!(resumed.bitmap().missing().next().is_none());
     }
 
     #[test]
