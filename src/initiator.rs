@@ -8,9 +8,19 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{MetadataExt, PermissionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
     },
+    path::{self, Path},
 };
+
+#[derive(Clone, Copy)]
+pub enum Direction {
+    Push,
+    Pull,
+}
 
 /// Holds the exclusive request lock until drop.
 pub struct PendingJob {
@@ -58,6 +68,40 @@ impl JobState {
 }
 
 impl PendingJob {
+    /// Open a pending copy from validated CLI operands before connecting.
+    /// The local path need not exist when retrying a completed transfer.
+    pub fn open_copy(
+        directory: &File,
+        direction: Direction,
+        local: &Path,
+        alias: &str,
+        remote: &str,
+    ) -> io::Result<Self> {
+        let local = path::absolute(local)?;
+        let mut request = b"LCP1".to_vec();
+        request.push(match direction {
+            Direction::Push => 1,
+            Direction::Pull => 2,
+        });
+        for field in [
+            local.as_os_str().as_bytes(),
+            alias.as_bytes(),
+            remote.as_bytes(),
+        ] {
+            request.extend((field.len() as u64).to_be_bytes());
+            request.extend_from_slice(field);
+        }
+        Self::open(directory, &request)
+    }
+
+    /// Return the job ID followed by a fresh nonce for one SSH attempt.
+    pub fn attempt_identity(&self) -> io::Result<[u8; 32]> {
+        let mut identity = [0; 32];
+        identity[..16].copy_from_slice(&self.job.to_be_bytes());
+        identity[16..].copy_from_slice(&nonce()?.to_be_bytes());
+        Ok(identity)
+    }
+
     /// Supply a stable, private directory and the canonical bytes of one request.
     /// Exclude the attempt nonce. Keep the handle for the entire attempt.
     /// Connect only after this returns a synced job ID.

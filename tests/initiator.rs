@@ -289,3 +289,42 @@ fn starting_refuses_a_displaced_plan() {
     assert_eq!(fs::read(displaced).unwrap(), fs::read(record).unwrap());
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
+    use lucifer_xfer::initiator::Direction::{Pull, Push};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let path = std::env::temp_dir().join(format!("xfer-copy-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let local = Path::new(OsStr::from_bytes(b"./missing\xff"));
+    let other = Path::new(OsStr::from_bytes(b"./missing\xfe"));
+    let open = |direction, source: &Path, alias, name| {
+        PendingJob::open_copy(&dir, direction, source, alias, name).unwrap()
+    };
+    let first = open(Push, local, "lab", "file");
+    let job = first.job();
+    let attempt = first.attempt_identity().unwrap();
+    assert_eq!(attempt[..16], job.to_be_bytes());
+    drop(first);
+
+    let absolute = std::env::current_dir()
+        .unwrap()
+        .join(local.file_name().unwrap());
+    let retry = open(Push, &absolute, "lab", "file")
+        .attempt_identity()
+        .unwrap();
+    assert_eq!(retry[..16], job.to_be_bytes());
+    assert_ne!(retry[16..], attempt[16..]);
+    for (direction, file, alias, name) in [
+        (Pull, local, "lab", "file"),
+        (Push, other, "lab", "file"),
+        (Push, local, "lab2", "file"),
+        (Push, local, "lab", "file2"),
+        (Push, local, "la", "bfile"),
+    ] {
+        assert_ne!(open(direction, file, alias, name).job(), job);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
