@@ -1,3 +1,5 @@
+pub mod header;
+
 use super::{Bitmap, checkpoint::MAX_BATCH};
 use crate::layout::Layout;
 use std::io;
