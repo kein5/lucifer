@@ -211,6 +211,7 @@ fn remote_paths_require_nonempty_components_without_dot_traversal() {
     }
     for remote in [
         "lab:.config/写真..jpg",
+        "lab:dir/..secret",
         r"lab:.config\写真..jpg",
         r"lab:dir/sub\secret",
         r"lab:dir\sub/secret",
