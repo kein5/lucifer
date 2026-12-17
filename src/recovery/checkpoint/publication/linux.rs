@@ -2104,7 +2104,19 @@ mod tests {
     #[test]
     fn replaced_destination_lock_blocks_publication_and_preserves_recovery_files() -> io::Result<()>
     {
-        let dir = std::env::temp_dir().join(format!("lucifer-publish-lock-{}", std::process::id()));
+        commit_with_replaced_lock(false)
+    }
+
+    #[test]
+    fn lock_replaced_during_intent_blocks_publication() -> io::Result<()> {
+        commit_with_replaced_lock(true)
+    }
+
+    fn commit_with_replaced_lock(during_intent: bool) -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "lucifer-publish-lock-{during_intent}-{}",
+            std::process::id()
+        ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let mut store = synced_fixture(&dir)?;
         store.stage().write_all(b"more")?;
@@ -2118,25 +2130,32 @@ mod tests {
         let map = revalidate(&manifest, &mut store.stage, &[0], |_| Ok(())).unwrap();
         let mut receiver = Coordinator::new(store, map, 1, 9);
 
+        let identity = receiver.store.journal.stage_identity()?;
         let lock = fixture_lock_path(&state)?;
-        fs::rename(&lock, state.join("old-lock"))?;
-        let rival = namespace::lock(&File::open(&state)?, c"final")?;
-        assert_ne!(
-            fs::metadata(&lock)?.ino(),
-            fs::metadata(state.join("old-lock"))?.ino()
-        );
+        let original = lock.with_extension("original");
+        let inode = fs::metadata(&lock)?.ino();
+        let rival = if during_intent {
+            receiver.store.journal.replace_on_intent = Some(lock.clone());
+            None
+        } else {
+            fs::rename(&lock, &original)?;
+            Some(namespace::lock(&File::open(&state)?, c"final")?)
+        };
         let result = receiver.commit(&manifest, Some(confirmation(manifest.id())), None);
         assert!(
             matches!(result, Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::InvalidData)
         );
-        assert!(receiver.store.journal.intent.is_none());
+        assert!(
+            receiver.store.journal.intent
+                == during_intent.then_some((identity, *manifest.file_digest()))
+        );
+        assert_eq!(fs::metadata(&original)?.ino(), inode);
+        assert_ne!(fs::metadata(&lock)?.ino(), inode);
+        assert_eq!(fs::read(original)?, fs::read(lock)?);
         assert!(!receiver.store.journal.receipt);
         assert!(!dir.join("final").try_exists()?);
         assert_eq!(fs::read(&partial)?, b"partmore");
-        assert!(
-            StageIdentity::from(&fs::metadata(&partial)?)
-                == receiver.store.journal.stage_identity()?
-        );
+        assert!(StageIdentity::from(&fs::metadata(&partial)?) == identity);
         assert_eq!(fs::read(entry)?, record);
         drop(rival);
         fs::remove_dir_all(dir)?;
