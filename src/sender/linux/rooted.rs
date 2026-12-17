@@ -1,6 +1,20 @@
-use super::{Attempt, Digest, Error, File, Sender, Source, SourceConfirmation, Stamp};
-use crate::linux::lookup;
-use std::ffi::CString;
+use super::{
+    Attempt, Digest, Error, File, Manifest, Sender, Source, SourceConfirmation, Stamp, plan,
+};
+use crate::{linux::lookup, recovery::checkpoint::confirmation};
+use std::{
+    ffi::{CString, OsStr},
+    io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
+};
+
+#[derive(Debug)]
+pub enum StdioError {
+    /// Transfer or source revalidation failed before `CONF` was sent.
+    Source(Error),
+    /// The receiver may have published. Query it before retrying.
+    OutcomeUnknown(io::Error),
+}
 
 /// Retain the authorized root and relative name through final revalidation.
 pub struct RootedSource<'a> {
@@ -11,8 +25,16 @@ pub struct RootedSource<'a> {
 
 impl<'a> RootedSource<'a> {
     /// The caller checks root ownership, permissions and portable name policy.
-    pub fn plan(root: &'a File, name: &str, expected: Option<&Digest>) -> Result<Self, Error> {
-        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    pub fn plan(
+        root: &'a File,
+        name: impl AsRef<OsStr>,
+        expected: Option<&Digest>,
+    ) -> Result<Self, Error> {
+        let name = name.as_ref().as_bytes();
+        if name
+            .split(|&byte| byte == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+        {
             return Err(Error::Unsupported);
         }
         let path = CString::new(name).map_err(|_| Error::Unsupported)?;
@@ -46,6 +68,112 @@ impl<'a> RootedSource<'a> {
         self.source.transfer(attempt, send, || {
             lookup(self.root, &self.path, libc::O_PATH)?.metadata()
         })
+    }
+
+    fn manifest(&self) -> Result<Manifest<'_>, StdioError> {
+        Manifest::parse(self.canonical(), None)
+            .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))
+    }
+
+    /// Send the manifest and start permission before serving push requests.
+    /// The caller must authenticate the binding and sync the P-05 request,
+    /// binding, manifest and start record before calling this method.
+    pub fn serve_push_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        start_number: u64,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        self.serve_over_stdio(
+            attempt,
+            manifest_number,
+            Some(start_number),
+            completion_number,
+            input,
+            output,
+        )
+    }
+
+    /// Send the planned manifest before waiting for the pull receiver's first request.
+    pub fn serve_pull_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        self.serve_over_stdio(
+            attempt,
+            manifest_number,
+            None,
+            completion_number,
+            input,
+            output,
+        )
+    }
+
+    fn serve_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        start_number: Option<u64>,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        if manifest_number == completion_number
+            || start_number == Some(manifest_number)
+            || start_number == Some(completion_number)
+        {
+            return Err(StdioError::Source(Error::Io(
+                io::ErrorKind::InvalidInput.into(),
+            )));
+        }
+        let manifest = self.manifest()?;
+        let transport = |e| StdioError::Source(Error::Send(crate::sender::Error::Transport(e)));
+        crate::manifest::wire::write(output, attempt, manifest_number, &manifest)
+            .map_err(transport)?;
+        if let Some(number) = start_number {
+            confirmation::write_start(output, attempt, number, manifest.id()).map_err(transport)?;
+        }
+        let digest = *manifest.file_digest();
+        self.serve_chunks(attempt, completion_number, digest, input, output)
+    }
+
+    /// Serve chunk requests until a matching end frame arrives.
+    /// Send `CONF` after final revalidation, then
+    /// require `DONE` for the planned file digest.
+    pub fn transfer_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        let digest = *self.manifest()?.file_digest();
+        self.serve_chunks(attempt, number, digest, input, output)
+    }
+
+    fn serve_chunks<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        number: u64,
+        digest: Digest,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        let confirmed = self
+            .transfer(attempt, |sender| {
+                crate::chunk::serve_all(&mut *input, &mut *output, sender)
+            })
+            .map_err(StdioError::Source)?;
+        confirmation::write(output, number, confirmed).map_err(StdioError::OutcomeUnknown)?;
+        confirmation::read_completion(input, attempt, number, digest)
+            .map_err(StdioError::OutcomeUnknown)
     }
 }
 
@@ -113,9 +241,13 @@ mod tests {
         fs::create_dir(&dir)?;
         fs::write(dir.join("data"), b"abc")?;
         let root = File::open(&dir)?;
+        let local = OsStr::from_bytes(b"data\xff");
+        fs::write(dir.join(local), b"raw")?;
+        let raw = RootedSource::plan(&root, local, Some(blake3::hash(b"raw").as_bytes()));
         let matching = RootedSource::plan(&root, "data", Some(blake3::hash(b"abc").as_bytes()));
         let conflicting = RootedSource::plan(&root, "data", Some(blake3::hash(b"abd").as_bytes()));
         fs::remove_dir_all(dir)?;
+        raw.unwrap();
         matching.unwrap();
         assert!(matches!(
             conflicting,
@@ -163,7 +295,7 @@ mod tests {
 
     #[test]
     fn missing_parent_allows_serving_from_handle_but_blocks_confirmation() -> std::io::Result<()> {
-        use crate::recovery::checkpoint::batch::Request;
+        use crate::{chunk, layout::Layout, recovery::checkpoint::batch::Request};
 
         let dir = std::env::temp_dir().join(format!("lucifer-missing-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -186,14 +318,197 @@ mod tests {
             number: 1,
             index: 0,
         };
-        let mut payload = Vec::new();
-        let result = planned.transfer(attempt, |sender| {
-            payload.extend_from_slice(sender.serve(request)?);
-            Ok(())
-        });
+        let mut input = Vec::new();
+        chunk::request(&mut input, request)?;
+        chunk::finish(&mut input, attempt, 1)?;
+        let mut output = Vec::new();
+        let result = planned.transfer_over_stdio(attempt, 2, &mut &input[..], &mut output);
         fs::remove_dir_all(dir)?;
-        assert_eq!(payload, b"abc");
-        assert!(matches!(result, Err(Error::Changed)));
+        let mut replies = &output[..];
+        assert_eq!(
+            chunk::read_reply(&mut replies, request, Layout::new(3).unwrap())?,
+            b"abc"
+        );
+        assert!(replies.is_empty());
+        assert!(matches!(result, Err(StdioError::Source(Error::Changed))));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_pull_manifest_flush_stops_before_reading_requests() -> io::Result<()> {
+        let root = File::open(".")?;
+        let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
+        let mut input = &b"unread"[..];
+        let mut output = io::BufWriter::new(&mut [][..]);
+        let result = source.serve_pull_over_stdio(
+            Attempt { job: 1, nonce: 2 },
+            2,
+            3,
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(input, b"unread");
+        assert!(matches!(
+            result,
+            Err(StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))
+                if e.kind() == io::ErrorKind::WriteZero
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn pull_rejects_reused_control_numbers_before_sending_the_manifest() -> io::Result<()> {
+        let root = File::open(".")?;
+        let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
+        let mut output = Vec::new();
+        let result = source.serve_pull_over_stdio(
+            Attempt { job: 1, nonce: 2 },
+            2,
+            2,
+            &mut io::empty(),
+            &mut output,
+        );
+        assert!(matches!(
+            result,
+            Err(StdioError::Source(Error::Io(e))) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn push_sends_permission_for_the_announced_manifest_before_chunks() -> io::Result<()> {
+        use crate::{chunk, manifest::wire, recovery::checkpoint::batch::Request};
+
+        let root = File::open(".")?;
+        let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        let mut input = Vec::new();
+        chunk::request(&mut input, request)?;
+        chunk::finish(&mut input, attempt, 1)?;
+        let mut output = Vec::new();
+        let result = source.serve_push_over_stdio(attempt, 2, 3, 4, &mut &input[..], &mut output);
+        let mut replies = &output[..];
+        let canonical = wire::read(&mut replies, attempt, 2, None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        confirmation::read_start(&mut replies, attempt, 3, manifest.id())?;
+        assert_eq!(
+            chunk::read_reply(&mut replies, request, manifest.layout())?,
+            include_bytes!("../../../Cargo.toml")
+        );
+        confirmation::read(&mut replies, attempt, 4, manifest.id())?;
+        assert!(replies.is_empty());
+        assert!(
+            matches!(result, Err(StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn push_rejects_reused_control_numbers_before_sending_the_manifest() -> io::Result<()> {
+        let root = File::open(".")?;
+        for (manifest, start, completion) in [(2, 2, 3), (2, 3, 2), (2, 3, 3)] {
+            let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
+            let mut output = Vec::new();
+            let result = source.serve_push_over_stdio(
+                Attempt { job: 1, nonce: 2 },
+                manifest,
+                start,
+                completion,
+                &mut io::empty(),
+                &mut output,
+            );
+            assert!(matches!(
+                result,
+                Err(StdioError::Source(Error::Io(e))) if e.kind() == io::ErrorKind::InvalidInput
+            ));
+            assert!(output.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_end_frame_blocks_confirmation() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-no-end-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let planned = RootedSource::plan(&root, "data", None).unwrap();
+        let mut output = Vec::new();
+        let result = planned.transfer_over_stdio(
+            Attempt { job: 1, nonce: 2 },
+            3,
+            &mut std::io::empty(),
+            &mut output,
+        );
+        fs::remove_dir_all(dir)?;
+        assert!(
+            matches!(
+                &result,
+                Err(StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "{result:?}"
+        );
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_confirmation_requires_the_matching_completion() -> std::io::Result<()> {
+        use crate::{chunk, layout::Layout, recovery::checkpoint::batch::Request};
+
+        let dir = std::env::temp_dir().join(format!("lucifer-stdio-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let frame = |tag: &[u8; 4], digest: &[u8]| {
+            let mut frame = 76u32.to_be_bytes().to_vec();
+            frame.extend(1u128.to_be_bytes());
+            frame.extend(2u128.to_be_bytes());
+            frame.extend(3u64.to_be_bytes());
+            frame.extend(tag);
+            frame.extend(digest);
+            frame
+        };
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        let mut requests = Vec::new();
+        chunk::request(&mut requests, request)?;
+        chunk::finish(&mut requests, attempt, 1)?;
+        let done = frame(b"DONE", blake3::hash(b"abc").as_bytes());
+        let mut results = Vec::new();
+        for completion in [done.as_slice(), &[]] {
+            let planned = RootedSource::plan(&root, "data", None).unwrap();
+            let id = crate::manifest::Manifest::parse(planned.canonical(), None)
+                .unwrap()
+                .id();
+            let input = [&requests[..], completion].concat();
+            let mut output = Vec::new();
+            let result = planned.transfer_over_stdio(attempt, 3, &mut &input[..], &mut output);
+            let mut replies = &output[..];
+            assert_eq!(
+                chunk::read_reply(&mut replies, request, Layout::new(3).unwrap())?,
+                b"abc"
+            );
+            assert_eq!(replies, frame(b"CONF", &id));
+            results.push(result);
+        }
+        fs::remove_dir_all(dir)?;
+        assert!(matches!(results[0], Ok(())));
+        assert!(matches!(
+            &results[1],
+            Err(StdioError::OutcomeUnknown(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
         Ok(())
     }
 }

@@ -2,6 +2,8 @@
 
 use crate::layout::{CHUNK_SIZE, Layout};
 
+pub mod wire;
+
 pub type Digest = [u8; 32];
 const HEADER: usize = 2 + 8 + 4 + 32 + 4;
 const MAX_ENCODED: usize = 9 * 1024 * 1024;

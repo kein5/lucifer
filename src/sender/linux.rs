@@ -91,7 +91,7 @@ impl Source {
             .map_err(|e| Error::Plan(plan::Error::Manifest(e)))?;
         let mut sender = Sender::new(&mut self.file, &manifest, attempt);
         send(&mut sender).map_err(Error::Send)?;
-        if sender.last_number.is_none() {
+        if matches!(sender.state, super::State::Closed) {
             return Err(Error::Send(super::Error::Inactive));
         }
         self.before

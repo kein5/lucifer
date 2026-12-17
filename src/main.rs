@@ -2,7 +2,7 @@
 mod control;
 
 use lucifer_xfer::recovery::checkpoint::publication::is_staging_name;
-use std::{env, ffi::OsStr, process::ExitCode};
+use std::{env, ffi::OsStr, io::Write, process::ExitCode};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -34,14 +34,20 @@ fn main() -> ExitCode {
                         return failure(error);
                     }
                 }
-                eprintln!("xfer: unpublished: file transfer is unavailable in this build");
-                return ExitCode::from(8);
+                return diagnostic(8, "file transfer is unavailable in this build");
             }
         }
         _ => {}
     }
-    eprintln!("xfer: unpublished: usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL");
-    ExitCode::from(2)
+    diagnostic(
+        2,
+        "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL",
+    )
+}
+
+fn diagnostic(code: u8, message: &str) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "xfer: unpublished: {message}");
+    ExitCode::from(code)
 }
 
 fn drive_path(bytes: &[u8]) -> bool {
@@ -97,11 +103,9 @@ fn reserved_device(part: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn failure(error: std::io::Error) -> ExitCode {
     if error.kind() == std::io::ErrorKind::Unsupported {
-        eprintln!("xfer: unpublished: unsupported SSH agent protocol");
-        ExitCode::from(8)
+        diagnostic(8, "unsupported SSH agent protocol")
     } else {
-        eprintln!("xfer: unpublished: SSH agent exchange failed");
-        ExitCode::from(4)
+        diagnostic(4, "SSH agent exchange failed")
     }
 }
 
