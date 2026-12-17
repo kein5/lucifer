@@ -242,6 +242,7 @@ mod tests {
             (0, Error::UnsupportedVersion),
             (1, Error::UnsupportedVersion),
             (2, Error::InvalidLayout),
+            (5, Error::InvalidLayout),
             (10, Error::InvalidLayout),
             (13, Error::InvalidLayout),
             (46, Error::InvalidLayout),
