@@ -326,33 +326,28 @@ mod tests {
 
     const PARTIAL: &str = ".lucifer-partial-0123456789abcdef0123456789abcdef";
 
-    #[test]
-    fn restart_retries_only_the_original_stage_after_load_and_identity_failures() -> io::Result<()>
-    {
-        use std::io::{Read, Seek, SeekFrom};
+    // Test fixture only. Reconstruct the binding from disk after interruption.
+    fn load_fixture(mut file: File) -> io::Result<(String, Log)> {
+        use std::io::Read;
+        let mut word = [0; 8];
+        file.read_exact(&mut word)?;
+        let device = u64::from_be_bytes(word);
+        file.read_exact(&mut word)?;
+        let inode = u64::from_be_bytes(word);
+        let mut name = String::new();
+        file.read_to_string(&mut name)?;
+        Ok((
+            name,
+            Log {
+                identity: Some(StageIdentity { device, inode }),
+                ..Log::default()
+            },
+        ))
+    }
 
-        // Test fixture only. Reconstruct the binding from disk after dropping the store.
-        fn load(mut file: File) -> io::Result<(String, Log)> {
-            let mut word = [0; 8];
-            file.read_exact(&mut word)?;
-            let device = u64::from_be_bytes(word);
-            file.read_exact(&mut word)?;
-            let inode = u64::from_be_bytes(word);
-            let mut name = String::new();
-            file.read_to_string(&mut name)?;
-            Ok((
-                name,
-                Log {
-                    identity: Some(StageIdentity { device, inode }),
-                    ..Log::default()
-                },
-            ))
-        }
-
-        let dir = std::env::temp_dir().join(format!("lucifer-restart-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    fn synced_fixture(dir: &std::path::Path) -> io::Result<LinuxStore<Log>> {
         let mut store = LinuxStore::create_checked(
-            File::open(&dir)?,
+            File::open(dir)?,
             "final",
             7,
             Layout::new(8).unwrap(),
@@ -368,17 +363,90 @@ mod tests {
         )?;
         store.stage().write_all(b"part")?;
         store.sync_data()?;
+        Ok(store)
+    }
+
+    #[test]
+    fn resume_after_writer_is_killed() -> io::Result<()> {
+        use std::{
+            io::{BufRead, BufReader, Read, Seek, SeekFrom},
+            os::unix::process::ExitStatusExt,
+            process::{Command, Stdio},
+        };
+        const CHILD: &str = "LUCIFER_TEST_INTERRUPTED_WRITER";
+        const READY: &str = "writer synced";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let _store = synced_fixture(dir.as_ref())?;
+            writeln!(io::stdout(), "\n{READY}")?;
+            // Keep the lock until killed. EOF also lets us exit if the parent fails.
+            io::stdin().read_exact(&mut [0])?;
+            return Ok(());
+        }
+
+        let dir = std::env::temp_dir().join(format!("lucifer-interrupt-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["resume_after_writer_is_killed", "--nocapture"])
+            .env(CHILD, &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if output.read_line(&mut line)? == 0 {
+                panic!("writer exited before sync: {}", child.wait()?);
+            }
+            if line.trim_end() == READY {
+                break;
+            }
+        }
+        let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
+        let busy = resume().err().map(|e| e.kind());
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let record = fs::read(&entry)?;
+        child.kill()?;
+        let status = child.wait()?;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
+
+        let mut store = resume()?;
+        let mut bytes = Vec::new();
+        store.stage.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"part");
+        store.stage().seek(SeekFrom::Start(4))?;
+        store.stage().write_all(b"more")?;
+        store.sync_data()?;
         drop(store);
+        let mut reopened = resume()?;
+        bytes.clear();
+        reopened.stage.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"partmore");
+        drop(reopened);
+        assert_eq!(fs::read(entry)?, record);
+        assert!(!dir.join("final").exists());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn restart_retries_only_the_original_stage_after_load_and_identity_failures() -> io::Result<()>
+    {
+        use std::io::{Seek, SeekFrom};
+
+        let dir = std::env::temp_dir().join(format!("lucifer-restart-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        drop(synced_fixture(&dir)?);
 
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
-        let path = dir.join(load(File::open(&entry)?)?.0);
+        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
         let saved = dir.join("saved");
         let other = dir.join("other");
         // Cut the fixture inside the inode field and exercise the real read error.
         let truncated = &record[..15];
         fs::write(&entry, truncated)?;
-        let failed = LinuxStore::resume(File::open(&dir)?, "final", 7, load);
+        let failed = LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
         assert!(matches!(failed, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
         assert_eq!(fs::read(&path)?, b"part");
         assert_eq!(fs::read(&entry)?, truncated);
@@ -387,7 +455,7 @@ mod tests {
         fs::rename(&path, &saved)?;
         fs::write(&path, b"part")?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load);
+        let resume = || LinuxStore::resume(File::open(&dir)?, "final", 7, load_fixture);
         let swapped = resume().err().map(|e| e.kind());
         fs::rename(&path, &other)?;
         fs::rename(&saved, &path)?;
