@@ -217,3 +217,75 @@ fn planning_cannot_append_to_a_displaced_index() {
     assert_eq!(fs::read(record).unwrap(), original);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn starting_requires_a_plan_and_retries_must_query() {
+    let path = std::env::temp_dir().join(format!("xfer-start-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let open = || PendingJob::open(&dir, b"push\0source\0server:result").unwrap();
+    let (binding, canonical) = plan(open().job());
+    assert!(matches!(open().record_start(), Err(e) if e.kind() == ErrorKind::InvalidInput));
+    let planned = open().save_plan(&binding, &canonical).unwrap();
+    assert!(!planned.has_started());
+    let started = planned.record_start().unwrap();
+    assert!(started.has_started());
+    drop(started);
+    let retry = open().save_plan(&binding, &canonical).unwrap();
+    assert!(retry.has_started());
+    assert!(retry.plan().unwrap().unwrap().binding == binding);
+    assert!(matches!(retry.record_start(), Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(open().has_started());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn a_torn_or_mismatched_start_must_not_allow_a_retry() {
+    use lucifer_xfer::recovery::journal::header;
+    let path = std::env::temp_dir().join(format!("xfer-start-tail-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0source\0server:result";
+    let open = || PendingJob::open(&dir, request);
+    let pending = open().unwrap();
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let prefix = fs::read(&record).unwrap();
+    let (mut binding, canonical) = plan(pending.job());
+    let planned = pending.save_plan(&binding, &canonical).unwrap();
+    let offset = fs::metadata(&record).unwrap().len() as usize;
+    drop(planned.record_start().unwrap());
+    let full = fs::read(&record).unwrap();
+    let start = &full[offset..];
+    binding.agent = b"another";
+    let other = header::encode(&binding, &canonical).unwrap();
+    let mut corrupt = full.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    for bytes in [
+        full[..full.len() - 1].to_vec(),
+        corrupt,
+        [&full[..], &[0]].concat(),
+        [&prefix[..], &other, start].concat(),
+    ] {
+        fs::write(&record, &bytes).unwrap();
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::InvalidData));
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn starting_refuses_a_displaced_plan() {
+    let path = std::env::temp_dir().join(format!("xfer-start-moved-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let pending = PendingJob::open(&dir, b"push\0source\0server:result").unwrap();
+    let (binding, canonical) = plan(pending.job());
+    let planned = pending.save_plan(&binding, &canonical).unwrap();
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let displaced = path.join("displaced");
+    fs::rename(&record, &displaced).unwrap();
+    fs::copy(&displaced, &record).unwrap();
+    assert!(matches!(planned.record_start(), Err(e) if e.kind() == ErrorKind::InvalidData));
+    assert_eq!(fs::read(displaced).unwrap(), fs::read(record).unwrap());
+    fs::remove_dir_all(path).unwrap();
+}

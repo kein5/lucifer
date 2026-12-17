@@ -18,7 +18,43 @@ pub struct PendingJob {
     index: File,
     directory: File,
     name: CString,
-    plan: Vec<u8>,
+    state: JobState,
+}
+
+enum JobState {
+    Requested,
+    Planned(Vec<u8>),
+    Started(Vec<u8>),
+}
+
+fn start_record(plan: &[u8]) -> [u8; blake3::OUT_LEN] {
+    blake3::derive_key("lucifer xfer pending job start v1", plan)
+}
+
+impl JobState {
+    fn read(index: &mut File, job: u128) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        index
+            .take((header::MAX_HEADER + blake3::OUT_LEN + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() {
+            return Ok(Self::Requested);
+        }
+        let saved = header::decode(&bytes)?;
+        if saved.binding.job != job {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let len = saved.consumed;
+        let (plan, tail) = bytes.split_at(len);
+        if tail.is_empty() {
+            return Ok(Self::Planned(bytes));
+        }
+        if tail != start_record(plan) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        bytes.truncate(len);
+        Ok(Self::Started(bytes))
+    }
 }
 
 impl PendingJob {
@@ -44,18 +80,14 @@ impl PendingJob {
             Err(error) => return Err(error),
         };
         directory.sync_all()?;
-        let mut plan = Vec::new();
-        (&mut index)
-            .take(header::MAX_HEADER as u64 + 1)
-            .read_to_end(&mut plan)?;
+        let job = u128::from_be_bytes(job);
         let pending = Self {
-            job: u128::from_be_bytes(job),
+            job,
+            state: JobState::read(&mut index, job)?,
             index,
             directory: directory.try_clone()?,
             name,
-            plan,
         };
-        pending.plan()?;
         pending.validate_index()?;
         Ok(pending)
     }
@@ -74,14 +106,17 @@ impl PendingJob {
 
     /// Compare the saved binding with the authenticated request before using the plan.
     pub fn plan(&self) -> io::Result<Option<header::Header<'_>>> {
-        if self.plan.is_empty() {
-            return Ok(None);
+        match &self.state {
+            JobState::Requested => Ok(None),
+            JobState::Planned(plan) | JobState::Started(plan) => header::decode(plan).map(Some),
         }
-        let saved = header::decode(&self.plan)?;
-        if saved.binding.job != self.job || saved.consumed != self.plan.len() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Some(saved))
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.validate_index()?;
+        self.index.write_all(bytes)?;
+        self.index.sync_all()?;
+        self.validate_index()
     }
 
     /// Supply the authenticated binding. Saving the plan does not grant permission to start.
@@ -90,15 +125,35 @@ impl PendingJob {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let plan = header::encode(binding, canonical)?;
-        self.validate_index()?;
-        if self.plan.is_empty() {
-            self.index.write_all(&plan)?;
-            self.index.sync_all()?;
-            self.validate_index()?;
-            self.plan = plan;
-        } else if self.plan != plan {
-            return Err(io::ErrorKind::AlreadyExists.into());
+        match &self.state {
+            JobState::Requested => {
+                self.append(&plan)?;
+                self.state = JobState::Planned(plan);
+            }
+            JobState::Planned(saved) | JobState::Started(saved) => {
+                self.validate_index()?;
+                if saved != &plan {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+            }
         }
+        Ok(self)
+    }
+
+    /// True means the receiver may have acted. Query the saved job before any resend.
+    pub fn has_started(&self) -> bool {
+        matches!(self.state, JobState::Started(_))
+    }
+
+    /// Grant first permission only after this succeeds. An existing start returns AlreadyExists.
+    pub fn record_start(mut self) -> io::Result<Self> {
+        let plan = match &mut self.state {
+            JobState::Requested => return Err(io::ErrorKind::InvalidInput.into()),
+            JobState::Started(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            JobState::Planned(plan) => std::mem::take(plan),
+        };
+        self.append(&start_record(&plan))?;
+        self.state = JobState::Started(plan);
         Ok(self)
     }
 
