@@ -347,6 +347,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_second_checkpoint_preserves_only_the_synced_progress() {
+        let steps = ["data", "append", "journal"];
+        for (i, step) in steps.iter().enumerate() {
+            let map = Bitmap::new(3, 0, [0; 32]);
+            let mut receiver = Coordinator::new(Store::default(), map, 7, 9);
+            let ack = receiver.checkpoint(&[(2, 2), (1, 0)]).unwrap();
+            assert_eq!(ack.generation(), 8);
+            assert_eq!(ack.indices(), [2, 0]);
+            assert!(receiver.bitmap().missing().eq([1]));
+
+            receiver.store.calls.clear();
+            receiver.store.fail = Some(step);
+            let result = receiver.checkpoint(&[(3, 1)]);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+            assert!(receiver.bitmap().missing().eq([1]));
+
+            // Restoring storage cannot make an uncertain append safe to retry.
+            receiver.store.fail = None;
+            assert_eq!(
+                receiver.checkpoint(&[(3, 1)]).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert_eq!(receiver.store.calls, steps[..=i]);
+            assert!(receiver.bitmap().missing().eq([1]));
+        }
+    }
+
+    #[test]
     fn identical_progress_from_other_jobs_or_attempts_has_a_distinct_ack() {
         let acknowledge = |job, nonce| {
             let map = Bitmap::new(3, job, [0; 32]);
