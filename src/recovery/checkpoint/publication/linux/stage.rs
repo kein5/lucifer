@@ -287,6 +287,40 @@ mod tests {
     }
 
     #[test]
+    fn destination_created_during_initialization_blocks_writes_and_preserves_work() -> io::Result<()>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-init-conflict-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let destination = dir.join("final");
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let mut partial = None;
+        let result = create_fixture(
+            File::open(&dir)?,
+            "final",
+            7,
+            b"x",
+            4096,
+            |_, _| Ok(()),
+            |mut file, name, stage| {
+                partial = Some((dir.join(name), stage.metadata()?.ino()));
+                file.write_all(b"record")?;
+                File::create_new(&destination)?.write_all(b"other")?;
+                Log::recorded(stage)
+            },
+        );
+        let error = result.err().map(|e| e.kind());
+        let (path, inode) = partial.unwrap();
+        assert_eq!(fs::metadata(&path)?.ino(), inode);
+        assert_eq!(fs::read(path)?, b"");
+        assert_eq!(fs::read(entry)?, b"record");
+        assert_eq!(fs::read(destination)?, b"other");
+        fs::remove_dir_all(dir)?;
+        assert_eq!(error, Some(io::ErrorKind::AlreadyExists));
+        Ok(())
+    }
+
+    #[test]
     fn occupied_destination_prevents_stage_and_journal_creation() -> io::Result<()> {
         for case in ["file", "dangling", "directory"] {
             let dir =
