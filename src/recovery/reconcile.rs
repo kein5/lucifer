@@ -394,6 +394,12 @@ mod tests {
             (Record::Expired, None, Some(4), Action::Unknown),
             (
                 Record::Receipt(4, *manifest.file_digest(), &saved),
+                None,
+                None,
+                Action::Unknown,
+            ),
+            (
+                Record::Receipt(4, *manifest.file_digest(), &saved),
                 Some(4),
                 None,
                 Action::Conflict,
