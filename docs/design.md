@@ -345,8 +345,17 @@ commit evidence automatically.
 | Intent, matching stage, final absent | Repeat verification and the no-replace commit. |
 | Intent, stage absent, matching final identity and digest | Finish outstanding sync and receipt work without publishing again. |
 | Rename succeeded but required sync failed | Report published with uncertain durability. Preserve evidence for recovery. |
-| Reply lost | Caller reports unknown. Query the receiver by job ID over authenticated SSH for push, locally for pull. Revalidate identity and digest before confirming completion. |
+| Reply lost | Report unknown until the result query below resolves publication. |
 | Both names present, missing evidence, expired receipt or changed identity | Preserve all files and report conflict or unknown. Never infer success or retry replacement. |
+
+**Result query (P-05).** When a repeated request matches a pending entry
+in the local index, query the receiver by saved job ID before reopening or
+rehashing the source. Use authenticated SSH for push and the local receiver
+for pull. Apply the recovery table under the same lock and binding checks.
+Resolve any outstanding publication work first. Confirm completion only
+after checking the receipt against the final file's identity and digest,
+even if the source has moved or disappeared. Only an unpublished job that
+can resume proceeds to source validation and planning.
 
 ## 6. Boundaries and dependency review
 
@@ -454,6 +463,13 @@ before installation.
 | FLOW-02 | Stop after buffer release before checkpoint. Withhold the ACK and resend unrecorded work after restart. |
 | FLOW-03 | Flood requests during slow writes and sync. Respect both limits, service control and withhold affected ACKs on injected failure. |
 | FLOW-04 | Exercise small files, slow input and empty input. The timer and end-of-input flush independently without hangs or spurious ACKs. |
+
+### Result query acceptance (P-05)
+
+**OPS-01.** For both push and pull, drop the final reply after the receiver
+syncs the receipt. Delete the source and repeat the request. Confirm
+completion from the receipt and the verified final file without opening
+the source or publishing again.
 
 ### Recovery acceptance (P-03)
 
