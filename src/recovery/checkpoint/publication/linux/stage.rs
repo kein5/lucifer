@@ -150,7 +150,7 @@ impl<J: Journal> LinuxStore<J> {
         let journal = initialize(file.try_clone()?, &name, &stage)?;
         file.sync_all()?;
         namespace.sync_all()?;
-        if journal.binding() != *request {
+        if journal.binding() != *request || journal.stage_name() != name {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Self::from_locked_stage(parent, stage, component(&name)?, destination, journal, lock)
@@ -382,8 +382,9 @@ mod tests {
                 .unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let request = super::super::tests::fixture_binding(&manifest);
-        let result = LinuxStore::create(parent, &request, &manifest, 4096, |_, _, file| {
+        let result = LinuxStore::create(parent, &request, &manifest, 4096, |_, name, file| {
             let mut log = Log::recorded(file)?;
+            log.name = name.to_owned();
             log.saved = Some(request);
             Ok(log)
         });

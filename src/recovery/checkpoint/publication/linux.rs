@@ -34,6 +34,8 @@ impl From<&std::fs::Metadata> for StageIdentity {
 pub trait Journal {
     /// Return the binding recorded by initialization or replay.
     fn binding(&self) -> Binding<'_>;
+    /// Return the partial filename stored alongside the stage identity.
+    fn stage_name(&self) -> &str;
     /// Return the identity recorded at initialization, independent of the live path.
     fn stage_identity(&self) -> io::Result<StageIdentity>;
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()>;
@@ -105,15 +107,15 @@ impl<J: ReplayJournal> LinuxStore<J> {
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
         attempt_nonce: u128,
-        load: impl FnOnce(File) -> io::Result<(String, J)>,
+        load: impl FnOnce(File) -> io::Result<J>,
     ) -> Result<Coordinator<Self>, RecoveryError> {
         let mut store = Self::resume(parent, request.final_name, request.job, |file| {
-            let (name, journal) = load(file)?;
+            let journal = load(file)?;
             journal
                 .binding()
                 .validate_request(request, manifest)
                 .map_err(RecoveryError::Binding)?;
-            Ok::<_, RecoveryError>((name, journal))
+            Ok::<_, RecoveryError>(journal)
         })?;
         // Rewriting missing chunks cannot remove a suffix outside the layout.
         if store.stage.metadata()?.len() > manifest.layout().size() {
@@ -148,14 +150,14 @@ impl<J: Journal> LinuxStore<J> {
         parent: File,
         destination: &str,
         job: u128,
-        load: impl FnOnce(File) -> Result<(String, J), E>,
+        load: impl FnOnce(File) -> Result<J, E>,
     ) -> Result<Self, E> {
         let destination = stage::destination_name(destination)?;
         let namespace = namespace::existing(&parent)?;
         let lock = namespace::lock(&namespace, &destination)?;
         let file = reopen_private(&namespace, &journal_name(job)?)?;
-        let (name, journal) = load(file)?;
-        let partial = stage::partial_name(&name)?;
+        let journal = load(file)?;
+        let partial = stage::partial_name(journal.stage_name())?;
         let stage = reopen_private(&parent, &partial)?;
         Self::from_locked_stage(parent, stage, partial, destination, journal, lock).map_err(E::from)
     }
@@ -298,6 +300,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct Log {
         receipt: bool,
+        pub(super) name: String,
         intent: Option<(StageIdentity, Digest)>,
         pub(super) saved: Option<Binding<'static>>,
         corrected: std::rc::Rc<std::cell::OnceCell<Vec<u32>>>,
@@ -317,6 +320,9 @@ mod tests {
     }
 
     impl Journal for Log {
+        fn stage_name(&self) -> &str {
+            &self.name
+        }
         fn binding(&self) -> Binding<'_> {
             self.saved.unwrap()
         }
@@ -385,6 +391,7 @@ mod tests {
             quota,
             |file, name, stage| {
                 let mut log = initialize(file, name, stage)?;
+                log.name = name.to_owned();
                 log.saved = Some(request);
                 Ok(log)
             },
@@ -426,6 +433,50 @@ mod tests {
     }
 
     #[test]
+    fn creation_rejects_a_different_recorded_stage_name() -> io::Result<()> {
+        use std::io::Seek;
+        let dir = std::env::temp_dir().join(format!("lucifer-stage-name-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let encoded = plan(&mut &b"x"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let request = fixture_binding(&manifest);
+        let mut partial = None;
+        let mut expected_record = Vec::new();
+        let result = LinuxStore::create_checked(
+            File::open(&dir)?,
+            &request,
+            &manifest,
+            4096,
+            |_, _| Ok(()),
+            |mut file, name, stage| {
+                partial = Some(dir.join(name));
+                let mut wrong = name.to_owned();
+                let last = wrong.pop();
+                wrong.push(if last == Some('0') { '1' } else { '0' });
+                write_fixture(&mut file, &wrong, stage)?;
+                file.rewind()?;
+                std::io::Read::read_to_end(&mut file, &mut expected_record)?;
+                file.rewind()?;
+                let mut log = load_fixture(file)?;
+                log.saved = Some(request);
+                Ok(log)
+            },
+        );
+        let error = result.err().map(|e| e.kind());
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        assert_eq!(fs::read(&entry)?, expected_record);
+        let log = load_fixture(File::open(entry)?)?;
+        let meta = fs::metadata(partial.unwrap())?;
+        assert_eq!(meta.len(), 0);
+        assert!(StageIdentity::from(&meta) == log.stage_identity()?);
+        assert!(!dir.join(log.stage_name()).try_exists()?);
+        assert!(!dir.join("final").try_exists()?);
+        fs::remove_dir_all(dir)?;
+        assert_eq!(error, Some(io::ErrorKind::InvalidData));
+        Ok(())
+    }
+
+    #[test]
     fn creation_rejects_a_different_binding_even_with_the_right_inode() -> io::Result<()> {
         let dir =
             std::env::temp_dir().join(format!("lucifer-initial-binding-{}", std::process::id()));
@@ -463,6 +514,7 @@ mod tests {
                     partial = Some(dir.join(name));
                     file.write_all(b"evidence")?;
                     let mut log = Log::recorded(stage)?;
+                    log.name = name.to_owned();
                     log.saved = Some(recorded);
                     Ok(log)
                 },
@@ -527,8 +579,15 @@ mod tests {
 
     const PARTIAL: &str = ".lucifer-partial-0123456789abcdef0123456789abcdef";
 
+    fn write_fixture(file: &mut File, name: &str, stage: &File) -> io::Result<()> {
+        let meta = stage.metadata()?;
+        file.write_all(&meta.dev().to_be_bytes())?;
+        file.write_all(&meta.ino().to_be_bytes())?;
+        file.write_all(name.as_bytes())
+    }
+
     // Test fixture only. Reconstruct the binding from disk after interruption.
-    fn load_fixture(mut file: File) -> io::Result<(String, Log)> {
+    fn load_fixture(mut file: File) -> io::Result<Log> {
         use std::io::Read;
         let mut word = [0; 8];
         file.read_exact(&mut word)?;
@@ -537,13 +596,11 @@ mod tests {
         let inode = u64::from_be_bytes(word);
         let mut name = String::new();
         file.read_to_string(&mut name)?;
-        Ok((
+        Ok(Log {
             name,
-            Log {
-                identity: Some(StageIdentity { device, inode }),
-                ..Log::default()
-            },
-        ))
+            identity: Some(StageIdentity { device, inode }),
+            ..Log::default()
+        })
     }
 
     fn synced_fixture(dir: &std::path::Path) -> io::Result<LinuxStore<Log>> {
@@ -555,10 +612,7 @@ mod tests {
             4096,
             |_, _| Ok(()),
             |mut file, name, stage| {
-                let meta = stage.metadata()?;
-                file.write_all(&meta.dev().to_be_bytes())?;
-                file.write_all(&meta.ino().to_be_bytes())?;
-                file.write_all(name.as_bytes())?;
+                write_fixture(&mut file, name, stage)?;
                 Log::recorded(stage)
             },
         )?;
@@ -611,8 +665,8 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
-        let (name, log) = load_fixture(File::open(&entry)?)?;
-        let partial = dir.join(name);
+        let log = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(log.stage_name());
         let destination = dir.join("final");
         fs::write(&partial, b"partMORE")?;
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
@@ -639,11 +693,11 @@ mod tests {
             &manifest,
             attempt.nonce,
             |file| {
-                let (name, mut journal) = load_fixture(file)?;
+                let mut journal = load_fixture(file)?;
                 journal.saved = Some(saved);
                 journal.recorded = &[0];
                 journal.replayed = 41;
-                Ok((name, journal))
+                Ok(journal)
             },
         )
         .unwrap();
@@ -698,8 +752,8 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
-        let (name, log) = load_fixture(File::open(&entry)?)?;
-        let partial = dir.join(name);
+        let log = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(log.stage_name());
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
@@ -710,11 +764,11 @@ mod tests {
                 &manifest,
                 nonce,
                 |file| {
-                    let (name, mut journal) = load_fixture(file)?;
+                    let mut journal = load_fixture(file)?;
                     journal.saved = Some(saved);
                     journal.replayed = replayed;
                     journal.recorded = recorded;
-                    Ok((name, journal))
+                    Ok(journal)
                 },
             )
             .unwrap()
@@ -792,10 +846,10 @@ mod tests {
                 &manifest,
                 attempt.nonce,
                 |file| {
-                    let (name, mut log) = load_fixture(file)?;
+                    let mut log = load_fixture(file)?;
                     log.saved = Some(saved);
                     log.replayed = replayed;
-                    Ok((name, log))
+                    Ok(log)
                 },
             )
         };
@@ -825,7 +879,7 @@ mod tests {
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
-        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
+        let path = dir.join(load_fixture(File::open(&entry)?)?.stage_name());
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
@@ -836,11 +890,11 @@ mod tests {
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let recover = |request, generation| {
             LinuxStore::recover(File::open(&dir).unwrap(), request, &manifest, 91, |file| {
-                let (name, mut journal) = load_fixture(file)?;
+                let mut journal = load_fixture(file)?;
                 journal.saved = Some(saved);
                 journal.corrected = correction.clone();
                 journal.replayed = generation;
-                Ok((name, journal))
+                Ok(journal)
             })
             .err()
         };
@@ -875,19 +929,19 @@ mod tests {
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
-        let (name, log) = load_fixture(File::open(&entry)?)?;
-        let partial = dir.join(name);
+        let log = load_fixture(File::open(&entry)?)?;
+        let partial = dir.join(log.stage_name());
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
         fs::write(&partial, b"partmore!")?;
         let correction = std::rc::Rc::new(std::cell::OnceCell::new());
         let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
-            let (name, mut journal) = load_fixture(file)?;
+            let mut journal = load_fixture(file)?;
             journal.saved = Some(saved);
             journal.recorded = &[0];
             journal.corrected = correction.clone();
-            Ok((name, journal))
+            Ok(journal)
         });
         let error = result.err();
         assert_eq!(fs::read(&entry)?, record);
@@ -909,17 +963,17 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         drop(synced_fixture(&dir)?);
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
-        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
+        let path = dir.join(load_fixture(File::open(&entry)?)?.stage_name());
         let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
         let recover = |request, fail_sync, recorded| {
             LinuxStore::recover(File::open(&dir).unwrap(), request, &manifest, 91, |file| {
-                let (name, mut log) = load_fixture(file)?;
+                let mut log = load_fixture(file)?;
                 log.saved = Some(saved);
                 log.fail_sync = fail_sync;
                 log.recorded = recorded;
-                Ok((name, log))
+                Ok(log)
             })
         };
         let wrong = Binding {
@@ -1029,7 +1083,7 @@ mod tests {
 
         let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
         let record = fs::read(&entry)?;
-        let path = dir.join(load_fixture(File::open(&entry)?)?.0);
+        let path = dir.join(load_fixture(File::open(&entry)?)?.stage_name());
         let saved = dir.join("saved");
         let other = dir.join("other");
         // Cut the fixture inside the inode field and exercise the real read error.
@@ -1082,7 +1136,10 @@ mod tests {
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
                 assert_eq!(bytes, b"record");
-                Ok((PARTIAL.to_owned(), Log::recorded(&stage)?))
+                Ok(Log {
+                    name: PARTIAL.to_owned(),
+                    ..Log::recorded(&stage)?
+                })
             })
         };
         assert_eq!(resume().err().unwrap().kind(), io::ErrorKind::NotFound);
