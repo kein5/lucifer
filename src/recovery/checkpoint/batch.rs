@@ -288,41 +288,6 @@ mod tests {
     const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
 
     #[test]
-    fn stdio_delivers_the_requested_tail_and_full_chunk_to_one_checkpoint() {
-        use crate::{chunk, sender::Sender};
-
-        let mut data = vec![3; CHUNK_SIZE as usize];
-        data.extend(b"tail");
-        let layout = Layout::new(data.len() as u64).unwrap();
-        let encoded = plan(&mut data.as_slice(), layout, None).unwrap();
-        let manifest = Manifest::parse(&encoded, None).unwrap();
-        let mut source = Cursor::new(&data);
-        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
-        let mut coordinator = receiver(&manifest);
-        let mut batch = coordinator.batch(&manifest).unwrap();
-        let tail = batch.request(ATTEMPT, 1).unwrap();
-        let first = batch.request(ATTEMPT, 0).unwrap();
-        let mut requests = Vec::new();
-        let mut replies = Vec::new();
-        for request in [tail, first] {
-            chunk::request(&mut requests, request).unwrap();
-        }
-        let mut input = requests.as_slice();
-        for _ in 0..2 {
-            chunk::serve(&mut input, &mut replies, &mut sender).unwrap();
-        }
-        assert!(input.is_empty());
-        let mut input = replies.as_slice();
-        for request in [tail, first] {
-            let bytes = chunk::read_reply(&mut input, request, layout).unwrap();
-            batch.receive(request, &bytes).unwrap();
-        }
-        assert!(input.is_empty());
-        assert!(batch.finish().unwrap().requests().eq([tail, first]));
-        assert_eq!(coordinator.store.data.into_inner(), data);
-    }
-
-    #[test]
     fn exhausted_generation_cannot_assign_or_write_another_chunk() {
         let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
@@ -450,6 +415,41 @@ mod tests {
             assert_eq!(coordinator.store.data.position(), 2);
             assert!(coordinator.store.logged.is_empty());
         }
+    }
+
+    #[test]
+    fn stdio_delivers_the_requested_tail_and_full_chunk_to_one_checkpoint() {
+        use crate::{chunk, sender::Sender};
+
+        let mut data = vec![3; CHUNK_SIZE as usize];
+        data.extend(b"tail");
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let encoded = plan(&mut data.as_slice(), layout, None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut source = Cursor::new(&data);
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+        let mut coordinator = receiver(&manifest);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let tail = batch.request(ATTEMPT, 1).unwrap();
+        let first = batch.request(ATTEMPT, 0).unwrap();
+        let mut requests = Vec::new();
+        let mut replies = Vec::new();
+        for request in [tail, first] {
+            chunk::request(&mut requests, request).unwrap();
+        }
+        let mut input = requests.as_slice();
+        for _ in 0..2 {
+            chunk::serve(&mut input, &mut replies, &mut sender).unwrap();
+        }
+        assert!(input.is_empty());
+        let mut input = replies.as_slice();
+        for request in [tail, first] {
+            let bytes = chunk::read_reply(&mut input, request, layout).unwrap();
+            batch.receive(request, &bytes).unwrap();
+        }
+        assert!(input.is_empty());
+        assert!(batch.finish().unwrap().requests().eq([tail, first]));
+        assert_eq!(coordinator.store.data.into_inner(), data);
     }
 
     #[test]
