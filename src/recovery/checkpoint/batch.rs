@@ -668,8 +668,17 @@ mod tests {
         batch.deadline = Some(original);
         batch.receive(first, &data).unwrap();
         assert_eq!(batch.deadline(), Some(original));
-        let ack = batch.finish().unwrap();
+        assert!(
+            batch
+                .flush_if_due(original - Duration::from_nanos(1), false)
+                .unwrap()
+                .is_none()
+        );
+        let ack = batch.flush_if_due(original, false).unwrap().unwrap();
         assert!(ack.requests().eq([second, first]));
+        assert_eq!(ack.indices(), &[1, 0]);
+        assert_eq!(batch.deadline(), None);
+        drop(batch);
         assert_eq!(coordinator.store.logged, [1, 0]);
     }
 
