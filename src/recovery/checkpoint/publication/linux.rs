@@ -13,7 +13,7 @@ use crate::{
     recovery::{
         self, RecoveryError,
         checkpoint::batch::{Attempt, StageStore},
-        reconcile::{Action, Binding, Record, reconcile},
+        reconcile::{Action, Binding, BindingError, Record, reconcile},
     },
 };
 use std::{
@@ -115,16 +115,12 @@ fn check_named_private(
     Ok(identity)
 }
 
-fn reopen_private(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
+fn reopen_private(parent: &File, name: &std::ffi::CStr, access: libc::c_int) -> io::Result<File> {
     // Inspect before opening for I/O so devices and FIFOs are rejected.
     let pinned = lookup(parent, name, libc::O_PATH)?;
     let before = pinned.metadata()?;
     stage::validate_private(&before)?;
-    let file = lookup(
-        parent,
-        name,
-        libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOCTTY,
-    )?;
+    let file = lookup(parent, name, access | libc::O_NONBLOCK | libc::O_NOCTTY)?;
     let opened = file.metadata()?;
     stage::validate_private(&opened)?;
     if StageIdentity::from(&before) != StageIdentity::from(&opened) {
@@ -143,9 +139,10 @@ fn lock_job<T, E: From<io::Error>>(
     let namespace = namespace::existing(parent)?;
     let lock = namespace::lock(&namespace, &destination)?;
     let name = journal_name(job)?;
-    let file = reopen_private(&namespace, &name)?;
+    let file = reopen_private(&namespace, &name, libc::O_RDWR)?;
     let loaded = load(file.try_clone()?)?;
-    check_named_private(&namespace, &name, &file)?;
+    let current = lock.verify(parent, &destination)?;
+    check_named_private(&current, &name, &file)?;
     Ok((lock, destination, JournalEntry { name, file }, loaded))
 }
 
@@ -226,7 +223,7 @@ impl<J: Journal> LinuxStore<J> {
     ) -> Result<Self, E> {
         let (lock, destination, entry, journal) = lock_job(&parent, destination, job, load)?;
         let partial = stage::partial_name(journal.stage_name())?;
-        let stage = reopen_private(&parent, &partial)?;
+        let stage = reopen_private(&parent, &partial, libc::O_RDWR)?;
         Self::from_locked_stage(parent, stage, partial, destination, journal, entry, lock)
             .map_err(E::from)
     }
@@ -247,8 +244,21 @@ impl<J: Journal> LinuxStore<J> {
     ) -> Result<Completion, FinishError> {
         let (lock, destination, entry, (journal, digest)) =
             lock_job(&parent, request.final_name, request.job, load)?;
+        let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
+        if &digest != manifest.file_digest() {
+            return Err(conflict);
+        }
+        match journal.binding().validate_request(request, manifest) {
+            Ok(()) => {}
+            Err(BindingError::Conflict) => return Err(conflict),
+            Err(BindingError::Expectation) => {
+                return Err(FinishError::Reconcile(ReconcileError::Verification(
+                    recovery::readback::Error::Expectation,
+                )));
+            }
+        }
         let partial = stage::partial_name(journal.stage_name())?;
-        let stage = reopen_private(&parent, &destination)?;
+        let stage = reopen_private(&parent, &destination, libc::O_RDONLY)?;
         let mut store = Self {
             parent,
             stage,
@@ -1983,39 +1993,57 @@ mod tests {
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let saved = fixture_binding(&manifest);
         let digest = *manifest.file_digest();
-        let finish = |parent, recorded| {
-            LinuxStore::finish_publication(parent, &saved, &manifest, 91, |file| {
+        let retry = |parent, request: &Binding<'_>, recorded| {
+            LinuxStore::finish_publication(parent, request, &manifest, 91, |file| {
                 let mut log = load_fixture(file)?;
                 log.saved = Some(saved);
                 log.create_on_receipt = Some(receipt.clone());
                 Ok((log, recorded))
             })
         };
+        let finish = |parent| retry(parent, &saved, digest);
         assert!(matches!(
-            finish(File::open(&dir)?, digest),
+            finish(File::open(&dir)?),
             Err(FinishError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
         ));
         drop(store);
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let evidence = fs::read(&entry)?;
+        File::create_new(&partial)?.write_all(b"other")?;
         assert!(matches!(
-            finish(File::open(&dir)?, [0; 32]),
-            Err(FinishError::Reconcile(ReconcileError::Action(
-                Action::Conflict
-            )))
+            finish(File::open(&dir)?),
+            Err(FinishError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
+        assert_eq!(fs::read(&partial)?, b"other");
+        fs::remove_file(&partial)?;
         let original = dir.join("original");
         fs::rename(&destination, &original)?;
+        let other = Binding {
+            source: b"other",
+            ..saved
+        };
+        for (request, recorded) in [(&other, digest), (&saved, [0; 32])] {
+            assert!(matches!(
+                retry(File::open(&dir)?, request, recorded),
+                Err(FinishError::Reconcile(ReconcileError::Action(
+                    Action::Conflict
+                )))
+            ));
+        }
         fs::copy(&original, &destination)?;
         assert!(matches!(
-            finish(File::open(&dir)?, digest),
+            finish(File::open(&dir)?),
             Err(FinishError::Reconcile(ReconcileError::Action(
                 Action::Conflict
             )))
         ));
+        assert_eq!(fs::read(&destination)?, b"partmore");
+        assert_eq!(fs::read(&entry)?, evidence);
         fs::remove_file(&destination)?;
         fs::rename(&original, &destination)?;
         fs::write(&destination, b"partMore")?;
         assert!(matches!(
-            finish(File::open(&dir)?, digest),
+            finish(File::open(&dir)?),
             Err(FinishError::Reconcile(ReconcileError::Verification(
                 crate::recovery::readback::Error::Digest
             )))
@@ -2024,11 +2052,11 @@ mod tests {
         fs::write(&destination, b"partmore")?;
         File::create_new(&receipt)?;
         assert!(matches!(
-            finish(File::open(&dir)?, digest),
+            finish(File::open(&dir)?),
             Err(FinishError::PublishedUncertain(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
         fs::remove_file(&receipt)?;
-        let completed = finish(File::open(&dir)?, digest).unwrap();
+        let completed = finish(File::open(&dir)?).unwrap();
         assert!(receipt.try_exists()?);
         assert_eq!(fs::metadata(&destination)?.ino(), inode);
         assert!(!partial.try_exists()?);
