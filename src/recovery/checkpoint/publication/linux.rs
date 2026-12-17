@@ -53,10 +53,52 @@ fn component(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
 
+fn journal_name(job: u128) -> io::Result<CString> {
+    component(&format!("job-{job:032x}"))
+}
+
+fn reopen_private(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
+    // Inspect before opening for I/O so devices and FIFOs are rejected.
+    let pinned = lookup(parent, name, libc::O_PATH)?;
+    let before = pinned.metadata()?;
+    stage::validate_private(&before)?;
+    let file = lookup(
+        parent,
+        name,
+        libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOCTTY,
+    )?;
+    let opened = file.metadata()?;
+    stage::validate_private(&opened)?;
+    if StageIdentity::from(&before) != StageIdentity::from(&opened) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
 impl<J: Journal> LinuxStore<J> {
-    /// Requires a validated local filesystem and exclusive control of the
-    /// private parent through receipt sync. Supply the authenticated job's journal.
-    pub fn new(
+    /// Reacquire the destination lock before loading the existing job.
+    /// The loader must authenticate the binding and return the recorded stage
+    /// name without modifying the journal. Keep exclusive control of the private
+    /// parent through receipt sync, as for creation.
+    pub fn resume(
+        parent: File,
+        destination: &str,
+        job: u128,
+        load: impl FnOnce(File) -> io::Result<(String, J)>,
+    ) -> io::Result<Self> {
+        let destination = stage::destination_name(destination)?;
+        let namespace = namespace::existing(&parent)?;
+        let lock = namespace::lock(&namespace, &destination)?;
+        let file = reopen_private(&namespace, &journal_name(job)?)?;
+        let (name, journal) = load(file)?;
+        let partial = stage::partial_name(&name)?;
+        let stage = reopen_private(&parent, &partial)?;
+        Self::from_locked_stage(parent, stage, partial, destination, journal, lock)
+    }
+
+    // Inject independent handles for substitution and publication tests.
+    #[cfg(test)]
+    fn new(
         parent: File,
         stage: File,
         partial: &str,
@@ -283,6 +325,75 @@ mod tests {
     }
 
     const PARTIAL: &str = ".lucifer-partial-0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn resume_preserves_missing_linked_and_permissive_journals() {
+        let dir = std::env::temp_dir().join(format!("lucifer-reopen-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join(PARTIAL);
+        let stage = File::create_new(&path).unwrap();
+        stage
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::write(&path, b"partial").unwrap();
+        let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+        let other = dir.join("other");
+        let loads = std::cell::Cell::new(0);
+        let resume = || {
+            LinuxStore::resume(File::open(&dir).unwrap(), "final", 7, |mut file| {
+                use std::io::Read;
+                loads.set(loads.get() + 1);
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                assert_eq!(bytes, b"record");
+                Ok((PARTIAL.to_owned(), Log::recorded(&stage)?))
+            })
+        };
+        assert_eq!(resume().err().unwrap().kind(), io::ErrorKind::NotFound);
+        assert!(!dir.join(".lucifer").exists());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.join(".lucifer"))
+            .unwrap();
+        let missing = resume().err().map(|e| e.kind());
+        assert!(!entry.exists());
+        fs::write(&entry, b"record").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o640)).unwrap();
+        let permissive = resume().is_err();
+        assert_eq!(fs::metadata(&entry).unwrap().mode() & 0o7777, 0o640);
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&entry, &other).unwrap();
+        let linked = resume().is_err();
+        fs::remove_file(&entry).unwrap();
+        symlink("../other", &entry).unwrap();
+        let redirected = resume().is_err();
+        assert!(entry.is_symlink());
+        fs::remove_file(&entry).unwrap();
+        fs::rename(&other, &entry).unwrap();
+        // A different job with the same low bits must not load this record.
+        let other_job = 7 | (1u128 << 127);
+        let missing_job =
+            LinuxStore::<Log>::resume(File::open(&dir).unwrap(), "final", other_job, |_| {
+                panic!("loaded the wrong job")
+            });
+        assert!(matches!(missing_job, Err(e) if e.kind() == io::ErrorKind::NotFound));
+        let store = resume().unwrap();
+        // The destination lock must win over the missing journal even for an alias.
+        let alias =
+            LinuxStore::<Log>::resume(File::open(&dir).unwrap(), "FINAL", other_job, |_| {
+                panic!("loaded while the destination was locked")
+            });
+        assert!(matches!(alias, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let busy = resume().err().map(|e| e.kind());
+        drop(store);
+        assert_eq!(fs::read(&entry).unwrap(), b"record");
+        assert_eq!(fs::read(&path).unwrap(), b"partial");
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(missing, Some(io::ErrorKind::NotFound));
+        assert!(permissive && linked && redirected);
+        assert_eq!(loads.get(), 1);
+        assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
+    }
 
     #[test]
     fn resume_requires_the_recorded_identity_even_when_the_open_name_matches() {
