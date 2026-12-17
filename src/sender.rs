@@ -231,12 +231,16 @@ mod tests {
                 &data[7 * chunk..8 * chunk]
             );
 
+            assert_eq!(
+                sender.serve(request(4, 1)).unwrap(),
+                &data[chunk..2 * chunk]
+            );
             sender.source.set_position(1);
             assert!(matches!(
-                sender.serve(request(4, duplicate)),
+                sender.serve(request(5, duplicate)),
                 Err(Error::Duplicate)
             ));
-            assert!(matches!(sender.serve(request(5, 1)), Err(Error::Inactive)));
+            assert!(matches!(sender.serve(request(6, 2)), Err(Error::Inactive)));
             assert_eq!(source.position(), 1);
         }
     }
