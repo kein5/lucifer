@@ -272,12 +272,12 @@ mod tests {
                 Error::InvalidLength
             );
         }
-        for extra in [1, 32] {
+        for extra in [1, 32, 65_536] {
             let mut trailing = bytes.clone();
             trailing.resize(bytes.len() + extra, 0);
             assert_eq!(
-                Manifest::parse(&trailing, None).unwrap_err(),
-                Error::InvalidLength
+                Manifest::parse(&trailing, None).err(),
+                Some(Error::InvalidLength)
             );
         }
     }
