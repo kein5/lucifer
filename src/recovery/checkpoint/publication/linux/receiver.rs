@@ -3,13 +3,15 @@ mod replay;
 pub use disk::DiskJournal;
 pub use replay::{Publication, ReceiverReplay, replay};
 
-use super::{Binding, File, LinuxStore, Manifest, StageIdentity, stage};
+use super::{Attempt, Binding, File, LinuxStore, Manifest, StageIdentity, stage};
 use crate::recovery::{
     checkpoint::{
         batch::ReceiveError,
+        confirmation,
         publication::{PARTIAL_PREFIX, StdioError},
     },
     journal::{self, header},
+    reconcile::Direction,
 };
 use std::io;
 
@@ -20,6 +22,7 @@ pub const STAGE_BYTES: usize = BODY + 32;
 
 #[derive(Debug)]
 pub enum ReceiveNewError {
+    Start(io::Error),
     Manifest(crate::manifest::Error),
     Create(io::Error),
     Receive(ReceiveError),
@@ -58,6 +61,30 @@ pub fn receive_new_over_stdio(
         .map_err(ReceiveNewError::Receive)?
         .commit_over_stdio(&manifest, request.expected.as_ref(), number, input, output)
         .map_err(ReceiveNewError::Commit)
+}
+
+/// Receive a fresh push once its initiator grants start permission on this stdio.
+/// Supply the authenticated binding, parent and stream after manifest exchange.
+/// The start and completion control numbers must differ.
+pub fn receive_push_over_stdio(
+    parent: File,
+    request: Binding<'_>,
+    canonical: &[u8],
+    nonce: u128,
+    (start, completion): (u64, u64),
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+) -> Result<(), ReceiveNewError> {
+    if request.direction != Direction::Push || start == completion {
+        return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into()));
+    }
+    let attempt = Attempt {
+        job: request.job,
+        nonce,
+    };
+    confirmation::read_start(input, attempt, start, request.manifest_id)
+        .map_err(ReceiveNewError::Start)?;
+    receive_new_over_stdio(parent, request, canonical, nonce, completion, input, output)
 }
 
 pub struct ReceiverHeader<'a> {
@@ -384,5 +411,72 @@ mod tests {
         *checksum = *blake3::hash(body).as_bytes();
         assert!(matches!(decode(&invalid), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         Ok(())
+    }
+
+    #[test]
+    fn receive_push_requires_current_permission_before_staging() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-push-start-{}", std::process::id()));
+        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let request = fixture_binding(&Manifest::parse(&canonical, None).unwrap());
+        let start = |nonce, manifest_id| {
+            let mut frame = Vec::new();
+            let attempt = Attempt {
+                job: request.job,
+                nonce,
+            };
+            confirmation::write_start(&mut frame, attempt, 1, manifest_id).unwrap();
+            frame
+        };
+        let pull = Binding {
+            direction: Direction::Pull,
+            ..request
+        };
+        let mut current = start(91, request.manifest_id);
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        for (case, request, numbers, input) in [
+            ("missing", request, (1, 2), Vec::new()),
+            ("stale", request, (1, 2), start(90, request.manifest_id)),
+            ("other manifest", request, (1, 2), start(91, [0; 32])),
+            ("other number", request, (3, 2), current.clone()),
+            ("reused number", request, (1, 1), current.clone()),
+            ("pull", pull, (1, 2), current.clone()),
+        ] {
+            let mut output = Vec::new();
+            let result = receive_push_over_stdio(
+                File::open(&dir)?,
+                request,
+                &canonical,
+                91,
+                numbers,
+                &mut input.as_slice(),
+                &mut output,
+            );
+            let empty = fs::read_dir(&dir)?.next().is_none();
+            assert!(empty && output.is_empty(), "{case}: {result:?}");
+            assert!(matches!(result, Err(ReceiveNewError::Start(_))), "{case}");
+        }
+        confirmation::write(
+            &mut current,
+            2,
+            crate::recovery::checkpoint::SourceConfirmation {
+                attempt: Attempt {
+                    job: request.job,
+                    nonce: 91,
+                },
+                manifest_id: request.manifest_id,
+            },
+        )?;
+        receive_push_over_stdio(
+            File::open(&dir)?,
+            request,
+            &canonical,
+            91,
+            (1, 2),
+            &mut current.as_slice(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(dir.join(request.final_name))?, b"");
+        fs::remove_dir_all(dir)
     }
 }
