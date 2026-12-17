@@ -1,5 +1,7 @@
 mod disk;
+mod replay;
 pub use disk::DiskJournal;
+pub use replay::{Publication, ReceiverReplay, replay};
 
 use super::{Binding, File, Manifest, StageIdentity, stage};
 use crate::recovery::{checkpoint::publication::PARTIAL_PREFIX, journal::header};
@@ -135,6 +137,37 @@ mod tests {
         expected.extend(b"LCR1");
         expected.extend(blake3::hash(&expected).as_bytes());
         assert_eq!(&bytes[saved.consumed..], &expected[saved.consumed..]);
+        let checkpoint = saved.consumed + journal::RECORD;
+        let intent = checkpoint + 68;
+        for end in saved.consumed..=bytes.len() {
+            let result = replay(&bytes[..end])?;
+            let expected = if end == bytes.len() {
+                (Publication::Receipt, end)
+            } else if end >= intent {
+                (Publication::Intent, intent)
+            } else if end >= checkpoint {
+                (Publication::Staging, checkpoint)
+            } else {
+                (Publication::Staging, saved.consumed)
+            };
+            assert_eq!(
+                (result.publication, result.valid_end),
+                expected,
+                "cut {end}"
+            );
+            assert_eq!(result.checkpoints.generation, u64::from(end >= checkpoint));
+        }
+        for index in checkpoint..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 1;
+            assert!(matches!(replay(&damaged), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(b'L');
+        assert!(replay(&trailing).is_err());
+        let mut premature = bytes[..saved.consumed].to_vec();
+        premature.extend(b"LCI");
+        assert!(replay(&premature).is_err());
         Ok(())
     }
 
