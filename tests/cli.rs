@@ -257,3 +257,11 @@ fn remote_names_reject_alternate_stream_syntax() {
         check(&["pull", remote, "local"], 2);
     }
 }
+
+#[test]
+fn remote_names_reject_wildcards() {
+    for remote in ["lab:dir*/secret", "lab:dir/sec?ret"] {
+        check(&["push", "local", remote], 2);
+        check(&["pull", remote, "local"], 2);
+    }
+}
