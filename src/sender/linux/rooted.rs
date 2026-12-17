@@ -66,6 +66,28 @@ impl<'a> RootedSource<'a> {
             .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))
     }
 
+    /// Send the manifest and start permission before serving push requests.
+    /// The caller must authenticate the binding and sync the P-05 request,
+    /// binding, manifest and start record before calling this method.
+    pub fn serve_push_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        start_number: u64,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        self.serve_over_stdio(
+            attempt,
+            manifest_number,
+            Some(start_number),
+            completion_number,
+            input,
+            output,
+        )
+    }
+
     /// Send the planned manifest before waiting for the pull receiver's first request.
     pub fn serve_pull_over_stdio<I: Read, O: Write>(
         self,
@@ -75,14 +97,40 @@ impl<'a> RootedSource<'a> {
         input: &mut I,
         output: &mut O,
     ) -> Result<(), StdioError> {
-        if manifest_number == completion_number {
+        self.serve_over_stdio(
+            attempt,
+            manifest_number,
+            None,
+            completion_number,
+            input,
+            output,
+        )
+    }
+
+    fn serve_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        start_number: Option<u64>,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        if manifest_number == completion_number
+            || start_number == Some(manifest_number)
+            || start_number == Some(completion_number)
+        {
             return Err(StdioError::Source(Error::Io(
                 io::ErrorKind::InvalidInput.into(),
             )));
         }
         let manifest = self.manifest()?;
+        let transport = |e| StdioError::Source(Error::Send(crate::sender::Error::Transport(e)));
         crate::manifest::wire::write(output, attempt, manifest_number, &manifest)
-            .map_err(|e| StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))?;
+            .map_err(transport)?;
+        if let Some(number) = start_number {
+            confirmation::write_start(output, attempt, number, manifest.id()).map_err(transport)?;
+        }
         let digest = *manifest.file_digest();
         self.serve_chunks(attempt, completion_number, digest, input, output)
     }
@@ -312,6 +360,62 @@ mod tests {
             Err(StdioError::Source(Error::Io(e))) if e.kind() == io::ErrorKind::InvalidInput
         ));
         assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn push_sends_permission_for_the_announced_manifest_before_chunks() -> io::Result<()> {
+        use crate::{chunk, manifest::wire, recovery::checkpoint::batch::Request};
+
+        let root = File::open(".")?;
+        let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        let mut input = Vec::new();
+        chunk::request(&mut input, request)?;
+        chunk::finish(&mut input, attempt, 1)?;
+        let mut output = Vec::new();
+        let result = source.serve_push_over_stdio(attempt, 2, 3, 4, &mut &input[..], &mut output);
+        let mut replies = &output[..];
+        let canonical = wire::read(&mut replies, attempt, 2, None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        confirmation::read_start(&mut replies, attempt, 3, manifest.id())?;
+        assert_eq!(
+            chunk::read_reply(&mut replies, request, manifest.layout())?,
+            include_bytes!("../../../Cargo.toml")
+        );
+        confirmation::read(&mut replies, attempt, 4, manifest.id())?;
+        assert!(replies.is_empty());
+        assert!(
+            matches!(result, Err(StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn push_rejects_reused_control_numbers_before_sending_the_manifest() -> io::Result<()> {
+        let root = File::open(".")?;
+        for (manifest, start, completion) in [(2, 2, 3), (2, 3, 2), (2, 3, 3)] {
+            let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
+            let mut output = Vec::new();
+            let result = source.serve_push_over_stdio(
+                Attempt { job: 1, nonce: 2 },
+                manifest,
+                start,
+                completion,
+                &mut io::empty(),
+                &mut output,
+            );
+            assert!(matches!(
+                result,
+                Err(StdioError::Source(Error::Io(e))) if e.kind() == io::ErrorKind::InvalidInput
+            ));
+            assert!(output.is_empty());
+        }
         Ok(())
     }
 
