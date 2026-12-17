@@ -131,6 +131,16 @@ mod tests {
     }
 
     #[test]
+    fn reject_shrinkage_even_when_the_remaining_bytes_match_the_expected_digest() {
+        let layout = Layout::new(4).unwrap();
+        let expected = blake3::hash(b"abc");
+        assert!(matches!(
+            plan(&mut &b"abc"[..], layout, Some(expected.as_bytes())),
+            Err(Error::SourceChanged)
+        ));
+    }
+
+    #[test]
     fn reject_growth_even_when_the_planned_prefix_matches_the_expected_digest() {
         let layout = Layout::new(3).unwrap();
         let expected = blake3::hash(b"abc");
