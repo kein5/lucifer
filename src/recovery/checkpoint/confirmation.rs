@@ -1,6 +1,7 @@
-//! Exchange one source confirmation on an authenticated stream. Abort the attempt on error.
+//! Exchange source and publication confirmations on an authenticated stream.
 //! A big-endian u32 body length precedes the job, nonce, control request number
-//! (all big-endian), the four bytes `CONF` and the 32-byte manifest ID.
+//! (all big-endian), then `CONF` and the manifest ID or `DONE` and the file digest.
+//! Abort the attempt on error. Without a valid completion, the sender must query the receiver.
 
 use super::{Digest, SourceConfirmation, batch::Attempt};
 use std::io::{self, Read, Write};
@@ -8,14 +9,14 @@ use std::io::{self, Read, Write};
 const BODY: usize = 16 + 16 + 8 + 4 + 32;
 const FRAME: usize = 4 + BODY;
 
-fn encode(number: u64, confirmed: SourceConfirmation) -> [u8; FRAME] {
+fn encode(attempt: Attempt, number: u64, tag: &[u8; 4], digest: Digest) -> [u8; FRAME] {
     let mut frame = [0; FRAME];
     frame[..4].copy_from_slice(&(BODY as u32).to_be_bytes());
-    frame[4..20].copy_from_slice(&confirmed.attempt.job.to_be_bytes());
-    frame[20..36].copy_from_slice(&confirmed.attempt.nonce.to_be_bytes());
+    frame[4..20].copy_from_slice(&attempt.job.to_be_bytes());
+    frame[20..36].copy_from_slice(&attempt.nonce.to_be_bytes());
     frame[36..44].copy_from_slice(&number.to_be_bytes());
-    frame[44..48].copy_from_slice(b"CONF");
-    frame[48..].copy_from_slice(&confirmed.manifest_id);
+    frame[44..48].copy_from_slice(tag);
+    frame[48..].copy_from_slice(&digest);
     frame
 }
 
@@ -25,7 +26,23 @@ pub fn write(
     number: u64,
     confirmed: SourceConfirmation,
 ) -> io::Result<()> {
-    output.write_all(&encode(number, confirmed))?;
+    send(
+        output,
+        confirmed.attempt,
+        number,
+        b"CONF",
+        confirmed.manifest_id,
+    )
+}
+
+pub(super) fn send(
+    output: &mut impl Write,
+    attempt: Attempt,
+    number: u64,
+    tag: &[u8; 4],
+    digest: Digest,
+) -> io::Result<()> {
+    output.write_all(&encode(attempt, number, tag, digest))?;
     output.flush()
 }
 
@@ -36,11 +53,24 @@ pub fn read(
     number: u64,
     manifest_id: Digest,
 ) -> io::Result<SourceConfirmation> {
-    let confirmed = SourceConfirmation {
+    check(input, encode(attempt, number, b"CONF", manifest_id))?;
+    Ok(SourceConfirmation {
         attempt,
         manifest_id,
-    };
-    let expected = encode(number, confirmed);
+    })
+}
+
+/// Require a synced publication for this attempt, control number and file digest.
+pub fn read_completion(
+    input: &mut impl Read,
+    attempt: Attempt,
+    number: u64,
+    file_digest: Digest,
+) -> io::Result<()> {
+    check(input, encode(attempt, number, b"DONE", file_digest))
+}
+
+fn check(input: &mut impl Read, expected: [u8; FRAME]) -> io::Result<()> {
     let mut frame = [0; FRAME];
     input.read_exact(&mut frame[..4])?;
     if frame[..4] != expected[..4] {
@@ -50,7 +80,7 @@ pub fn read(
     if frame != expected {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(confirmed)
+    Ok(())
 }
 
 #[cfg(test)]
