@@ -255,6 +255,7 @@ mod tests {
                 ..request(1, 0)
             },
             request(0, 0),
+            request(1, 65_536),
             request(1, u32::MAX),
         ] {
             let mut source = Cursor::new(b"abc");
