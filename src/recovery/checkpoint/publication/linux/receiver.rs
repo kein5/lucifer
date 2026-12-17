@@ -3,13 +3,15 @@ mod replay;
 pub use disk::DiskJournal;
 pub use replay::{Publication, ReceiverReplay, replay};
 
-use super::{Binding, File, LinuxStore, Manifest, StageIdentity, stage};
+use super::{Attempt, Binding, File, LinuxStore, Manifest, StageIdentity, stage};
 use crate::recovery::{
     checkpoint::{
         batch::ReceiveError,
+        confirmation,
         publication::{PARTIAL_PREFIX, StdioError},
     },
     journal::{self, header},
+    reconcile::Direction,
 };
 use std::io;
 
@@ -20,26 +22,46 @@ pub const STAGE_BYTES: usize = BODY + 32;
 
 #[derive(Debug)]
 pub enum ReceiveNewError {
+    Start(io::Error),
     Manifest(crate::manifest::Error),
     Create(io::Error),
     Receive(ReceiveError),
     Commit(StdioError),
 }
 
-/// Receive a fresh job after the initiator has synced its start record
-/// and authorized this attempt. Supply the authenticated binding and parent.
+#[derive(Clone, Copy)]
+pub enum ReceiveControl {
+    Push { start: u64, completion: u64 },
+    Pull { completion: u64 },
+}
+
+/// Supply the authenticated binding, parent and stream after manifest exchange.
+/// Push waits for STRT before staging. For pull, sync the local start record first.
 pub fn receive_new_over_stdio(
     parent: File,
     request: Binding<'_>,
     canonical: &[u8],
     nonce: u128,
-    number: u64,
+    control: ReceiveControl,
     input: &mut impl io::Read,
     output: &mut impl io::Write,
 ) -> Result<(), ReceiveNewError> {
     let manifest =
         Manifest::parse(canonical, request.expected.as_ref()).map_err(ReceiveNewError::Manifest)?;
     let header = header::encoded_len(&request, canonical.len()).map_err(ReceiveNewError::Create)?;
+    let number = match (request.direction, control) {
+        (Direction::Pull, ReceiveControl::Pull { completion }) => completion,
+        (Direction::Push, ReceiveControl::Push { start, completion }) if start != completion => {
+            let attempt = Attempt {
+                job: request.job,
+                nonce,
+            };
+            confirmation::read_start(input, attempt, start, request.manifest_id)
+                .map_err(ReceiveNewError::Start)?;
+            completion
+        }
+        _ => return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into())),
+    };
     let checkpoints = manifest.layout().count() as usize * journal::RECORD;
     const INTENT: usize = 4 + 32 + 32;
     const RECEIPT: usize = 4 + 32;
@@ -137,7 +159,10 @@ mod tests {
             request,
             &canonical,
             91,
-            1,
+            ReceiveControl::Push {
+                start: 1,
+                completion: 2,
+            },
             &mut io::empty(),
             &mut output,
         );
@@ -176,7 +201,9 @@ mod tests {
             let canonical = match direction {
                 Direction::Push => {
                     let bytes = source.canonical().to_vec();
+                    let id = Manifest::parse(&bytes, None).unwrap().id();
                     scope.spawn(move || {
+                        confirmation::write_start(&mut &sender, attempt, 2, id).unwrap();
                         source
                             .transfer_over_stdio(attempt, 3, &mut &sender, &mut &sender)
                             .unwrap();
@@ -204,7 +231,13 @@ mod tests {
                 request,
                 &canonical,
                 attempt.nonce,
-                3,
+                match direction {
+                    Direction::Push => ReceiveControl::Push {
+                        start: 2,
+                        completion: 3,
+                    },
+                    Direction::Pull => ReceiveControl::Pull { completion: 3 },
+                },
                 &mut &peer,
                 &mut &peer,
             )
@@ -404,5 +437,76 @@ mod tests {
         *checksum = *blake3::hash(body).as_bytes();
         assert!(matches!(decode(&invalid), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         Ok(())
+    }
+
+    #[test]
+    fn receive_push_requires_current_permission_before_staging() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-push-start-{}", std::process::id()));
+        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let request = fixture_binding(&Manifest::parse(&canonical, None).unwrap());
+        let start = |nonce, manifest_id| {
+            let mut frame = Vec::new();
+            let attempt = Attempt {
+                job: request.job,
+                nonce,
+            };
+            confirmation::write_start(&mut frame, attempt, 1, manifest_id).unwrap();
+            frame
+        };
+        let pull = Binding {
+            direction: Direction::Pull,
+            ..request
+        };
+        let current = start(91, request.manifest_id);
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let push = ReceiveControl::Push {
+            start: 1,
+            completion: 2,
+        };
+        for (case, request, control, input) in [
+            ("missing", request, push, Vec::new()),
+            ("stale", request, push, start(90, request.manifest_id)),
+            ("other manifest", request, push, start(91, [0; 32])),
+            (
+                "other number",
+                request,
+                ReceiveControl::Push {
+                    start: 3,
+                    completion: 2,
+                },
+                current.clone(),
+            ),
+            (
+                "reused number",
+                request,
+                ReceiveControl::Push {
+                    start: 1,
+                    completion: 1,
+                },
+                current.clone(),
+            ),
+            ("pull", pull, push, current.clone()),
+            (
+                "local authorization",
+                request,
+                ReceiveControl::Pull { completion: 2 },
+                current,
+            ),
+        ] {
+            let mut output = Vec::new();
+            let result = receive_new_over_stdio(
+                File::open(&dir)?,
+                request,
+                &canonical,
+                91,
+                control,
+                &mut input.as_slice(),
+                &mut output,
+            );
+            let empty = fs::read_dir(&dir)?.next().is_none();
+            assert!(empty && output.is_empty(), "{case}: {result:?}");
+            assert!(matches!(result, Err(ReceiveNewError::Start(_))), "{case}");
+        }
+        fs::remove_dir_all(dir)
     }
 }
