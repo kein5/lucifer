@@ -3,8 +3,9 @@ use super::{
 };
 use crate::{linux::lookup, recovery::checkpoint::confirmation};
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr},
     io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
 };
 
 #[derive(Debug)]
@@ -24,8 +25,16 @@ pub struct RootedSource<'a> {
 
 impl<'a> RootedSource<'a> {
     /// The caller checks root ownership, permissions and portable name policy.
-    pub fn plan(root: &'a File, name: &str, expected: Option<&Digest>) -> Result<Self, Error> {
-        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    pub fn plan(
+        root: &'a File,
+        name: impl AsRef<OsStr>,
+        expected: Option<&Digest>,
+    ) -> Result<Self, Error> {
+        let name = name.as_ref().as_bytes();
+        if name
+            .split(|&byte| byte == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+        {
             return Err(Error::Unsupported);
         }
         let path = CString::new(name).map_err(|_| Error::Unsupported)?;
@@ -232,9 +241,13 @@ mod tests {
         fs::create_dir(&dir)?;
         fs::write(dir.join("data"), b"abc")?;
         let root = File::open(&dir)?;
+        let local = OsStr::from_bytes(b"data\xff");
+        fs::write(dir.join(local), b"raw")?;
+        let raw = RootedSource::plan(&root, local, Some(blake3::hash(b"raw").as_bytes()));
         let matching = RootedSource::plan(&root, "data", Some(blake3::hash(b"abc").as_bytes()));
         let conflicting = RootedSource::plan(&root, "data", Some(blake3::hash(b"abd").as_bytes()));
         fs::remove_dir_all(dir)?;
+        raw.unwrap();
         matching.unwrap();
         assert!(matches!(
             conflicting,
