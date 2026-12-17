@@ -256,6 +256,25 @@ mod tests {
     }
 
     #[test]
+    fn report_eof_probe_errors_before_a_digest_mismatch() {
+        struct FailedProbe;
+        impl Read for FailedProbe {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        let mut input = b"abc".as_slice().chain(FailedProbe);
+        let expected = blake3::hash(b"xyz");
+        let result = plan(
+            &mut input,
+            Layout::new(3).unwrap(),
+            Some(expected.as_bytes()),
+        );
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied));
+    }
+
+    #[test]
     fn handle_fragmented_reads_and_preserve_chunk_and_probe_errors() {
         let layout = Layout::new(3).unwrap();
         let mut input = (&b"a"[..]).chain(&b"bc"[..]);
