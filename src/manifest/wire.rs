@@ -1,9 +1,11 @@
 //! Canonical manifest transfer as ordered control frames on SSH stdio.
 
 use super::{Digest, HEADER, MAX_ENCODED, Manifest};
+use crate::layout::{CHUNK_SIZE, MAX_SIZE};
 use crate::recovery::checkpoint::batch::Attempt;
 use std::io::{self, Read, Write};
 
+const MAX_CHUNKS: usize = MAX_SIZE.div_ceil(CHUNK_SIZE as u64) as usize;
 const MAX_FRAME: usize = 65_536;
 const FRAME_HEADER: usize = 16 + 16 + 8 + 4 + 4;
 const CAPACITY: usize = MAX_FRAME - FRAME_HEADER;
@@ -32,13 +34,26 @@ pub fn write(
     output.flush()
 }
 
+#[derive(Debug)]
+pub enum ReadError {
+    Io(io::Error),
+    InvalidFrame,
+    Manifest(super::Error),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// Read exactly one manifest and return its validated canonical bytes.
 pub fn read(
     input: &mut impl Read,
     attempt: Attempt,
     number: u64,
     expected: Option<&Digest>,
-) -> io::Result<Vec<u8>> {
+) -> Result<Vec<u8>, ReadError> {
     let mut announced = None;
     let mut bytes = Vec::new();
     while announced != Some(bytes.len()) {
@@ -46,7 +61,7 @@ pub fn read(
         input.read_exact(&mut head[..4])?;
         let length = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
         if !(FRAME_HEADER + 1..=MAX_FRAME).contains(&length) {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(ReadError::InvalidFrame);
         }
         input.read_exact(&mut head[4..])?;
         let job = u128::from_be_bytes(head[4..20].try_into().unwrap());
@@ -58,24 +73,26 @@ pub fn read(
         if (job, nonce, request) != (attempt.job, attempt.nonce, number)
             || claimed != total
             || !(HEADER..=MAX_ENCODED).contains(&total)
+            || !(total - HEADER).is_multiple_of(size_of::<Digest>())
+            || (total - HEADER) / size_of::<Digest>() > MAX_CHUNKS
             || offset != bytes.len()
             || length != FRAME_HEADER + CAPACITY.min(total - offset)
         {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(ReadError::InvalidFrame);
         }
         bytes.reserve_exact(total - offset);
         bytes.resize(offset + length - FRAME_HEADER, 0);
         input.read_exact(&mut bytes[offset..])?;
     }
-    Manifest::parse(&bytes, expected).map_err(|_| io::ErrorKind::InvalidData)?;
+    Manifest::parse(&bytes, expected).map_err(ReadError::Manifest)?;
     Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{CHUNK_SIZE, Layout};
-    use crate::manifest::encode;
+    use crate::layout::Layout;
+    use crate::manifest::{Error, encode};
     use std::io::{BufWriter, ErrorKind};
 
     const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
@@ -129,7 +146,16 @@ mod tests {
 
         input.truncate(wire.len());
         let error = read(&mut input.as_slice(), ATTEMPT, 3, Some(&[8; 32])).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(matches!(
+            error,
+            ReadError::Manifest(Error::ExpectationMismatch)
+        ));
+        input[53] = 2;
+        let error = read(&mut input.as_slice(), ATTEMPT, 3, None).unwrap_err();
+        assert!(matches!(
+            error,
+            ReadError::Manifest(Error::UnsupportedVersion)
+        ));
     }
 
     #[test]
@@ -146,6 +172,11 @@ mod tests {
             ("other number", next(65_536, ATTEMPT, 4, 65_488, TOTAL)),
             ("repeated offset", next(65_536, ATTEMPT, 3, 0, TOTAL)),
             ("skipped offset", next(65_536, ATTEMPT, 3, 130_976, TOTAL)),
+            (
+                "impossible count",
+                head(65_536, ATTEMPT, 3, 0, 50 + 262_145 * 32),
+            ),
+            ("partial digest", head(65_536, ATTEMPT, 3, 0, TOTAL + 1)),
             ("new total", next(65_536, ATTEMPT, 3, 65_488, TOTAL + 32)),
             ("short middle", next(65_535, ATTEMPT, 3, 65_488, TOTAL)),
             ("oversized frame", 65_537u32.to_be_bytes().to_vec()),
@@ -155,11 +186,14 @@ mod tests {
             ("long total", head(65_536, ATTEMPT, 3, 0, (9 << 20) + 1)),
         ] {
             let error = read(&mut input.as_slice(), ATTEMPT, 3, None).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidData, "{case}");
+            assert!(
+                matches!(error, ReadError::InvalidFrame),
+                "{case}: {error:?}"
+            );
         }
 
         let truncated = next(65_536, ATTEMPT, 3, 65_488, TOTAL);
         let error = read(&mut truncated.as_slice(), ATTEMPT, 3, None).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        assert!(matches!(error, ReadError::Io(e) if e.kind() == ErrorKind::UnexpectedEof));
     }
 }
