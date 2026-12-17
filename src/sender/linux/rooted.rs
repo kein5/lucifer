@@ -108,6 +108,23 @@ mod tests {
     }
 
     #[test]
+    fn planning_checks_the_expected_file_digest() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-root-digest-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let matching = RootedSource::plan(&root, "data", Some(blake3::hash(b"abc").as_bytes()));
+        let conflicting = RootedSource::plan(&root, "data", Some(blake3::hash(b"abd").as_bytes()));
+        fs::remove_dir_all(dir)?;
+        matching.unwrap();
+        assert!(matches!(
+            conflicting,
+            Err(Error::Plan(crate::plan::Error::ExpectationMismatch))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn replacing_parent_with_identical_file_blocks_confirmation() -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
