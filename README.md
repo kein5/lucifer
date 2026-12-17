@@ -26,9 +26,9 @@ the saved chunks and requests only the missing or damaged ones. The destination
 name appears only after the receiver has verified the whole file.
 
 **Current build.** `xfer` checks command syntax only. It cannot transfer files.
-The first two examples below pass the syntax check and exit with code `8`
-(transfer unavailable). The third prints usage and exits with code `2`
-because this build does not support `--transport`.
+The `push` and `pull` examples without options pass the syntax check and
+exit with code `8` (transfer unavailable). The example with `--transport ssh`
+prints usage and exits with code `2` because this build does not support options.
 
 No release is available. The registry packages named `xfer` and `lucifer`
 belong to other projects.
@@ -45,7 +45,8 @@ xfer pull lab:exports/image.raw ./image.raw
 xfer push --transport ssh ./model.gguf lab:incoming/model.gguf
 ```
 
-Rerun the same command to resume automatically. Use the third command to resume the first transfer over SSH if UDP is blocked.
+Rerun the same command to resume automatically.
+If UDP is blocked, rerun `push` with `--transport ssh` to resume the upload over SSH.
 Remote names are relative to the configured root. Parent directories must exist.
 An existing destination is protected, even if its contents match.
 
