@@ -809,15 +809,17 @@ mod tests {
         let ack = batch.finish()?;
         assert_eq!(ack.generation(), 43);
         assert!(ack.requests().eq([request]));
-        let rejected = receiver.commit(&manifest, Some(stale), None);
-        assert!(matches!(
-            rejected,
-            Err(Error::Verification(readback::Error::Unconfirmed))
-        ));
-        assert!(receiver.store.journal.intent.is_none());
-        assert!(!receiver.store.journal.receipt);
-        assert_eq!(fs::read(&partial)?, b"partmore");
-        assert!(!destination.try_exists()?);
+        // The confirmation supplied before repair cannot authorize a later commit.
+        for confirmed in [None, Some(stale)] {
+            assert!(matches!(
+                receiver.commit(&manifest, confirmed, None),
+                Err(Error::Verification(readback::Error::Unconfirmed))
+            ));
+            assert!(receiver.store.journal.intent.is_none());
+            assert!(!receiver.store.journal.receipt);
+            assert_eq!(fs::read(&partial)?, b"partmore");
+            assert!(!destination.try_exists()?);
+        }
 
         receiver.commit(&manifest, Some(current), None).unwrap();
         assert!(
