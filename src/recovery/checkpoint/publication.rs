@@ -4,6 +4,16 @@ pub mod linux;
 use super::{CheckpointStore, Coordinator, Digest, Manifest, SourceConfirmation, readback};
 use std::{fs::File, io};
 
+const PARTIAL_PREFIX: &str = ".lucifer-partial-";
+
+pub fn is_staging_name(part: &str) -> bool {
+    part.eq_ignore_ascii_case(".lucifer")
+        || part
+            .as_bytes()
+            .get(..PARTIAL_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PARTIAL_PREFIX.as_bytes()))
+}
+
 /// Issued only after the coordinator verifies the stage and syncs intent.
 pub struct RenamePermit(());
 

@@ -20,11 +20,11 @@ fn agent(bytes: &[u8]) -> Output {
 #[test]
 fn agent_replies_only_to_a_valid_bound_request() {
     let mut request = HELLO.to_vec();
-    request.extend(45_u32.to_be_bytes());
+    request.extend(49_u32.to_be_bytes());
     request.extend([7; 16]);
     request.extend([9; 16]);
     request.extend(1_u64.to_be_bytes());
-    request.extend(b"\x02file");
+    request.extend(b"\x02file.txt");
 
     let output = agent(&request);
     let mut expected = HELLO.to_vec();
@@ -36,11 +36,13 @@ fn agent_replies_only_to_a_valid_bound_request() {
     assert!(output.status.success());
     assert_eq!(output.stdout, expected);
 
-    request.truncate(request.len() - 4);
-    request.extend(b"../x");
-    let rejected = agent(&request);
-    assert_eq!(rejected.status.code(), Some(4));
-    assert_eq!(rejected.stdout, HELLO);
+    for name in [b"../x.txt", b".lucifer"] {
+        request.truncate(request.len() - name.len());
+        request.extend(name);
+        let rejected = agent(&request);
+        assert_eq!(rejected.status.code(), Some(4));
+        assert_eq!(rejected.stdout, HELLO);
+    }
 }
 
 #[test]

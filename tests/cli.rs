@@ -336,3 +336,17 @@ fn incompatible_agent_is_distinct_from_an_unsupported_transfer() {
     );
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn remote_paths_exclude_staging_components_but_allow_similar_names() {
+    for (remote, code) in [
+        ("lab:.lucifer", 2),
+        ("lab:dir/.LuCiFeR/secret", 2),
+        (r"lab:dir\.LUCIFER-PARTIAL-secret", 2),
+        ("lab:.lucifer-partial-/file", 2),
+        ("lab:.lucifer.txt/.lucifer-partial", 8),
+    ] {
+        check(&["push", "local", remote], code);
+        check(&["pull", remote, "local"], code);
+    }
+}

@@ -13,6 +13,7 @@ pub struct Bitmap {
     manifest_id: crate::manifest::Digest,
     count: u32,
     bits: Vec<u8>,
+    resume_bytes_read: u64,
 }
 
 impl Bitmap {
@@ -22,6 +23,7 @@ impl Bitmap {
             manifest_id,
             count,
             bits: vec![0; count.div_ceil(8) as usize],
+            resume_bytes_read: 0,
         }
     }
 
@@ -37,6 +39,13 @@ impl Bitmap {
         } else {
             *byte &= !mask;
         }
+    }
+
+    /// Bytes actually read from the stage while rechecking recorded ranges.
+    /// Counts short reads and ranges that failed their digest. Zero when no
+    /// progress was recorded.
+    pub fn resume_bytes_read(&self) -> u64 {
+        self.resume_bytes_read
     }
 
     pub fn missing(&self) -> impl Iterator<Item = u32> + '_ {
@@ -127,6 +136,7 @@ fn revalidate_ranges(
         // by the reader itself, even UnexpectedEof, before correcting progress.
         buffer.clear();
         let read = stage.take(len).read_to_end(&mut buffer)?;
+        map.resume_bytes_read += read as u64;
         let intact = read as u64 == len
             && Some(blake3::hash(&buffer).as_bytes()) == manifest.chunk_digest(index);
         map.set(index, intact);
@@ -160,8 +170,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(saved, Some(vec![2]));
+        assert_eq!(verified.resume_bytes_read(), u64::from(CHUNK_SIZE) + 1);
         assert_eq!(verified.missing().collect::<Vec<_>>(), [0, 1]);
         assert_eq!(bytes[1], 6);
+    }
+
+    #[test]
+    fn resume_counts_only_the_bytes_available_in_a_short_range() {
+        let encoded = fixture(b"ab");
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let map = revalidate(&manifest, &mut Cursor::new(b"a"), &[0], |_| Ok(())).unwrap();
+        assert_eq!(map.resume_bytes_read(), 1);
     }
 
     #[test]
@@ -224,6 +243,7 @@ mod tests {
             })
             .unwrap();
             assert!(map.missing().eq(0..manifest.layout().count()));
+            assert_eq!(map.resume_bytes_read(), 0);
         }
     }
 
