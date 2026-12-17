@@ -238,6 +238,7 @@ mod tests {
         }
         let empty = Layout::new(0).unwrap();
         let chunk = vec![0; CHUNK_SIZE as usize];
+        let one_chunk = Layout::new(u64::from(CHUNK_SIZE)).unwrap();
         let two_chunks = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
         for kind in [
             io::ErrorKind::PermissionDenied,
@@ -249,6 +250,7 @@ mod tests {
                 (layout, b""),
                 (layout, b"a"),
                 (layout, b"abc"),
+                (one_chunk, chunk.as_slice()),
                 (two_chunks, chunk.as_slice()),
             ] {
                 let mut input = prefix.chain(Failure(Some(kind)));
