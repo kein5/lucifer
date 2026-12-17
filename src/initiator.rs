@@ -6,6 +6,7 @@ use crate::recovery::{
     journal::header,
     reconcile::{Binding, Direction},
 };
+use crate::sender::linux::rooted::{RootedSource, StdioError};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -27,6 +28,13 @@ pub struct PendingJob {
     directory: File,
     name: CString,
     state: JobState,
+}
+
+#[must_use]
+pub struct PushOutcome {
+    /// Keep the request locked until the SSH child exits, even on transfer failure.
+    pub pending: PendingJob,
+    pub transfer: Result<(), StdioError>,
 }
 
 enum JobState {
@@ -229,6 +237,26 @@ impl PendingJob {
         self.append(&start_record(&plan))?;
         self.state = JobState::Started(plan);
         Ok(self)
+    }
+
+    /// Supply the authenticated binding and attempt from request 1.
+    /// Check [`Self::has_started`] before planning the source. Query a started job first.
+    pub fn push_over_stdio(
+        self,
+        binding: &Binding<'_>,
+        attempt: Attempt,
+        source: RootedSource<'_>,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<PushOutcome> {
+        if binding.direction != Direction::Push || attempt.job != self.job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pending = self
+            .save_plan(binding, source.canonical())?
+            .record_start()?;
+        let transfer = source.serve_push_over_stdio(attempt, 2, 3, 4, input, output);
+        Ok(PushOutcome { pending, transfer })
     }
 
     pub fn job(&self) -> u128 {

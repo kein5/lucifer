@@ -383,3 +383,66 @@ fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
     }
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn interrupted_push_requires_a_query_before_another_start() {
+    use lucifer_xfer::{
+        manifest::{Manifest, wire},
+        recovery::checkpoint::confirmation,
+        sender::linux::rooted::RootedSource,
+    };
+    let path = std::env::temp_dir().join(format!("xfer-push-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    fs::write(path.join("source"), b"abc").unwrap();
+    let source = || RootedSource::plan(&dir, "source", None).unwrap();
+    let open = || PendingJob::open(&dir, b"push\0source\0server:result");
+    let pending = open().unwrap();
+    let attempt = pending.new_attempt().unwrap();
+    let (mut binding, _) = plan(attempt.job);
+    let file = source();
+    let manifest = Manifest::parse(file.canonical(), None).unwrap();
+    binding.manifest_id = manifest.id();
+    binding.expected = Some(*manifest.file_digest());
+
+    let mut output = Vec::new();
+    let mut unrelated = attempt;
+    unrelated.job ^= 1;
+    let result = pending.push_over_stdio(
+        &binding,
+        unrelated,
+        source(),
+        &mut std::io::empty(),
+        &mut output,
+    );
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(output.is_empty());
+
+    let outcome = open()
+        .unwrap()
+        .push_over_stdio(&binding, attempt, file, &mut std::io::empty(), &mut output)
+        .unwrap();
+    assert!(outcome.transfer.is_err());
+    assert!(outcome.pending.has_started());
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(outcome);
+    let mut frames = &output[..];
+    let bytes = wire::read(&mut frames, attempt, 2, None).unwrap();
+    confirmation::read_start(&mut frames, attempt, 3, binding.manifest_id).unwrap();
+
+    let retry = open().unwrap();
+    assert!(retry.has_started());
+    let saved = retry.plan().unwrap().unwrap();
+    assert!(saved.binding == binding);
+    assert_eq!(
+        saved.manifest.id(),
+        Manifest::parse(&bytes, None).unwrap().id()
+    );
+    let next = retry.new_attempt().unwrap();
+    output.clear();
+    let result =
+        retry.push_over_stdio(&binding, next, source(), &mut std::io::empty(), &mut output);
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(output.is_empty());
+    fs::remove_dir_all(path).unwrap();
+}
