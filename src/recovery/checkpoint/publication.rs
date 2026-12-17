@@ -48,6 +48,19 @@ pub enum Error {
     PublishedUncertain(io::Error),
 }
 
+/// Proof that the receiver synced the publication and its receipt.
+pub struct Completion {
+    attempt: super::batch::Attempt,
+    digest: Digest,
+}
+
+impl Completion {
+    /// Flush the result to the sender. A write error leaves the file published.
+    pub fn write(self, output: &mut impl io::Write, number: u64) -> io::Result<()> {
+        super::confirmation::send(output, self.attempt, number, b"DONE", self.digest)
+    }
+}
+
 impl<S: PublicationStore> Coordinator<S> {
     /// Use only a source confirmation authenticated for this job and attempt.
     /// Recover under the same binding after an uncertain outcome.
@@ -56,7 +69,7 @@ impl<S: PublicationStore> Coordinator<S> {
         manifest: &Manifest<'_>,
         confirmed: Option<SourceConfirmation>,
         expected: Option<&Digest>,
-    ) -> Result<(), Error> {
+    ) -> Result<Completion, Error> {
         let digest = self
             .verify(manifest, confirmed, expected, S::finish_writes)
             .map_err(Error::Verification)?;
@@ -73,7 +86,13 @@ impl<S: PublicationStore> Coordinator<S> {
         self.store
             .sync_publication()
             .map_err(Error::PublishedUncertain)?;
-        self.store.sync_receipt().map_err(Error::PublishedUncertain)
+        self.store
+            .sync_receipt()
+            .map_err(Error::PublishedUncertain)?;
+        Ok(Completion {
+            attempt: self.attempt(),
+            digest,
+        })
     }
 }
 
@@ -142,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_confirmation_cannot_start_readback_or_publication() {
+    fn only_current_source_confirmation_allows_publication_and_completion() {
         let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let path = std::env::temp_dir().join(format!("lucifer-confirm-{}", std::process::id()));
@@ -173,13 +192,46 @@ mod tests {
             ));
             assert!(receiver.store.calls.is_empty());
         }
-        receiver.commit(&manifest, Some(current), None).unwrap();
+        let completed = receiver.commit(&manifest, Some(current), None).unwrap();
         assert_eq!(
             receiver.store.calls,
             ["join", "intent", "rename", "sync", "receipt"]
         );
         drop(receiver);
         std::fs::remove_file(path).unwrap();
+
+        let digest = *manifest.file_digest();
+        let mut output = io::BufWriter::new(Vec::new());
+        completed.write(&mut output, 1).unwrap();
+        let frame = output.get_ref();
+        let mut expected = 76_u32.to_be_bytes().to_vec();
+        expected.extend(0_u128.to_be_bytes());
+        expected.extend(9_u128.to_be_bytes());
+        expected.extend(1_u64.to_be_bytes());
+        expected.extend(b"DONE");
+        expected.extend(digest);
+        assert_eq!(*frame, expected);
+        confirmation::read_completion(&mut frame.as_slice(), current.attempt, 1, digest).unwrap();
+        assert!(matches!(
+            confirmation::read_completion(&mut frame.as_slice(), current.attempt, 2, digest),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            confirmation::read(&mut frame.as_slice(), current.attempt, 1, digest),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        let mut source = Vec::new();
+        confirmation::write(&mut source, 1, current).unwrap();
+        for (mut bytes, expected_digest, kind) in [
+            (&source[..], manifest.id(), io::ErrorKind::InvalidData),
+            (frame.as_slice(), [0; 32], io::ErrorKind::InvalidData),
+            (&frame[..79], digest, io::ErrorKind::UnexpectedEof),
+        ] {
+            let error =
+                confirmation::read_completion(&mut bytes, current.attempt, 1, expected_digest)
+                    .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
     }
 
     #[test]
