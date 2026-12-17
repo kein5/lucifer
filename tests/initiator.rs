@@ -467,3 +467,72 @@ fn interrupted_push_requires_a_query_before_another_start() {
     assert!(output.is_empty());
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
+    use lucifer_xfer::recovery::{
+        checkpoint::publication::linux::receiver::ReceiveNewError, reconcile::Direction,
+    };
+    let path = std::env::temp_dir().join(format!("xfer-pull-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let open = || PendingJob::open(&dir, b"pull\0server:source\0result");
+    let attempt = open().unwrap().new_attempt().unwrap();
+    let (push, canonical) = plan(attempt.job);
+    let mut output = Vec::new();
+    let mut unrelated = attempt;
+    unrelated.job ^= 1;
+    let binding = lucifer_xfer::recovery::reconcile::Binding {
+        direction: Direction::Pull,
+        ..push
+    };
+    for (request, id) in [(push, attempt), (binding, unrelated)] {
+        let result = open().unwrap().pull_over_stdio(
+            request,
+            id,
+            dir.try_clone().unwrap(),
+            &canonical,
+            &mut std::io::empty(),
+            &mut output,
+        );
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    }
+    drop(open().unwrap().save_plan(&binding, &canonical).unwrap());
+    let pending = open().unwrap();
+    let attempt = pending.new_attempt().unwrap();
+    let destination = path.join(binding.final_name);
+    fs::write(&destination, b"existing").unwrap();
+    let outcome = pending
+        .pull_over_stdio(
+            binding,
+            attempt,
+            dir.try_clone().unwrap(),
+            &canonical,
+            &mut std::io::empty(),
+            &mut output,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome.transfer, Err(ReceiveNewError::Create(e)) if e.kind() == ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"existing");
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(outcome.pending);
+
+    fs::remove_file(destination).unwrap();
+    let retry = open().unwrap();
+    assert!(retry.has_started());
+    assert!(retry.plan().unwrap().unwrap().binding == binding);
+    let next = retry.new_attempt().unwrap();
+    let result = retry.pull_over_stdio(
+        binding,
+        next,
+        dir,
+        &canonical,
+        &mut std::io::empty(),
+        &mut output,
+    );
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(output.is_empty());
+    fs::remove_dir_all(path).unwrap();
+}

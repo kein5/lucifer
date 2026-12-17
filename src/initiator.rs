@@ -2,7 +2,10 @@
 
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::recovery::{
-    checkpoint::batch::Attempt,
+    checkpoint::{
+        batch::Attempt,
+        publication::linux::receiver::{ReceiveControl, ReceiveNewError, receive_new_over_stdio},
+    },
     journal::header,
     reconcile::{Binding, Direction},
 };
@@ -30,11 +33,13 @@ pub struct PendingJob {
     state: JobState,
 }
 
+pub type PushOutcome = StdioOutcome<StdioError>;
+
 #[must_use]
-pub struct PushOutcome {
+pub struct StdioOutcome<E> {
     /// Keep the request locked until the SSH child exits, even on transfer failure.
     pub pending: PendingJob,
-    pub transfer: Result<(), StdioError>,
+    pub transfer: Result<(), E>,
 }
 
 enum JobState {
@@ -258,7 +263,35 @@ impl PendingJob {
             .save_plan(binding, source.canonical())?
             .record_start()?;
         let transfer = source.serve_push_over_stdio(attempt, 2, 3, 4, input, output);
-        Ok(PushOutcome { pending, transfer })
+        Ok(StdioOutcome { pending, transfer })
+    }
+
+    /// Supply the authenticated binding and parent after reading manifest 2
+    /// with the attempt from request 1. The sender must expect completion 3.
+    /// Query a started job before requesting another manifest.
+    pub fn pull_over_stdio(
+        self,
+        binding: Binding<'_>,
+        attempt: Attempt,
+        parent: File,
+        canonical: &[u8],
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<StdioOutcome<ReceiveNewError>> {
+        if binding.direction != Direction::Pull || attempt.job != self.job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pending = self.save_plan(&binding, canonical)?.record_start()?;
+        let transfer = receive_new_over_stdio(
+            parent,
+            binding,
+            canonical,
+            attempt.nonce,
+            ReceiveControl::Pull { completion: 3 },
+            input,
+            output,
+        );
+        Ok(StdioOutcome { pending, transfer })
     }
 
     pub fn job(&self) -> u128 {
