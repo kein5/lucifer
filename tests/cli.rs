@@ -2,6 +2,11 @@ use std::{ffi::OsStr, fmt::Debug, process::Command};
 
 fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
     let output = Command::new(env!("CARGO_BIN_EXE_xfer"))
+        .env(
+            "PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+        )
+        .env("XFER", env!("CARGO_BIN_EXE_xfer"))
         .args(args)
         .output()
         .unwrap();
@@ -10,6 +15,7 @@ fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
     let message = String::from_utf8(output.stderr).unwrap();
     let prefix = match code {
         2 => "xfer: unpublished: usage:",
+        4 => "xfer: unpublished: SSH",
         8 => "xfer: unpublished: file transfer is unavailable",
         _ => panic!("missing diagnostic expectation for exit {code}"),
     };
@@ -294,4 +300,12 @@ fn remote_paths_reject_reserved_device_components() {
         check(&["push", "local", remote], 8);
         check(&["pull", remote, "local"], 8);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_failures_are_distinct_from_an_unsupported_transfer() {
+    check(&["push", "local", "missing:secret"], 4);
+    check(&["pull", "noisy:secret", "local"], 4);
+    check(&["pull", "lab:secret $(echo file)", "local"], 8);
 }
