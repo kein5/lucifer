@@ -115,3 +115,85 @@ fn interrupted_first_write_leaves_the_request_retryable() {
     assert_eq!(PendingJob::open(&dir, request).unwrap().job(), id);
     fs::remove_dir_all(path).unwrap();
 }
+
+fn plan(job: u128) -> (lucifer_xfer::recovery::reconcile::Binding<'static>, Vec<u8>) {
+    use lucifer_xfer::{
+        layout::Layout,
+        manifest::{self, Manifest},
+        recovery::reconcile::{Binding, Direction},
+    };
+    let canonical = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+    let binding = Binding {
+        job,
+        initiator: b"alice",
+        agent: b"server",
+        direction: Direction::Push,
+        source: b"source",
+        parent: b"private",
+        final_name: "result",
+        manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+        expected: Some([7; 32]),
+        no_replace: true,
+    };
+    (binding, canonical)
+}
+
+#[test]
+fn only_a_complete_plan_for_the_pending_job_can_follow_the_request() {
+    use lucifer_xfer::recovery::journal::header;
+    let path = std::env::temp_dir().join(format!("xfer-plan-tail-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0source\0server:result";
+    let job = PendingJob::open(&dir, request).unwrap().job();
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let prefix = fs::read(&record).unwrap();
+    let (mut binding, canonical) = plan(job);
+    let valid = header::encode(&binding, &canonical).unwrap();
+    fs::write(&record, [&prefix[..], &valid].concat()).unwrap();
+    assert_eq!(PendingJob::open(&dir, request).unwrap().job(), job);
+    binding.job ^= 1;
+    let other = header::encode(&binding, &canonical).unwrap();
+    let mut damaged = valid.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let trailing = [&valid[..], &[0]].concat();
+    for tail in [&other[..], &damaged, &valid[..valid.len() - 1], &trailing] {
+        let bytes = [&prefix[..], tail].concat();
+        fs::write(&record, &bytes).unwrap();
+        assert!(
+            matches!(PendingJob::open(&dir, request), Err(e) if e.kind()==ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn retries_keep_the_original_binding_and_manifest() {
+    let path = std::env::temp_dir().join(format!("xfer-plan-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0source\0server:result";
+    let open = || PendingJob::open(&dir, request).unwrap();
+    let first = open();
+    let (mut binding, canonical) = plan(first.job());
+    assert!(first.plan().unwrap().is_none());
+    binding.job ^= 1;
+    assert!(
+        matches!(first.save_plan(&binding, &canonical), Err(e) if e.kind()==ErrorKind::InvalidInput)
+    );
+    binding.job ^= 1;
+    drop(open().save_plan(&binding, &canonical).unwrap());
+    let retry = open().save_plan(&binding, &canonical).unwrap();
+    binding.agent = b"other";
+    assert!(
+        matches!(retry.save_plan(&binding, &canonical), Err(e) if e.kind()==ErrorKind::AlreadyExists)
+    );
+    binding.agent = b"server";
+    let reopened = open();
+    let saved = reopened.plan().unwrap().unwrap();
+    assert!(saved.binding == binding);
+    assert_eq!(saved.manifest.id(), binding.manifest_id);
+    assert_eq!(saved.manifest.chunk_digest(0), Some(&[7; 32]));
+    fs::remove_dir_all(path).unwrap();
+}
