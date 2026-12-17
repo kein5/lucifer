@@ -28,6 +28,63 @@ fn pending_request_keeps_its_id_and_excludes_only_its_own_retries() {
 }
 
 #[test]
+fn index_directory_is_private_and_reused_by_a_retried_request() {
+    use lucifer_xfer::initiator::open_index_directory;
+    let home = std::env::temp_dir().join(format!("xfer-home-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o755).create(&home).unwrap();
+    let request = b"push\0source\0server:result";
+    let id = PendingJob::open(&open_index_directory(&home).unwrap(), request)
+        .unwrap()
+        .job();
+    assert_eq!(
+        fs::metadata(home.join(".xfer")).unwrap().mode() & 0o777,
+        0o700
+    );
+    let retry = open_index_directory(&home).unwrap();
+    assert_eq!(PendingJob::open(&retry, request).unwrap().job(), id);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn index_directory_refuses_symlinked_or_exposed_locations() {
+    use lucifer_xfer::initiator::open_index_directory;
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+    };
+    let root = std::env::temp_dir().join(format!("xfer-homes-{}", std::process::id()));
+    let home = root.join("home");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let index = home.join(".xfer");
+    let refused = |path: &Path| open_index_directory(path).unwrap_err();
+    assert_eq!(refused(Path::new("home")).kind(), ErrorKind::InvalidInput);
+    let link = root.join("link");
+    symlink(&home, &link).unwrap();
+    assert_eq!(refused(&link).raw_os_error(), Some(libc::ENOTDIR));
+    assert!(open_index_directory(&link.join("")).is_err());
+    for exposed in [0o775, 0o757] {
+        fs::set_permissions(&home, fs::Permissions::from_mode(exposed)).unwrap();
+        assert_eq!(refused(&home).kind(), ErrorKind::PermissionDenied);
+    }
+    assert!(fs::symlink_metadata(&index).is_err());
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    let elsewhere = root.join("elsewhere");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&elsewhere)
+        .unwrap();
+    symlink(&elsewhere, &index).unwrap();
+    assert_eq!(refused(&home).raw_os_error(), Some(libc::ELOOP));
+    fs::remove_file(&index).unwrap();
+    fs::create_dir(&index).unwrap();
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(refused(&home).kind(), ErrorKind::PermissionDenied);
+    assert_eq!(fs::metadata(&index).unwrap().mode() & 0o777, 0o750);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn damaged_index_cannot_silently_replace_a_pending_job() {
     let path = std::env::temp_dir().join(format!("xfer-damaged-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
