@@ -43,5 +43,21 @@ fn remote(value: &OsStr) -> bool {
         && !name.contains([':', '*', '?'])
         && name
             .split(['/', '\\'])
-            .all(|part| !matches!(part, "" | "." | ".."))
+            .all(|part| !matches!(part, "" | "." | "..") && !reserved_device(part))
+}
+
+fn reserved_device(part: &str) -> bool {
+    let stem = part.split_once('.').map_or(part, |(stem, _)| stem);
+    let Some((prefix, suffix)) = stem.trim_end_matches(' ').split_at_checked(3) else {
+        return false;
+    };
+    match suffix {
+        "" => ["CON", "PRN", "AUX", "NUL"]
+            .iter()
+            .any(|name| prefix.eq_ignore_ascii_case(name)),
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => {
+            prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+        }
+        _ => false,
+    }
 }

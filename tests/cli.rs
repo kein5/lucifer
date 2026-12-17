@@ -266,3 +266,32 @@ fn remote_names_reject_wildcards() {
         check(&["pull", remote, "local"], 2);
     }
 }
+
+#[test]
+fn remote_paths_reject_reserved_device_components() {
+    for remote in [
+        "lab:CON",
+        "lab:dir/nul.secret.txt",
+        r"lab:PrN\secret",
+        "lab:aux .txt",
+        "lab:com1/secret",
+        "lab:LPT9",
+        "lab:Com¹.txt",
+        "lab:lpt³/secret",
+        "lab:a月/CON",
+    ] {
+        check(&["push", "local", remote], 2);
+        check(&["pull", remote, "local"], 2);
+    }
+    for remote in [
+        "lab:console",
+        "lab:a月",
+        "lab:.nul",
+        "lab:com10",
+        "lab:lpt0",
+        "CON:file",
+    ] {
+        check(&["push", "local", remote], 8);
+        check(&["pull", remote, "local"], 8);
+    }
+}
