@@ -302,12 +302,14 @@ mod tests {
             assert!(sender.serve(bad).is_err());
             assert_eq!(source.position(), data.len() as u64);
         }
-        let mut source = Cursor::new(&data);
-        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
-        assert_eq!(sender.serve(request(1, 1)).unwrap(), &[9]);
-        assert_eq!(
-            sender.serve(request(1 << 16, 0)).unwrap(),
-            &data[..CHUNK_SIZE as usize]
-        );
+        for number in [1 << 16, 1 << 32] {
+            let mut source = Cursor::new(&data);
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            assert_eq!(sender.serve(request(1, 1)).unwrap(), &[9]);
+            assert_eq!(
+                sender.serve(request(number, 0)).unwrap(),
+                &data[..CHUNK_SIZE as usize]
+            );
+        }
     }
 }
