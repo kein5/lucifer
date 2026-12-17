@@ -4,8 +4,8 @@
 behavior. The repository currently contains a development scaffold. Section 8
 records the decisions that supersede the XFER proposal and Phase 0 hold.
 
-See the [single-file API inventory](multifile.md) for the limits that
-apply to each file in a proposed batch.
+The [single-file API inventory at `7012ba4`](multifile.md) lists the
+per-file limits relevant to batch transfers.
 
 ## 1. One file and one owner of publication
 

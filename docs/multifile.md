@@ -11,7 +11,8 @@ A valid invocation exits with 8 before opening a file. Invalid usage,
 including `--batch`, `--dry-run` and `agent --stdio`, exits with 2.
 For example, the parser rejects `lab:../a` but accepts `lab:CON`.
 It cannot tell whether two names refer to the same file or check
-whether the parent directories are safe. No command connects the following steps over SSH or QUIC.
+whether the parent directories are safe. No command connects the following
+steps over SSH or QUIC.
 
 ## What one job can prove
 
@@ -22,7 +23,8 @@ whether the parent directories are safe. No command connects the following steps
 | Publish | [`Coordinator::commit`](../src/recovery/checkpoint/publication.rs) verifies the stage, syncs intent, requests a no-replace rename, syncs publication and records a receipt. | Supply a locked store. Keep each file's outcome separate from its failure cause. |
 | Resume before publication | [`recover`](../src/recovery.rs) checks the binding and rehashes recorded ranges. | Establish that the stage belongs to the job, replay the journal and persist corrections before reuse. |
 
-On Linux, [`LinuxStore::recover`](../src/recovery/checkpoint/publication/linux.rs)
+On Linux,
+[`LinuxStore::recover`](../src/recovery/checkpoint/publication/linux.rs)
 reopens the stage under the destination lock and syncs the corrected
 generation. The caller supplies the journal loader.
 
