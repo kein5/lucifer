@@ -167,16 +167,20 @@ mod tests {
         let bytes = plan(&mut input, layout, Some(hash.as_bytes())).unwrap();
         assert!(Manifest::parse(&bytes, Some(hash.as_bytes())).is_ok());
 
-        struct Failure(io::ErrorKind);
+        struct Failure(Option<io::ErrorKind>);
         impl Read for Failure {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(self.0.into())
+                match self.0.take() {
+                    Some(kind) => Err(kind.into()),
+                    None => Ok(0),
+                }
             }
         }
         let empty = Layout::new(0).unwrap();
         for kind in [
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::WouldBlock,
         ] {
             // Fail before the first byte, mid-chunk, or during the EOF probe.
             for (layout, prefix) in [
@@ -185,7 +189,7 @@ mod tests {
                 (layout, b"a"),
                 (layout, b"abc"),
             ] {
-                let mut input = prefix.chain(Failure(kind));
+                let mut input = prefix.chain(Failure(Some(kind)));
                 let result = plan(&mut input, layout, None);
                 assert!(
                     matches!(result, Err(Error::Io(e)) if e.kind() == kind),
