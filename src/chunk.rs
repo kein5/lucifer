@@ -234,7 +234,8 @@ mod tests {
         type Check = fn(&Result<(), Error>) -> bool;
         let eof: Check =
             |r| matches!(r, Err(Error::Transport(e)) if e.kind() == ErrorKind::UnexpectedEof);
-        let cases: [(Vec<u8>, Check); 7] = [
+        let cases: [(Vec<u8>, Check); 8] = [
+            (Vec::new(), eof),
             (frames(&[], Some((REQUEST.attempt, 0))), Result::is_ok),
             (normal.clone(), Result::is_ok),
             (frames(&[REQUEST], Some((REQUEST.attempt, 0))), |r| {
@@ -297,6 +298,14 @@ mod tests {
             assert!(output.is_empty());
             assert!(matches!(sender.serve(REQUEST), Err(Error::Inactive)));
         }
+
+        let mut sender = Sender::new(&mut source, &manifest, REQUEST.attempt);
+        let end = frames(&[], Some((REQUEST.attempt, 0)));
+        assert!(matches!(
+            serve(&end[..], io::sink(), &mut sender),
+            Err(Error::Transport(e)) if e.kind() == ErrorKind::InvalidData
+        ));
+        assert!(matches!(sender.serve(REQUEST), Err(Error::Inactive)));
 
         for input in [&frame[..47], &frame[..]] {
             let mut sender = Sender::new(&mut source, &manifest, REQUEST.attempt);
