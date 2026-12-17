@@ -120,6 +120,10 @@ impl PendingJob {
         alias: &str,
         remote: &str,
     ) -> io::Result<Self> {
+        let name = local.as_os_str().as_bytes().rsplit(|&b| b == b'/').next();
+        if matches!(name, Some(b"" | b"." | b"..")) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let local = path::absolute(local)?;
         let mut request = b"LRQ1".to_vec();
         request.push(match direction {

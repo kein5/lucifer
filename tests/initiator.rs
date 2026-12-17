@@ -366,6 +366,16 @@ fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
     assert_eq!(attempt.job, job);
     drop(first);
 
+    for suffix in [".", "", ".."] {
+        let directory = local.join(suffix);
+        let result = PendingJob::open_copy(&dir, Push, &directory, "lab", "file");
+        assert!(
+            matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput),
+            "directory operand {directory:?} for job {job} returned {:?}",
+            result.map(|job| job.job())
+        );
+    }
+
     let absolute = std::env::current_dir()
         .unwrap()
         .join(local.file_name().unwrap());
