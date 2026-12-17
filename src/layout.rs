@@ -65,6 +65,7 @@ mod tests {
             }
             assert_eq!(offset, size);
             assert_eq!(layout.range(count), None);
+            assert_eq!(layout.range(1 << 31), None);
             assert_eq!(layout.range(u32::MAX), None);
         }
     }
