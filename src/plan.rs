@@ -239,4 +239,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn reject_eof_within_the_second_chunk() {
+        let data = vec![0; CHUNK_SIZE as usize + 1];
+        let layout = Layout::new(u64::from(CHUNK_SIZE) + 2).unwrap();
+        assert!(matches!(
+            plan(&mut data.as_slice(), layout, None),
+            Err(Error::SourceChanged)
+        ));
+    }
 }
