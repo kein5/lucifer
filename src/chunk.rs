@@ -52,14 +52,16 @@ pub fn serve<R: Read + Seek>(
     mut output: impl Write,
     sender: &mut Sender<'_, R>,
 ) -> Result<(), Error> {
-    let request = read_request(input).map_err(Error::Io)?;
+    let request = read_request(input).map_err(|e| sender.transport_error(e))?;
     let bytes = sender.serve(request)?;
-    output.write_all(&header(request)).map_err(Error::Io)?;
-    output
-        .write_all(&(bytes.len() as u32).to_be_bytes())
-        .map_err(Error::Io)?;
-    output.write_all(bytes).map_err(Error::Io)?;
-    output.flush().map_err(Error::Io)
+    write_reply(&mut output, request, bytes).map_err(|e| sender.transport_error(e))
+}
+
+fn write_reply(output: &mut impl Write, request: Request, bytes: &[u8]) -> io::Result<()> {
+    output.write_all(&header(request))?;
+    output.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    output.write_all(bytes)?;
+    output.flush()
 }
 
 pub fn read_reply(mut input: impl Read, expected: Request, layout: Layout) -> io::Result<Vec<u8>> {
@@ -112,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_or_stale_request_emits_no_data() {
+    fn failed_chunk_exchange_closes_the_sender() {
         use crate::{manifest::Manifest, plan::plan};
         use std::io::Cursor;
 
@@ -128,11 +130,24 @@ mod tests {
             let mut output = Vec::new();
             let error = serve(&bad[..], &mut output, &mut sender).unwrap_err();
             if field == 3 {
-                assert!(matches!(error, Error::Io(e) if e.kind() == ErrorKind::InvalidData));
+                assert!(matches!(error, Error::Transport(e) if e.kind() == ErrorKind::InvalidData));
             } else {
                 assert!(matches!(error, Error::WrongAttempt));
             }
             assert!(output.is_empty());
+            assert!(matches!(sender.serve(REQUEST), Err(Error::Inactive)));
+        }
+
+        for input in [&frame[..47], &frame[..]] {
+            let mut sender = Sender::new(&mut source, &manifest, REQUEST.attempt);
+            let error = serve(input, &mut [0u8; 1][..], &mut sender).unwrap_err();
+            let kind = if input.len() == 47 {
+                ErrorKind::UnexpectedEof
+            } else {
+                ErrorKind::WriteZero
+            };
+            assert!(matches!(error, Error::Transport(e) if e.kind() == kind));
+            assert!(matches!(sender.serve(REQUEST), Err(Error::Inactive)));
         }
     }
 }

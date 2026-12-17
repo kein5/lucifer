@@ -14,6 +14,7 @@ pub enum Error {
     Duplicate,
     SourceChanged,
     Io(io::Error),
+    Transport(io::Error),
 }
 
 /// One authenticated attempt on the authorized handle retained after planning.
@@ -36,6 +37,11 @@ impl<'a, R: Read + Seek> Sender<'a, R> {
             served: vec![0; manifest.layout().count().div_ceil(8) as usize],
             buffer: Vec::new(),
         }
+    }
+
+    pub(crate) fn transport_error(&mut self, error: io::Error) -> Error {
+        self.last_number = None;
+        Error::Transport(error)
     }
 
     /// Accept requests in control-channel order. Chunk indices may arrive in
