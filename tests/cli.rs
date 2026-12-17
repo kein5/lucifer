@@ -22,6 +22,15 @@ fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
 
 #[cfg(unix)]
 #[test]
+fn invalid_utf8_command_is_rejected_without_echoing_arguments() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let command = OsStr::from_bytes(b"push\xffsecret");
+    check(&[command, OsStr::new("local"), OsStr::new("lab:file")], 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn invalid_utf8_remote_names_are_rejected_without_echoing_arguments() {
     use std::os::unix::ffi::OsStrExt;
 
