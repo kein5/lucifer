@@ -311,6 +311,26 @@ mod tests {
     }
 
     #[test]
+    fn reject_a_mismatch_in_any_chunk_digest_byte() {
+        let data = b"abc";
+        let digest = *blake3::hash(data).as_bytes();
+        let layout = Layout::new(data.len() as u64).unwrap();
+        for index in 0..digest.len() {
+            let mut changed = digest;
+            changed[index] ^= 1;
+            let bytes = crate::manifest::encode(layout, &digest, &[changed]).unwrap();
+            let manifest = Manifest::parse(&bytes, None).unwrap();
+            let mut source = Cursor::new(data);
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+
+            assert!(
+                matches!(sender.serve(request(1, 0)), Err(Error::SourceChanged)),
+                "byte {index}"
+            );
+        }
+    }
+
+    #[test]
     fn serving_a_full_chunk_stops_before_the_changed_tail() {
         let split = CHUNK_SIZE as usize;
         let mut data = vec![3; split + 1];
