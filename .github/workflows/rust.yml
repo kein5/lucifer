@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A pull request keeps only its newest run. A branch keeps the run in progress and the newest
+# one waiting, so merges cannot queue a run for every commit they land.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     strategy:
