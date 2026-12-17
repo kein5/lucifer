@@ -1,14 +1,13 @@
 use std::{env, ffi::OsStr, process::ExitCode};
 
 fn main() -> ExitCode {
-    // Command, two operands, --dry-run, --transport VALUE and --hash VALUE.
-    const MAX_ARGS: usize = 8;
-    // Keep one excess argument so a valid prefix cannot hide trailing input.
-    let args: Vec<_> = env::args_os().skip(1).take(MAX_ARGS + 1).collect();
-    if let [command, source, destination] = args.as_slice() {
+    let mut args = env::args_os().skip(1);
+    if let (Some(command), Some(source), Some(destination), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    {
         let valid = match command.to_str() {
-            Some("push") => local(source) && remote(destination),
-            Some("pull") => remote(source) && local(destination),
+            Some("push") => local(&source) && remote(&destination),
+            Some("pull") => remote(&source) && local(&destination),
             _ => false,
         };
         if valid {

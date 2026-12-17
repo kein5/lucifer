@@ -138,6 +138,7 @@ fn trailing_arguments_are_not_silently_discarded() {
         2,
     );
     for mut args in [vec!["push", "a", "lab:b"], vec!["pull", "lab:b", "a"]] {
+        check(&[args[0], args[1], args[2], ""], 2);
         args.extend(["secret"; 128]);
         check(&args, 2);
     }
