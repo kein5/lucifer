@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod confirmation;
 pub mod publication;
 
 use super::{Bitmap, readback};
