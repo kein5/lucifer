@@ -82,7 +82,7 @@ impl<'a> RootedSource<'a> {
         }
         let manifest = self.manifest()?;
         crate::manifest::wire::write(output, attempt, manifest_number, &manifest)
-            .map_err(|e| StdioError::Source(Error::Io(e)))?;
+            .map_err(|e| StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))?;
         let digest = *manifest.file_digest();
         self.serve_chunks(attempt, completion_number, digest, input, output)
     }
@@ -274,12 +274,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_pull_manifest_flush_stops_before_reading_requests() -> io::Result<()> {
+        let root = File::open(".")?;
+        let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
+        let mut input = &b"unread"[..];
+        let mut output = io::BufWriter::new(&mut [][..]);
+        let result = source.serve_pull_over_stdio(
+            Attempt { job: 1, nonce: 2 },
+            2,
+            3,
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(input, b"unread");
+        assert!(matches!(
+            result,
+            Err(StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))
+                if e.kind() == io::ErrorKind::WriteZero
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn pull_rejects_reused_control_numbers_before_sending_the_manifest() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("lucifer-pull-{}", std::process::id()));
-        fs::create_dir(&dir)?;
-        fs::write(dir.join("data"), b"abc")?;
-        let root = File::open(&dir)?;
-        let source = RootedSource::plan(&root, "data", None).unwrap();
+        let root = File::open(".")?;
+        let source = RootedSource::plan(&root, "Cargo.toml", None).unwrap();
         let mut output = Vec::new();
         let result = source.serve_pull_over_stdio(
             Attempt { job: 1, nonce: 2 },
@@ -288,7 +307,6 @@ mod tests {
             &mut io::empty(),
             &mut output,
         );
-        fs::remove_dir_all(dir)?;
         assert!(matches!(
             result,
             Err(StdioError::Source(Error::Io(e))) if e.kind() == io::ErrorKind::InvalidInput

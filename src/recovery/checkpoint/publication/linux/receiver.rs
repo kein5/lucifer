@@ -117,7 +117,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
 mod tests {
     use super::super::tests::{Log, create_fixture, fixture_binding};
     use super::*;
-    use crate::{layout::Layout, plan::plan};
+    use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
 
     #[test]
@@ -153,6 +153,11 @@ mod tests {
 
     #[test]
     fn stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt() -> io::Result<()> {
+        check_stdio_completion(Direction::Push)?;
+        check_stdio_completion(Direction::Pull)
+    }
+
+    fn check_stdio_completion(direction: Direction) -> io::Result<()> {
         use super::super::Attempt;
         use crate::sender::linux::rooted::RootedSource;
         use std::os::unix::net::UnixStream;
@@ -168,17 +173,30 @@ mod tests {
             let timeout = Some(std::time::Duration::from_secs(10));
             sender.set_read_timeout(timeout)?;
             peer.set_read_timeout(timeout)?;
-            scope.spawn(move || {
-                let mut output = io::BufWriter::new(&sender);
-                source
-                    .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
-                    .unwrap();
-            });
-            let canonical = crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap();
+            let canonical = match direction {
+                Direction::Push => {
+                    let bytes = source.canonical().to_vec();
+                    scope.spawn(move || {
+                        source
+                            .transfer_over_stdio(attempt, 3, &mut &sender, &mut &sender)
+                            .unwrap();
+                    });
+                    bytes
+                }
+                Direction::Pull => {
+                    scope.spawn(move || {
+                        let mut output = io::BufWriter::new(&sender);
+                        source
+                            .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
+                            .unwrap();
+                    });
+                    crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap()
+                }
+            };
             let manifest = Manifest::parse(&canonical, None).unwrap();
             let request = Binding {
                 job: attempt.job,
-                direction: crate::recovery::reconcile::Direction::Pull,
+                direction,
                 ..fixture_binding(&manifest)
             };
             receive_new_over_stdio(
