@@ -3,14 +3,62 @@ mod replay;
 pub use disk::DiskJournal;
 pub use replay::{Publication, ReceiverReplay, replay};
 
-use super::{Binding, File, Manifest, StageIdentity, stage};
-use crate::recovery::{checkpoint::publication::PARTIAL_PREFIX, journal::header};
+use super::{Binding, File, LinuxStore, Manifest, StageIdentity, stage};
+use crate::recovery::{
+    checkpoint::{
+        batch::ReceiveError,
+        publication::{PARTIAL_PREFIX, StdioError},
+    },
+    journal::{self, header},
+};
 use std::io;
 
 const MAGIC: &[u8; 4] = b"LST1";
 const NAME: usize = PARTIAL_PREFIX.len() + 32;
 const BODY: usize = MAGIC.len() + NAME + 8 + 8;
 pub const STAGE_BYTES: usize = BODY + 32;
+
+#[derive(Debug)]
+pub enum ReceiveNewError {
+    Manifest(crate::manifest::Error),
+    Create(io::Error),
+    Receive(ReceiveError),
+    Commit(StdioError),
+}
+
+/// Receive a fresh job after the initiator has synced its start record
+/// and authorized this attempt. Supply the authenticated binding and parent.
+pub fn receive_new_over_stdio(
+    parent: File,
+    request: Binding<'_>,
+    canonical: &[u8],
+    nonce: u128,
+    number: u64,
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+) -> Result<(), ReceiveNewError> {
+    let manifest =
+        Manifest::parse(canonical, request.expected.as_ref()).map_err(ReceiveNewError::Manifest)?;
+    let header = header::encoded_len(&request, canonical.len()).map_err(ReceiveNewError::Create)?;
+    let checkpoints = manifest.layout().count() as usize * journal::RECORD;
+    const INTENT: usize = 4 + 32 + 32;
+    const RECEIPT: usize = 4 + 32;
+    let metadata = header + STAGE_BYTES + checkpoints + INTENT + RECEIPT;
+    let receiver = LinuxStore::create(
+        parent,
+        &request,
+        &manifest,
+        nonce,
+        metadata as u64,
+        |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
+    )
+    .map_err(ReceiveNewError::Create)?;
+    receiver
+        .receive_all(&manifest, &mut *input, &mut *output)
+        .map_err(ReceiveNewError::Receive)?
+        .commit_over_stdio(&manifest, request.expected.as_ref(), number, input, output)
+        .map_err(ReceiveNewError::Commit)
+}
 
 pub struct ReceiverHeader<'a> {
     pub binding: Binding<'a>,
@@ -69,13 +117,44 @@ pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
 mod tests {
     use super::super::tests::{Log, create_fixture, fixture_binding};
     use super::*;
-    use crate::{layout::Layout, plan::plan, recovery::journal};
+    use crate::{layout::Layout, plan::plan};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
 
     #[test]
+    fn oversized_binding_leaves_the_destination_directory_empty() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-oversize-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let source = vec![b'x'; header::MAX_HEADER];
+        let request = Binding {
+            source: &source,
+            ..fixture_binding(&manifest)
+        };
+        let mut output = Vec::new();
+        let result = receive_new_over_stdio(
+            File::open(&dir)?,
+            request,
+            &canonical,
+            91,
+            1,
+            &mut io::empty(),
+            &mut output,
+        );
+        let empty = fs::read_dir(&dir)?.next().is_none();
+        fs::remove_dir_all(dir)?;
+        assert!(
+            matches!(result, Err(ReceiveNewError::Create(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert!(empty);
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt() -> io::Result<()> {
-        use super::super::{Attempt, Coordinator, LinuxStore};
-        use crate::{recovery::Bitmap, sender::linux::rooted::RootedSource};
+        use super::super::Attempt;
+        use crate::sender::linux::rooted::RootedSource;
         use std::os::unix::net::UnixStream;
 
         let dir = std::env::temp_dir().join(format!("lucifer-disk-stdio-{}", std::process::id()));
@@ -90,16 +169,6 @@ mod tests {
             job: request.job,
             nonce: 91,
         };
-        let store = LinuxStore::create_checked(
-            parent.try_clone()?,
-            &request,
-            &manifest,
-            4096,
-            |_, _| Ok(()),
-            |file, name, stage| DiskJournal::initialize(file, name, stage, request, &canonical),
-        )?;
-        let map = Bitmap::new(manifest.layout().count(), request.job, request.manifest_id);
-        let receiver = Coordinator::new(store, map, 0, attempt.nonce);
         std::thread::scope(|scope| -> io::Result<()> {
             let (sender, peer) = UnixStream::pair()?;
             let timeout = Some(std::time::Duration::from_secs(10));
@@ -110,13 +179,16 @@ mod tests {
                     .transfer_over_stdio(attempt, 1, &mut &sender, &mut &sender)
                     .unwrap();
             });
-            let mut input = &peer;
-            let mut output = &peer;
-            receiver
-                .receive_all(&manifest, &mut input, &mut output)
-                .unwrap()
-                .commit_over_stdio(&manifest, None, 1, &mut input, &mut output)
-                .unwrap();
+            receive_new_over_stdio(
+                parent.try_clone()?,
+                request,
+                &canonical,
+                attempt.nonce,
+                1,
+                &mut &peer,
+                &mut &peer,
+            )
+            .unwrap();
             Ok(())
         })?;
         let destination = dir.join(request.final_name);
