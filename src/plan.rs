@@ -92,6 +92,16 @@ mod tests {
     }
 
     #[test]
+    fn reject_growth_after_a_full_chunk() {
+        let size = u64::from(CHUNK_SIZE);
+        let mut input = io::repeat(0).take(size + 1);
+        assert!(matches!(
+            plan(&mut input, Layout::new(size).unwrap(), None),
+            Err(Error::SourceChanged)
+        ));
+    }
+
+    #[test]
     fn raw_file_and_independent_chunks_match_at_boundaries() {
         let chunk = CHUNK_SIZE as usize;
         let mut data = vec![7; 2 * chunk + 1];
