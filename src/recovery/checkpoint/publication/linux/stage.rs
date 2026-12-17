@@ -131,11 +131,7 @@ impl<J: Journal> LinuxStore<J> {
         let entry = super::journal_name(request.job)?;
         // Avoid an orphan stage on ordinary retries. Exclusive creation below
         // still handles a concurrent claim under another destination lock.
-        match crate::linux::lookup(&namespace, &entry, libc::O_PATH | libc::O_NOFOLLOW) {
-            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        super::require_absent(&namespace, &entry)?;
         let layout = manifest.layout();
         super::capacity::check(parent.as_raw_fd(), layout, metadata_bytes)?;
         quota(

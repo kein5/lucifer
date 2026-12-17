@@ -78,6 +78,14 @@ fn journal_name(job: u128) -> io::Result<CString> {
     component(&format!("job-{job:032x}"))
 }
 
+fn require_absent(parent: &File, name: &std::ffi::CStr) -> io::Result<()> {
+    match lookup(parent, name, libc::O_PATH | libc::O_NOFOLLOW) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn check_named_private(
     parent: &File,
     name: &std::ffi::CStr,
@@ -132,6 +140,7 @@ impl<J: ReplayJournal> LinuxStore<J> {
                 .map_err(RecoveryError::Binding)?;
             Ok::<_, RecoveryError>(journal)
         })?;
+        require_absent(&store.parent, &store.destination)?;
         // Rewriting missing chunks cannot remove a suffix outside the layout.
         if store.stage.metadata()?.len() > manifest.layout().size() {
             return Err(RecoveryError::Io(io::ErrorKind::InvalidData.into()));
@@ -973,6 +982,70 @@ mod tests {
         assert!(
             matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn occupied_destination_blocks_recovery_before_correction() -> io::Result<()> {
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        for case in ["matching", "dangling", "during-replay"] {
+            let dir =
+                std::env::temp_dir().join(format!("lucifer-resume-{case}-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            drop(synced_fixture(&dir)?);
+            let entry = dir.join(".lucifer/job-00000000000000000000000000000007");
+            let record = fs::read(&entry)?;
+            let log = load_fixture(File::open(&entry)?)?;
+            let partial = dir.join(log.stage_name());
+            let destination = dir.join("final");
+            if case == "matching" {
+                fs::write(&partial, b"partmore")?;
+                fs::write(&destination, b"partmore")?;
+            } else if case == "dangling" {
+                symlink("missing", &destination)?;
+            }
+            let before = fs::read(&partial)?;
+            let mut inode = if case == "during-replay" {
+                None
+            } else {
+                Some(fs::symlink_metadata(&destination)?.ino())
+            };
+            let correction = std::rc::Rc::new(std::cell::OnceCell::new());
+            let result = LinuxStore::recover(File::open(&dir)?, &saved, &manifest, 91, |file| {
+                let mut journal = load_fixture(file)?;
+                if case == "during-replay" {
+                    let mut new_file = File::create_new(&destination)?;
+                    new_file.write_all(b"keep")?;
+                    inode = Some(new_file.metadata()?.ino());
+                }
+                journal.saved = Some(saved);
+                journal.corrected = correction.clone();
+                Ok(journal)
+            });
+            let error = result.err();
+            assert_eq!(fs::read(&entry)?, record);
+            assert_eq!(fs::read(&partial)?, before);
+            assert!(StageIdentity::from(&fs::metadata(&partial)?) == log.stage_identity()?);
+            assert_eq!(fs::symlink_metadata(&destination)?.ino(), inode.unwrap());
+            if case == "matching" {
+                assert_eq!(fs::read(&destination)?, b"partmore");
+            } else if case == "during-replay" {
+                assert_eq!(fs::read(&destination)?, b"keep");
+            } else {
+                assert_eq!(
+                    fs::read_link(&destination)?,
+                    std::path::Path::new("missing")
+                );
+            }
+            fs::remove_dir_all(dir)?;
+            assert!(correction.get().is_none(), "{case}");
+            assert!(
+                matches!(error, Some(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists),
+                "{case}"
+            );
+        }
         Ok(())
     }
 
