@@ -50,6 +50,12 @@ pub enum RecoveryError {
     Io(io::Error),
 }
 
+impl From<io::Error> for RecoveryError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// Under the receiver lock, recheck the unique indices from durable journal
 /// replay against the authenticated manifest and identity-checked stage.
 /// The callback must persist and sync a corrected generation before returning.
