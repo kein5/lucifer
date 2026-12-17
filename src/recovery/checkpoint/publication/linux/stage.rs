@@ -1,5 +1,5 @@
 use super::super::{PARTIAL_PREFIX as PREFIX, is_staging_name};
-use super::{Binding, Journal, LinuxStore, Manifest, component};
+use super::{Binding, Coordinator, Journal, LinuxStore, Manifest, component, recovery};
 use std::{
     fs::File,
     io,
@@ -89,6 +89,7 @@ pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
 
 impl<J: Journal> LinuxStore<J> {
     /// Hold the destination lock from before staging through store drop.
+    /// Start with all chunks missing and the fresh authenticated attempt nonce.
     /// Supply the authenticated request, manifest and estimated additional metadata bytes.
     /// Check free space and the effective user quota where supported. Later writes can still fail.
     /// The initializer receives the exclusive journal file, stage name and
@@ -99,17 +100,21 @@ impl<J: Journal> LinuxStore<J> {
         parent: File,
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
+        attempt_nonce: u128,
         metadata_bytes: u64,
         initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
-    ) -> io::Result<Self> {
-        Self::create_checked(
+    ) -> io::Result<Coordinator<Self>> {
+        let store = Self::create_checked(
             parent,
             request,
             manifest,
             metadata_bytes,
             super::quota::query,
             initialize,
-        )
+        )?;
+        let map =
+            recovery::Bitmap::new(manifest.layout().count(), request.job, request.manifest_id);
+        Ok(Coordinator::new(store, map, 0, attempt_nonce))
     }
 
     pub(super) fn create_checked(
@@ -550,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn public_create_respects_user_quota_policy() {
+    fn public_create_checks_quota_before_the_first_checkpoint() {
         let dir = std::env::temp_dir().join(format!("lucifer-quota-probe-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let parent = File::open(&dir).unwrap();
@@ -561,23 +566,41 @@ mod tests {
                 .unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let request = super::super::tests::fixture_binding(&manifest);
-        let result = LinuxStore::create(parent, &request, &manifest, 4096, |_, name, file| {
-            let mut log = Log::recorded(file)?;
-            log.name = name.to_owned();
-            log.saved = Some(request);
-            Ok(log)
-        });
+        let attempt = crate::recovery::checkpoint::batch::Attempt {
+            job: request.job,
+            nonce: 9,
+        };
+        let result = LinuxStore::create(
+            parent,
+            &request,
+            &manifest,
+            attempt.nonce,
+            4096,
+            |_, name, file| {
+                let mut log = Log::recorded(file)?;
+                log.name = name.to_owned();
+                log.saved = Some(request);
+                Ok(log)
+            },
+        );
         let entries = fs::read_dir(&dir).unwrap().count();
-        fs::remove_dir_all(dir).unwrap();
         match probe {
             Err(e) => {
                 assert_eq!(result.err().unwrap().kind(), e.kind());
                 assert_eq!(entries, 1);
             }
             Ok(()) => {
-                result.unwrap();
+                let mut receiver = result.unwrap();
+                let mut batch = receiver.batch(&manifest).unwrap();
+                let chunk = batch.request(attempt, 0).unwrap();
+                batch.receive(chunk, b"x").unwrap();
+                let ack = batch.finish().unwrap();
+                assert_eq!(ack.generation(), 1);
+                assert!(ack.attempt() == attempt);
+                assert_eq!(ack.indices(), &[0]);
             }
         }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn create_small(
