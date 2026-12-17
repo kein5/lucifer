@@ -192,6 +192,21 @@ mod tests {
     }
 
     #[test]
+    fn lower_request_number_is_stale_after_crossing_u32_max() {
+        let data = vec![3; CHUNK_SIZE as usize + 1];
+        let bytes = fixture(&data);
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let mut source = Cursor::new(&data);
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+
+        assert_eq!(sender.serve(request(1 << 32, 1)).unwrap(), &[3]);
+        assert!(matches!(
+            sender.serve(request(1, 0)),
+            Err(Error::StaleRequest)
+        ));
+    }
+
+    #[test]
     fn reusing_request_number_65536_for_another_chunk_is_stale() {
         let data = vec![3; CHUNK_SIZE as usize + 1];
         let bytes = fixture(&data);
