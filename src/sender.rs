@@ -272,6 +272,21 @@ mod tests {
     }
 
     #[test]
+    fn wrong_attempt_after_a_valid_request_closes_the_sender() {
+        let data = vec![3; CHUNK_SIZE as usize + 1];
+        let bytes = fixture(&data);
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let mut source = Cursor::new(&data);
+        let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+
+        assert_eq!(sender.serve(request(1, 1)).unwrap(), &[3]);
+        let mut other = request(2, 0);
+        other.attempt.nonce += 1;
+        assert!(matches!(sender.serve(other), Err(Error::WrongAttempt)));
+        assert!(matches!(sender.serve(request(3, 0)), Err(Error::Inactive)));
+    }
+
+    #[test]
     fn bad_requests_do_not_seek_or_read() {
         let bytes = fixture(b"abc");
         let manifest = Manifest::parse(&bytes, None).unwrap();
