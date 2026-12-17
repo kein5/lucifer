@@ -56,6 +56,10 @@ fn local(value: &OsStr) -> bool {
 
 fn remote(value: &OsStr) -> Option<(&str, &str)> {
     let (alias, name) = value.to_str()?.split_once(':')?;
+    #[cfg(target_os = "linux")]
+    if name.len() > control::MAX_NAME {
+        return None;
+    }
     (!drive_path(value.as_encoded_bytes())
         && alias.bytes().any(|b| b.is_ascii_alphanumeric())
         && !alias.starts_with('-')
@@ -125,12 +129,14 @@ fn connect(alias: &str, direction: control::Direction, name: &str) -> std::io::R
         .spawn()?;
     let mut input = child.stdout.take().unwrap();
     let output = child.stdin.take().unwrap();
-    let exchange = control::initiate(&mut input, output, direction, name).and_then(|()| {
-        if input.read(&mut [0])? != 0 {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        Ok(())
-    });
+    let exchange =
+        control::initiate(&mut input, output, direction, name).and_then(|()| {
+            match input.read_exact(&mut [0]) {
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
+                Err(error) => Err(error),
+                Ok(()) => Err(ErrorKind::InvalidData.into()),
+            }
+        });
     if exchange.is_err() {
         let _ = child.kill();
     }

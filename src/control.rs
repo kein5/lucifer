@@ -1,5 +1,6 @@
 //! SSH stdio negotiation. Every frame is a u32 BE body length (at most 65536) and a body.
-//! Hello is `XFER`, version, features. The request is 32 random identity bytes, the u64 BE
+//! Hello is `XFER`, one version byte and one feature byte. The request starts with
+//! a fresh 16-byte job ID and 16-byte attempt nonce, followed by the u64 BE
 //! request number, a direction byte and a UTF-8 name. The reply echoes the first 40 bytes
 //! and adds a status byte.
 
@@ -11,6 +12,7 @@ use std::{
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const MAX_FRAME: usize = 65536;
 const IDENTITY: usize = 40;
+pub const MAX_NAME: usize = MAX_FRAME - IDENTITY - 1;
 const REQUEST_NUMBER: u64 = 1;
 const PUSH: u8 = 1;
 const PULL: u8 = 2;

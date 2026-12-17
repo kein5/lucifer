@@ -28,8 +28,9 @@ name appears only after the receiver has verified the whole file.
 **Current build.** On Linux, `push` and `pull` start `xfer agent --stdio`
 over SSH. They exchange a protocol greeting and send the direction and
 remote file name. The agent replies that transfer is unavailable. No file
-data moves. The caller exits with code `8` after this reply or with code
-`4` if the SSH exchange fails. Other platforms still check syntax only.
+data moves. The caller exits with code `8` after this reply or if the agent uses an
+incompatible protocol. SSH exchange failures return `4`. Other platforms
+still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
 
 No release is available. The registry packages named `xfer` and `lucifer`
