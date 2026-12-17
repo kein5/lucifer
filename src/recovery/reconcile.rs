@@ -363,6 +363,12 @@ mod tests {
         let intent = Record::Intent(4, *manifest.file_digest(), &saved);
         for (record, stage, name, expected) in [
             (intent, Some(4), Some(4), Action::Conflict),
+            (
+                Record::Receipt(4, *manifest.file_digest(), &saved),
+                Some(4),
+                Some(4),
+                Action::Conflict,
+            ),
             (intent, None, None, Action::Unknown),
             (intent, Some(5), None, Action::Conflict),
             (intent, None, Some(5), Action::Conflict),
