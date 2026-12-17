@@ -195,16 +195,18 @@ mod tests {
             }
         }
         let empty = Layout::new(0).unwrap();
+        let chunk = vec![0; CHUNK_SIZE as usize];
+        let two_chunks = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
         for kind in [
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::UnexpectedEof,
         ] {
-            // Fail before the first byte, mid-chunk, or during the EOF probe.
             for (layout, prefix) in [
                 (empty, b"".as_slice()),
                 (layout, b""),
                 (layout, b"a"),
                 (layout, b"abc"),
+                (two_chunks, chunk.as_slice()),
             ] {
                 let mut input = prefix.chain(Failure(kind));
                 let result = plan(&mut input, layout, None);
