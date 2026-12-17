@@ -1,3 +1,4 @@
+use lucifer_xfer::recovery::checkpoint::publication::is_staging_name;
 use std::{env, ffi::OsStr, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -42,9 +43,9 @@ fn remote(value: &OsStr) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && !name.contains([':', '*', '?'])
-        && name
-            .split(['/', '\\'])
-            .all(|part| !matches!(part, "" | "." | "..") && !reserved_device(part))
+        && name.split(['/', '\\']).all(|part| {
+            !matches!(part, "" | "." | "..") && !reserved_device(part) && !is_staging_name(part)
+        })
 }
 
 fn reserved_device(part: &str) -> bool {
