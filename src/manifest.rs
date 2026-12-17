@@ -112,6 +112,16 @@ mod tests {
     }
 
     #[test]
+    fn manifest_id_includes_bytes_beyond_64_kib() {
+        let layout = Layout::new(2048 * u64::from(CHUNK_SIZE)).unwrap();
+        let mut bytes = encode(layout, &[7; 32], &vec![[8; 32]; 2048]).unwrap();
+        let id = Manifest::parse(&bytes, None).unwrap().id();
+
+        *bytes.last_mut().unwrap() ^= 1;
+        assert_ne!(Manifest::parse(&bytes, None).unwrap().id(), id);
+    }
+
+    #[test]
     fn id_matches_portable_c_vector() {
         // Portable BLAKE3 C implementation over the domain, NUL and fixture.
         let mut bytes = fixture();
