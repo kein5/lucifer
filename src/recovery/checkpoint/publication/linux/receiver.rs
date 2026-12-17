@@ -183,7 +183,7 @@ mod tests {
     }
 
     fn check_stdio_completion(direction: Direction) -> io::Result<()> {
-        use super::super::Attempt;
+        use crate::initiator::PendingJob;
         use crate::sender::linux::rooted::RootedSource;
         use std::os::unix::net::UnixStream;
 
@@ -197,9 +197,9 @@ mod tests {
             let timeout = Some(std::time::Duration::from_secs(10));
             sender.set_read_timeout(timeout)?;
             peer.set_read_timeout(timeout)?;
-            let attempt = match direction {
+            let (attempt, pull) = match direction {
                 Direction::Push => {
-                    let pending = crate::initiator::PendingJob::open(&parent, b"push")?;
+                    let pending = PendingJob::open(&parent, b"push")?;
                     let attempt = pending.new_attempt()?;
                     let request = Binding {
                         job: attempt.job,
@@ -211,17 +211,18 @@ mod tests {
                             .unwrap();
                         outcome.transfer.unwrap();
                     });
-                    attempt
+                    (attempt, None)
                 }
                 Direction::Pull => {
-                    let attempt = Attempt { job: 7, nonce: 91 };
+                    let pending = PendingJob::open(&parent, b"pull")?;
+                    let attempt = pending.new_attempt()?;
                     scope.spawn(move || {
                         let mut output = io::BufWriter::new(&sender);
                         source
                             .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
                             .unwrap();
                     });
-                    attempt
+                    (attempt, Some(pending))
                 }
             };
             let canonical = crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap();
@@ -231,22 +232,32 @@ mod tests {
                 direction,
                 ..fixture_binding(&manifest)
             };
-            receive_new_over_stdio(
-                parent.try_clone()?,
-                request,
-                &canonical,
-                attempt.nonce,
-                match direction {
-                    Direction::Push => ReceiveControl::Push {
+            if let Some(pending) = pull {
+                let outcome = pending.pull_over_stdio(
+                    request,
+                    attempt,
+                    parent.try_clone()?,
+                    &canonical,
+                    &mut &peer,
+                    &mut &peer,
+                )?;
+                outcome.transfer.unwrap();
+                assert!(outcome.pending.has_started());
+            } else {
+                receive_new_over_stdio(
+                    parent.try_clone()?,
+                    request,
+                    &canonical,
+                    attempt.nonce,
+                    ReceiveControl::Push {
                         start: 3,
                         completion: 4,
                     },
-                    Direction::Pull => ReceiveControl::Pull { completion: 3 },
-                },
-                &mut &peer,
-                &mut &peer,
-            )
-            .unwrap();
+                    &mut &peer,
+                    &mut &peer,
+                )
+                .unwrap();
+            }
             Ok((request, manifest.layout()))
         })?;
         let destination = dir.join(request.final_name);

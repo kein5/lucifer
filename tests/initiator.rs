@@ -477,13 +477,31 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     let dir = File::open(&path).unwrap();
     let open = || PendingJob::open(&dir, b"pull\0server:source\0result");
+    let attempt = open().unwrap().new_attempt().unwrap();
+    let (push, canonical) = plan(attempt.job);
+    let mut output = Vec::new();
+    let mut unrelated = attempt;
+    unrelated.job ^= 1;
+    let binding = lucifer_xfer::recovery::reconcile::Binding {
+        direction: Direction::Pull,
+        ..push
+    };
+    for (request, id) in [(push, attempt), (binding, unrelated)] {
+        let result = open().unwrap().pull_over_stdio(
+            request,
+            id,
+            dir.try_clone().unwrap(),
+            &canonical,
+            &mut std::io::empty(),
+            &mut output,
+        );
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    }
+    drop(open().unwrap().save_plan(&binding, &canonical).unwrap());
     let pending = open().unwrap();
     let attempt = pending.new_attempt().unwrap();
-    let (mut binding, canonical) = plan(attempt.job);
-    binding.direction = Direction::Pull;
     let destination = path.join(binding.final_name);
     fs::write(&destination, b"existing").unwrap();
-    let mut output = Vec::new();
     let outcome = pending
         .pull_over_stdio(
             binding,

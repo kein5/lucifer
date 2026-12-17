@@ -33,6 +33,8 @@ pub struct PendingJob {
     state: JobState,
 }
 
+pub type PushOutcome = StdioOutcome<StdioError>;
+
 #[must_use]
 pub struct StdioOutcome<E> {
     /// Keep the request locked until the SSH child exits, even on transfer failure.
@@ -253,7 +255,7 @@ impl PendingJob {
         source: RootedSource<'_>,
         input: &mut impl Read,
         output: &mut impl Write,
-    ) -> io::Result<StdioOutcome<StdioError>> {
+    ) -> io::Result<PushOutcome> {
         if binding.direction != Direction::Push || attempt.job != self.job {
             return Err(io::ErrorKind::InvalidInput.into());
         }
