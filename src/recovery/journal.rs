@@ -208,6 +208,18 @@ mod tests {
     }
 
     #[test]
+    fn torn_tail_must_match_the_available_checksum_bytes() {
+        let mut record = encode(layout(), 1, &[3]).unwrap();
+        record[RECORD - 2] ^= 1;
+        assert_eq!(
+            replay(layout(), 0, &record[..RECORD - 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn reject_inconsistent_evidence_even_with_valid_checksums() {
         let first = encode(layout(), 1, &[0]).unwrap();
         for (generation, index) in [(1, 1), (3, 1), (2, 0)] {
