@@ -203,9 +203,11 @@ identity, final name, manifest ID, expected hash and no-replace policy. Route
 and fresh attempt nonce are deliberately separate. Reject ID reuse with a
 different binding. A new request cannot adopt a completed file by hash alone.
 
-The current `reconcile` API needs the original binding and canonical
-manifest to check publication without reading the source. A manifest ID
-alone cannot supply these inputs.
+Sync the original `Binding` and canonical `Manifest` in the same index
+with the request and job ID. A manifest ID alone cannot supply the inputs
+to `reconcile` after the source disappears. Before authorizing the receiver
+to begin work, append and sync a start record for that job. Stop on any
+sync failure.
 
 **Staging.** Hold an interprocess lock on parent identity and normalized final
 name. Create a random, exclusive sibling partial file and a private per-job
@@ -315,7 +317,7 @@ commit evidence automatically.
 
 | Linux boundary | Required order, stopping on failure |
 | --- | --- |
-| Initiator | Sync the index and, on creation, its directory before starting work that depends on the peer. |
+| Initiator | Sync the request, job ID, binding and manifest, then the index directory on creation. Sync the start record before allowing receiver work. |
 | Receiver namespace | Sync the private directory and then its parent, including on reopen after interrupted creation. Persist each newly created ancestor name up to a stable parent. |
 | Initial state | Sync the exclusive sibling stage, then its parent. Initialize and sync the bound journal, then sync its containing directory. Verify the locked names before the first progress ACK. |
 | Existing names | For a checkpoint sync data, append and sync its journal delta, recheck identities, then ACK. For repair sync truncation before rehashing and sync the snapshot before planning. Unchanged names need no extra directory sync per append. |
@@ -351,15 +353,21 @@ commit evidence automatically.
 | Intent, stage absent, matching final identity and digest | Finish outstanding sync and receipt work without publishing again. |
 | Rename succeeded but required sync failed | Report published with uncertain durability. Preserve evidence for recovery. |
 | Reply lost | Report unknown until the result query below resolves publication. |
-| Both names present, missing evidence, expired receipt or changed identity | Preserve all files and report conflict or unknown. Never infer success or retry replacement. |
+| No receiver record and proven unstarted job (P-05) | Revalidate the source against the saved plan before starting the same job. |
+| Both names present, insufficient evidence to establish job state, expired receipt or changed identity | Preserve all files and report conflict or unknown. Never infer success or retry replacement. |
 
 **Result query (P-05).** When a repeated request matches a pending entry
 in the local index, query the receiver by saved job ID before reopening or
 rehashing the source. Use authenticated SSH for push and the local receiver
 for pull. Under the destination lock, check the binding
-and follow the recovery table. If only the index entry survives, report
-unknown and preserve it. The entry alone cannot prove the receiver never
-started.
+and follow the recovery table.
+
+If the receiver has no record, check the complete, intact initiator
+history under exclusive access. Retry as an unstarted job only if the
+history proves the initiator never appended a start record. Revalidate
+the source against the saved plan and use the same job ID. If the start
+record exists or the history is inconclusive, preserve the evidence and
+report unknown. A missing receiver record alone proves nothing.
 
 If publication is possible and the original binding or manifest is
 unavailable, preserve the evidence and report unknown. Confirm the
@@ -367,6 +375,13 @@ original job only after checking the receipt against the final file's
 identity and digest, even if the source has moved or changed. Only a
 confirmed unpublished job may proceed to source validation and planning
 for another transfer attempt.
+
+On completion, show the original job ID and file digest. For a full
+reread of the final file, report `final-verification` separately from
+`receipt-confirmation`. Measure bytes read and elapsed time. For push,
+send progress over the authenticated control channel. Use verified bytes
+for progress. Keep requested read sizes only for P-04 diagnostics.
+Short reads can make their sum exceed the file length.
 
 ## 6. Boundaries and dependency review
 
@@ -480,9 +495,18 @@ before installation.
 **OPS-01.** For both push and pull, drop the final reply after the receiver
 syncs the receipt. Move or delete the source and repeat the request.
 Confirm the original job from the receipt and verified final file without
-opening the source or publishing again.
+opening the source or publishing again. Check the displayed job ID and
+digest against the saved plan. Force short reads during a long verification.
+Check the phase, bytes read, elapsed time and push progress notifications.
+Verify that excess requested bytes affect diagnostics only.
 
-Repeat the retry with one change per run.
+Also fail the first connection after the plan sync but before the start
+record. On retry, confirm that the receiver has no record and the index
+proves no start. Expect the unchanged source to transfer under the same
+ID. Repeat with a synced start record and no receiver evidence. Expect
+unknown (4) without opening the source.
+
+Repeat the lost-reply case with one change per run.
 
 - Expire the receipt. Expect unknown (4).
 - Replace the final file with a different identity. Expect conflict (6).
@@ -534,6 +558,6 @@ evidence and consequences here.
 | Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
 | Linux quota (363, 2026-12-16) | Enforce effective-user limits when available. Unsupported queries leave allocation risk. | Blocking unsupported systems prevents staging. Grace periods can expire during a transfer. |
 | Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
-| Result query (P-05, 2026-12-16) | Query before reading the source. A retry can require a full read of the final file. Success confirms the original job even if the source now differs. If the first connection fails and only the index entry remains, the request cannot resume automatically. | Rebuilding the plan first prevents confirmation after source removal. |
+| Result query (P-05, decision 387, 2026-12-18) | Query before reading the source. Storing the plan and syncing a start record costs space and writes but can prove a job never started. Confirming the original job can require a full reread and progress reports. | Rebuilding the plan first prevents confirmation after source removal. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
