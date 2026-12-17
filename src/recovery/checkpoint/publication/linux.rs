@@ -3,11 +3,18 @@ mod namespace;
 mod quota;
 mod stage;
 
-use super::{CheckpointStore, Coordinator, Digest, File, PublicationStore, RenameError, io};
+use super::{
+    CheckpointStore, Completion, Coordinator, Digest, File, PublicationStore, ReconcileError,
+    RenameError, io,
+};
 use crate::{
     linux::lookup,
     manifest::Manifest,
-    recovery::{self, RecoveryError, checkpoint::batch::StageStore, reconcile::Binding},
+    recovery::{
+        self, RecoveryError,
+        checkpoint::batch::{Attempt, StageStore},
+        reconcile::{Action, Binding, Record, reconcile},
+    },
 };
 use std::{
     ffi::CString,
@@ -126,6 +133,38 @@ fn reopen_private(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
     Ok(file)
 }
 
+fn lock_job<T, E: From<io::Error>>(
+    parent: &File,
+    destination: &str,
+    job: u128,
+    load: impl FnOnce(File) -> Result<T, E>,
+) -> Result<(namespace::DestinationLock, CString, JournalEntry, T), E> {
+    let destination = stage::destination_name(destination)?;
+    let namespace = namespace::existing(parent)?;
+    let lock = namespace::lock(&namespace, &destination)?;
+    let name = journal_name(job)?;
+    let file = reopen_private(&namespace, &name)?;
+    let loaded = load(file.try_clone()?)?;
+    check_named_private(&namespace, &name, &file)?;
+    Ok((lock, destination, JournalEntry { name, file }, loaded))
+}
+
+/// Why a retry could not finish a renamed publication.
+#[derive(Debug)]
+pub enum FinishError {
+    Io(io::Error),
+    /// The final file was verified, but publication or receipt sync failed.
+    PublishedUncertain(io::Error),
+    /// The intent and the final file do not prove an unsynced publication.
+    Reconcile(ReconcileError),
+}
+
+impl From<io::Error> for FinishError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 impl<J: ReplayJournal> LinuxStore<J> {
     /// Replay under the destination lock and rehash the reopened stage.
     /// Supply the authenticated request and the validated private parent.
@@ -185,25 +224,69 @@ impl<J: Journal> LinuxStore<J> {
         job: u128,
         load: impl FnOnce(File) -> Result<J, E>,
     ) -> Result<Self, E> {
-        let destination = stage::destination_name(destination)?;
-        let namespace = namespace::existing(&parent)?;
-        let lock = namespace::lock(&namespace, &destination)?;
-        let entry = journal_name(job)?;
-        let file = reopen_private(&namespace, &entry)?;
-        let journal = load(file.try_clone()?)?;
-        check_named_private(&namespace, &entry, &file)?;
+        let (lock, destination, entry, journal) = lock_job(&parent, destination, job, load)?;
         let partial = stage::partial_name(journal.stage_name())?;
         let stage = reopen_private(&parent, &partial)?;
-        Self::from_locked_stage(
+        Self::from_locked_stage(parent, stage, partial, destination, journal, entry, lock)
+            .map_err(E::from)
+    }
+
+    /// Finish a publication whose rename happened but whose receipt was never
+    /// synced. Supply the authenticated request, the validated private parent
+    /// and a fresh authenticated attempt nonce. The loader must authenticate
+    /// the journal without modifying it and return it with the digest from its
+    /// synced intent. It must fail when no intent is durable. A journal that
+    /// already holds a receipt is answered by `Completion::reconcile` instead.
+    /// Never renames or retries. Every error leaves the files in place.
+    pub fn finish_publication(
+        parent: File,
+        request: &Binding<'_>,
+        manifest: &Manifest<'_>,
+        nonce: u128,
+        load: impl FnOnce(File) -> io::Result<(J, Digest)>,
+    ) -> Result<Completion, FinishError> {
+        let (lock, destination, entry, (journal, digest)) =
+            lock_job(&parent, request.final_name, request.job, load)?;
+        let partial = stage::partial_name(journal.stage_name())?;
+        let stage = reopen_private(&parent, &destination)?;
+        let mut store = Self {
             parent,
             stage,
             partial,
             destination,
             journal,
-            JournalEntry { name: entry, file },
+            entry,
             lock,
-        )
-        .map_err(E::from)
+        };
+        store.check_published_files()?;
+        let published = StageIdentity::from(&store.stage.metadata()?);
+        let recorded = store.journal.stage_identity()?;
+        let saved = store.journal.binding();
+        let intent = Record::Intent(recorded, digest, &saved);
+        match reconcile(
+            intent,
+            None,
+            Some((published, &mut store.stage)),
+            manifest,
+            request,
+        ) {
+            Ok(Action::FinishSync) => {}
+            Ok(action) => return Err(FinishError::Reconcile(ReconcileError::Action(action))),
+            Err(e) => return Err(FinishError::Reconcile(ReconcileError::Verification(e))),
+        }
+        store
+            .sync_publication()
+            .map_err(FinishError::PublishedUncertain)?;
+        store
+            .sync_receipt()
+            .map_err(FinishError::PublishedUncertain)?;
+        Ok(Completion {
+            attempt: Attempt {
+                job: request.job,
+                nonce,
+            },
+            digest,
+        })
     }
 
     // Inject independent handles for substitution and publication tests.
@@ -1883,6 +1966,76 @@ mod tests {
             .unwrap();
         store.sync_publication()?;
         Ok(store)
+    }
+
+    #[test]
+    fn finish_publication_rechecks_the_renamed_file_before_replying() -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::Attempt;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-finish-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let store = published_fixture(&dir)?;
+        let partial = dir.join(store.journal.stage_name());
+        let destination = dir.join("final");
+        let inode = fs::metadata(&destination)?.ino();
+        let receipt = dir.join("receipt");
+        let encoded = plan(&mut &b"partmore"[..], Layout::new(8).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let saved = fixture_binding(&manifest);
+        let digest = *manifest.file_digest();
+        let finish = |parent, recorded| {
+            LinuxStore::finish_publication(parent, &saved, &manifest, 91, |file| {
+                let mut log = load_fixture(file)?;
+                log.saved = Some(saved);
+                log.create_on_receipt = Some(receipt.clone());
+                Ok((log, recorded))
+            })
+        };
+        assert!(matches!(
+            finish(File::open(&dir)?, digest),
+            Err(FinishError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(store);
+        assert!(matches!(
+            finish(File::open(&dir)?, [0; 32]),
+            Err(FinishError::Reconcile(ReconcileError::Action(
+                Action::Conflict
+            )))
+        ));
+        let original = dir.join("original");
+        fs::rename(&destination, &original)?;
+        fs::copy(&original, &destination)?;
+        assert!(matches!(
+            finish(File::open(&dir)?, digest),
+            Err(FinishError::Reconcile(ReconcileError::Action(
+                Action::Conflict
+            )))
+        ));
+        fs::remove_file(&destination)?;
+        fs::rename(&original, &destination)?;
+        fs::write(&destination, b"partMore")?;
+        assert!(matches!(
+            finish(File::open(&dir)?, digest),
+            Err(FinishError::Reconcile(ReconcileError::Verification(
+                crate::recovery::readback::Error::Digest
+            )))
+        ));
+        assert!(!receipt.try_exists()?);
+        fs::write(&destination, b"partmore")?;
+        File::create_new(&receipt)?;
+        assert!(matches!(
+            finish(File::open(&dir)?, digest),
+            Err(FinishError::PublishedUncertain(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        fs::remove_file(&receipt)?;
+        let completed = finish(File::open(&dir)?, digest).unwrap();
+        assert!(receipt.try_exists()?);
+        assert_eq!(fs::metadata(&destination)?.ino(), inode);
+        assert!(!partial.try_exists()?);
+        let mut reply = Vec::new();
+        completed.write(&mut reply, 1)?;
+        confirmation::read_completion(&mut &reply[..], Attempt { job: 7, nonce: 91 }, 1, digest)?;
+        fs::remove_dir_all(dir)
     }
 
     #[test]
