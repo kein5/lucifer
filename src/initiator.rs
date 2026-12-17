@@ -240,6 +240,8 @@ impl PendingJob {
     }
 
     /// Supply the authenticated binding and attempt from request 1.
+    /// The peer must use manifest 2, start 3 and completion 4.
+    /// A preparation error releases the lock before any frame is sent.
     /// Check [`Self::has_started`] before planning the source. Query a started job first.
     pub fn push_over_stdio(
         self,

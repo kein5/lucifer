@@ -418,8 +418,29 @@ fn interrupted_push_requires_a_query_before_another_start() {
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
     assert!(output.is_empty());
 
-    let outcome = open()
-        .unwrap()
+    let pull = lucifer_xfer::recovery::reconcile::Binding {
+        direction: lucifer_xfer::recovery::reconcile::Direction::Pull,
+        ..binding
+    };
+    let result = open().unwrap().push_over_stdio(
+        &pull,
+        attempt,
+        source(),
+        &mut std::io::empty(),
+        &mut output,
+    );
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(output.is_empty());
+
+    drop(
+        open()
+            .unwrap()
+            .save_plan(&binding, file.canonical())
+            .unwrap(),
+    );
+    let planned = open().unwrap();
+    let attempt = planned.new_attempt().unwrap();
+    let outcome = planned
         .push_over_stdio(&binding, attempt, file, &mut std::io::empty(), &mut output)
         .unwrap();
     assert!(outcome.transfer.is_err());
