@@ -327,6 +327,16 @@ mod tests {
     fn bad_requests_do_not_seek_or_read() {
         let bytes = fixture(b"abc");
         let manifest = Manifest::parse(&bytes, None).unwrap();
+        let reject = |bad| {
+            let mut source = Cursor::new(b"abc");
+            source.set_position(1);
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            let error = sender.serve(bad).unwrap_err();
+            assert!(matches!(sender.serve(request(2, 0)), Err(Error::Inactive)));
+            assert_eq!(source.position(), 1);
+            error
+        };
+
         for bad in [
             Request {
                 attempt: Attempt { job: 8, nonce: 9 },
@@ -350,16 +360,12 @@ mod tests {
                 },
                 ..request(1, 0)
             },
-            request(0, 0),
-            request(1, 65_536),
-            request(1, u32::MAX),
         ] {
-            let mut source = Cursor::new(b"abc");
-            source.set_position(1);
-            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
-            assert!(sender.serve(bad).is_err());
-            assert!(matches!(sender.serve(request(2, 0)), Err(Error::Inactive)));
-            assert_eq!(source.position(), 1);
+            assert!(matches!(reject(bad), Error::WrongAttempt));
+        }
+        assert!(matches!(reject(request(0, 0)), Error::StaleRequest));
+        for index in [65_536, u32::MAX] {
+            assert!(matches!(reject(request(1, index)), Error::InvalidIndex));
         }
     }
 

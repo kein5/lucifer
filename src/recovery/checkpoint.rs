@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod confirmation;
 pub mod publication;
 
 use super::{Bitmap, readback};
@@ -91,12 +92,26 @@ impl<S: CheckpointStore> Coordinator<S> {
     /// Supply the fresh nonce negotiated over the authenticated control channel
     /// for the recovered job. Each retry creates a new coordinator.
     pub fn new(store: S, map: Bitmap, generation: u64, attempt_nonce: u128) -> Self {
+        let budget = batch::RequestBudget::default();
+        Self::with_request_budget(store, map, generation, attempt_nonce, budget)
+    }
+
+    /// Share eight request slots with every coordinator given a clone of `budget`.
+    /// Supply a fresh authenticated nonce as in [`Self::new`]. Drop a stopped
+    /// coordinator to release slots for replies that will never arrive.
+    pub fn with_request_budget(
+        store: S,
+        map: Bitmap,
+        generation: u64,
+        attempt_nonce: u128,
+        budget: batch::RequestBudget,
+    ) -> Self {
         Self {
             store,
             map,
             generation: Some(generation),
             attempt_nonce,
-            requests: batch::Requests::default(),
+            requests: batch::Requests::new(budget),
         }
     }
 

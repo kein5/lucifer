@@ -1,3 +1,4 @@
+use super::super::{PARTIAL_PREFIX as PREFIX, is_staging_name};
 use super::{Binding, Journal, LinuxStore, Manifest, component};
 use std::{
     fs::File,
@@ -7,8 +8,6 @@ use std::{
         unix::fs::{MetadataExt, PermissionsExt},
     },
 };
-
-const PREFIX: &str = ".lucifer-partial-";
 
 pub(super) fn nonce() -> io::Result<u128> {
     let mut bytes = [0u8; 16];
@@ -82,8 +81,7 @@ pub(super) fn partial_name(name: &str) -> io::Result<std::ffi::CString> {
 }
 
 pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
-    let folded = name.to_ascii_lowercase();
-    if folded == ".lucifer" || folded.starts_with(PREFIX) {
+    if is_staging_name(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     component(name)

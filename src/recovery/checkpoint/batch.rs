@@ -1,6 +1,10 @@
 use super::{CheckpointStore, Coordinator, MAX_BATCH, Manifest};
 use crate::chunk;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 /// Provide exclusive access to the same locked stage that sync_data flushes.
@@ -36,11 +40,41 @@ pub struct Request {
     pub index: u32,
 }
 
-#[derive(Default)]
+/// Eight chunk request slots, shared by every coordinator given a clone.
+#[derive(Clone)]
+pub struct RequestBudget(Arc<AtomicUsize>);
+
+impl Default for RequestBudget {
+    fn default() -> Self {
+        Self(Arc::new(AtomicUsize::new(8)))
+    }
+}
+
 pub(super) struct Requests {
+    budget: RequestBudget,
     last: u64,
     ended: bool,
     outstanding: Vec<Request>,
+}
+
+impl Requests {
+    pub(super) fn new(budget: RequestBudget) -> Self {
+        Self {
+            budget,
+            last: 0,
+            ended: false,
+            outstanding: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        let held = self.outstanding.len();
+        if held != 0 {
+            self.budget.0.fetch_add(held, Ordering::Relaxed);
+        }
+    }
 }
 
 pub struct Batch<'a, S> {
@@ -119,7 +153,7 @@ impl<S: StageStore> Batch<'_, S> {
         }
     }
 
-    /// Keep at most eight payloads in flight across checkpoint boundaries.
+    /// Keep at most eight payloads in flight per budget, across checkpoint boundaries.
     pub fn request(&mut self, attempt: Attempt, index: u32) -> Result<Request, Error> {
         self.require_checkpoint_capacity()?;
         if attempt != self.receiver.attempt() {
@@ -135,11 +169,16 @@ impl<S: StageStore> Batch<'_, S> {
         {
             return Err(Error::Duplicate);
         }
-        if requests.outstanding.len() >= 8
-            || self.pending.len() + requests.outstanding.len() >= MAX_BATCH
-        {
+        if self.pending.len() + requests.outstanding.len() >= MAX_BATCH {
             return Err(Error::Full);
         }
+        requests
+            .budget
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                free.checked_sub(1)
+            })
+            .map_err(|_| Error::Full)?;
         // At most one assignment per chunk, bounded by the v1 layout.
         requests.last += 1;
         let request = Request {
@@ -153,13 +192,16 @@ impl<S: StageStore> Batch<'_, S> {
 
     pub fn receive(&mut self, reply: Request, bytes: &[u8]) -> Result<(), Error> {
         self.require_checkpoint_capacity()?;
-        let outstanding = &mut self.receiver.requests.outstanding;
+        let outstanding = &self.receiver.requests.outstanding;
         let Some(pos) = outstanding.iter().position(|r| *r == reply) else {
             self.receiver.generation = None;
             return Err(Error::Unsolicited);
         };
-        outstanding.swap_remove(pos);
-        self.write(reply.number, reply.index, bytes)
+        let written = self.write(reply.number, reply.index, bytes);
+        let requests = &mut self.receiver.requests;
+        requests.outstanding.swap_remove(pos);
+        requests.budget.0.fetch_add(1, Ordering::Relaxed);
+        written
     }
 
     fn write(&mut self, number: u64, index: u32, bytes: &[u8]) -> Result<(), Error> {
@@ -333,6 +375,11 @@ mod tests {
         Coordinator::new(store, map, 0, ATTEMPT.nonce)
     }
 
+    fn sharing(manifest: &Manifest<'_>, budget: &RequestBudget) -> Coordinator<Store> {
+        let Coordinator { store, map, .. } = receiver(manifest);
+        Coordinator::with_request_budget(store, map, 0, ATTEMPT.nonce, budget.clone())
+    }
+
     const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
 
     #[test]
@@ -433,6 +480,54 @@ mod tests {
                 assert_eq!(complete.store.logged, [0, 2]);
                 assert_eq!(complete.store.data.into_inner(), data);
             }
+        }
+    }
+
+    #[test]
+    fn coordinators_sharing_a_budget_keep_eight_requests_in_flight() {
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let small = Manifest::parse(&encoded, None).unwrap();
+        let layout = Layout::new(9 * u64::from(CHUNK_SIZE)).unwrap();
+        let chunk = vec![0; CHUNK_SIZE as usize];
+        let digests = [*blake3::hash(&chunk).as_bytes(); 9];
+        let encoded = crate::manifest::encode(layout, &[0; 32], &digests).unwrap();
+        let large = Manifest::parse(&encoded, None).unwrap();
+        for payload in [b"abc", b"abx"] {
+            let budget = RequestBudget::default();
+            let mut first = sharing(&small, &budget);
+            let mut second = sharing(&large, &budget);
+            let mut one = first.batch(&small).unwrap();
+            let reply = one.request(ATTEMPT, 0).unwrap();
+            let mut many = second.batch(&large).unwrap();
+            let head = many.request(ATTEMPT, 0).unwrap();
+            assert!(matches!(many.request(ATTEMPT, 0), Err(Error::Duplicate)));
+            for index in 1..7 {
+                many.request(ATTEMPT, index).unwrap();
+            }
+            assert!(matches!(many.request(ATTEMPT, 7), Err(Error::Full)));
+
+            let result = one.receive(reply, payload);
+            if payload == b"abc" {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::Digest)));
+            }
+            many.request(ATTEMPT, 7).unwrap();
+            assert!(matches!(many.request(ATTEMPT, 8), Err(Error::Full)));
+            many.receive(head, &chunk).unwrap();
+            many.request(ATTEMPT, 8).unwrap();
+            assert_eq!(many.finish().unwrap().indices(), &[0]);
+
+            let mut third = sharing(&large, &budget);
+            let mut batch = third.batch(&large).unwrap();
+            assert!(matches!(batch.request(ATTEMPT, 0), Err(Error::Full)));
+            drop(second);
+            for index in 0..8 {
+                batch.request(ATTEMPT, index).unwrap();
+            }
+            assert!(matches!(batch.request(ATTEMPT, 8), Err(Error::Full)));
+            let mut single = receiver(&small);
+            assert!(single.batch(&small).unwrap().request(ATTEMPT, 0).is_ok());
         }
     }
 
