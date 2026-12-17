@@ -1,6 +1,7 @@
 //! The initiator's private index of pending transfers.
 
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
+use crate::recovery::{journal::header, reconcile::Binding};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -15,6 +16,9 @@ use std::{
 pub struct PendingJob {
     job: u128,
     index: File,
+    directory: File,
+    name: CString,
+    plan: Vec<u8>,
 }
 
 impl PendingJob {
@@ -27,7 +31,7 @@ impl PendingJob {
         }
         validate_directory(directory)?;
         let name = CString::new(format!("job-{}", blake3::hash(request)))?;
-        let (index, job) = match reopen_private(directory, &name, libc::O_RDWR) {
+        let (mut index, job) = match reopen_private(directory, &name, libc::O_RDWR) {
             Ok(mut index) => {
                 index.try_lock()?;
                 let id = read_id(&mut index, request)?;
@@ -39,18 +43,63 @@ impl PendingJob {
             }
             Err(error) => return Err(error),
         };
-        let opened = index.metadata()?;
-        validate_private(&opened)?;
         directory.sync_all()?;
-        let named = lookup(directory, &name, libc::O_PATH)?.metadata()?;
+        let mut plan = Vec::new();
+        (&mut index)
+            .take(header::MAX_HEADER as u64 + 1)
+            .read_to_end(&mut plan)?;
+        let pending = Self {
+            job: u128::from_be_bytes(job),
+            index,
+            directory: directory.try_clone()?,
+            name,
+            plan,
+        };
+        pending.plan()?;
+        pending.validate_index()?;
+        Ok(pending)
+    }
+
+    fn validate_index(&self) -> io::Result<()> {
+        validate_directory(&self.directory)?;
+        let opened = self.index.metadata()?;
+        validate_private(&opened)?;
+        let named = lookup(&self.directory, &self.name, libc::O_PATH)?.metadata()?;
         validate_private(&named)?;
         if named.dev() != opened.dev() || named.ino() != opened.ino() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self {
-            job: u128::from_be_bytes(job),
-            index,
-        })
+        Ok(())
+    }
+
+    /// Compare the saved binding with the authenticated request before using the plan.
+    pub fn plan(&self) -> io::Result<Option<header::Header<'_>>> {
+        if self.plan.is_empty() {
+            return Ok(None);
+        }
+        let saved = header::decode(&self.plan)?;
+        if saved.binding.job != self.job || saved.consumed != self.plan.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(saved))
+    }
+
+    /// Supply the authenticated binding. Saving the plan does not grant permission to start.
+    pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
+        if binding.job != self.job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let plan = header::encode(binding, canonical)?;
+        self.validate_index()?;
+        if self.plan.is_empty() {
+            self.index.write_all(&plan)?;
+            self.index.sync_all()?;
+            self.validate_index()?;
+            self.plan = plan;
+        } else if self.plan != plan {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(self)
     }
 
     pub fn job(&self) -> u128 {
@@ -125,7 +174,7 @@ fn read_id(index: &mut File, request: &[u8]) -> io::Result<[u8; 16]> {
     let expected = record(id, request);
     let mut tail = Vec::new();
     let body = &expected[header.len() + id.len()..];
-    index.take(body.len() as u64 + 1).read_to_end(&mut tail)?;
+    index.take(body.len() as u64).read_to_end(&mut tail)?;
     if header != MAGIC || tail != body {
         return Err(io::ErrorKind::InvalidData.into());
     }
