@@ -169,6 +169,17 @@ mod tests {
     }
 
     #[test]
+    fn last_chunk_digest_at_the_file_size_limit() {
+        let layout = Layout::new(1 << 40).unwrap();
+        let mut chunks = vec![[8; 32]; 262_144];
+        chunks[262_143] = [9; 32];
+        let bytes = encode(layout, &[7; 32], &chunks).unwrap();
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        assert_eq!(manifest.chunk_digest(262_143), Some(&[9; 32]));
+        assert_eq!(manifest.chunk_digest(262_144), None);
+    }
+
+    #[test]
     fn independent_big_endian_vector() {
         let bytes = fixture();
         let manifest = Manifest::parse(&bytes, Some(&[7; 32])).unwrap();
