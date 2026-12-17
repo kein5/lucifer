@@ -144,7 +144,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
 mod tests {
     use super::super::tests::{Log, create_fixture, fixture_binding};
     use super::*;
-    use crate::{layout::Layout, plan::plan};
+    use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
 
     #[test]
@@ -180,6 +180,11 @@ mod tests {
 
     #[test]
     fn stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt() -> io::Result<()> {
+        check_stdio_completion(Direction::Push)?;
+        check_stdio_completion(Direction::Pull)
+    }
+
+    fn check_stdio_completion(direction: Direction) -> io::Result<()> {
         use super::super::Attempt;
         use crate::sender::linux::rooted::RootedSource;
         use std::os::unix::net::UnixStream;
@@ -189,34 +194,49 @@ mod tests {
         fs::write(dir.join("source"), b"payload")?;
         let parent = File::open(&dir)?;
         let source = RootedSource::plan(&parent, "source", None).unwrap();
-        let canonical = source.canonical().to_vec();
-        let manifest = Manifest::parse(&canonical, None).unwrap();
-        let request = fixture_binding(&manifest);
-        let attempt = Attempt {
-            job: request.job,
-            nonce: 91,
-        };
-        std::thread::scope(|scope| -> io::Result<()> {
+        let attempt = Attempt { job: 7, nonce: 91 };
+        let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
             let (sender, peer) = UnixStream::pair()?;
             let timeout = Some(std::time::Duration::from_secs(10));
             sender.set_read_timeout(timeout)?;
             peer.set_read_timeout(timeout)?;
-            scope.spawn(move || {
-                source
-                    .transfer_over_stdio(attempt, 1, &mut &sender, &mut &sender)
-                    .unwrap();
-            });
+            let canonical = match direction {
+                Direction::Push => {
+                    let bytes = source.canonical().to_vec();
+                    scope.spawn(move || {
+                        source
+                            .transfer_over_stdio(attempt, 3, &mut &sender, &mut &sender)
+                            .unwrap();
+                    });
+                    bytes
+                }
+                Direction::Pull => {
+                    scope.spawn(move || {
+                        let mut output = io::BufWriter::new(&sender);
+                        source
+                            .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
+                            .unwrap();
+                    });
+                    crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap()
+                }
+            };
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            let request = Binding {
+                job: attempt.job,
+                direction,
+                ..fixture_binding(&manifest)
+            };
             receive_new_over_stdio(
                 parent.try_clone()?,
                 request,
                 &canonical,
                 attempt.nonce,
-                1,
+                3,
                 &mut &peer,
                 &mut &peer,
             )
             .unwrap();
-            Ok(())
+            Ok((request, manifest.layout()))
         })?;
         let destination = dir.join(request.final_name);
         let identity = StageIdentity::from(&destination.metadata()?);
@@ -227,7 +247,7 @@ mod tests {
         let saved = decode(&bytes)?;
         assert!(saved.binding == request && saved.identity == identity);
         let mut expected = bytes[..saved.consumed].to_vec();
-        expected.extend(journal::encode(manifest.layout(), 1, &[0])?);
+        expected.extend(journal::encode(layout, 1, &[0])?);
         expected.extend(b"LCI1");
         expected.extend(blake3::hash(b"payload").as_bytes());
         expected.extend(blake3::hash(&expected).as_bytes());
