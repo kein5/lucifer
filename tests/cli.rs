@@ -67,9 +67,11 @@ fn local_names_starting_with_a_dash_require_an_explicit_path() {
 }
 
 #[test]
-fn single_letter_aliases_accept_relative_remote_files() {
-    check(&["push", "local", "x:secret"], 8);
-    check(&["pull", "x:secret", "local"], 8);
+fn single_character_aliases_accept_relative_remote_files() {
+    for remote in ["x:secret", "7:secret"] {
+        check(&["push", "local", remote], 8);
+        check(&["pull", remote, "local"], 8);
+    }
 }
 
 #[test]
