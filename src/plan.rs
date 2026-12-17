@@ -62,6 +62,16 @@ mod tests {
     use crate::manifest::Manifest;
 
     #[test]
+    fn report_growth_before_a_digest_mismatch() {
+        let layout = Layout::new(3).unwrap();
+        let expected = blake3::hash(b"xyz");
+        assert!(matches!(
+            plan(&mut &b"abcd"[..], layout, Some(expected.as_bytes())),
+            Err(Error::SourceChanged)
+        ));
+    }
+
+    #[test]
     fn reject_a_mismatch_in_any_file_digest_byte() {
         let input = b"abc";
         let layout = Layout::new(3).unwrap();
