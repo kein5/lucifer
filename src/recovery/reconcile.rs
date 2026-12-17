@@ -38,10 +38,17 @@ impl Binding<'_> {
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
     ) -> Result<(), BindingError> {
-        if self != request || !request.no_replace || request.manifest_id != manifest.id() {
+        if self != request {
             return Err(BindingError::Conflict);
         }
-        if request
+        request.validate_manifest(manifest)
+    }
+
+    pub(super) fn validate_manifest(&self, manifest: &Manifest<'_>) -> Result<(), BindingError> {
+        if !self.no_replace || self.manifest_id != manifest.id() {
+            return Err(BindingError::Conflict);
+        }
+        if self
             .expected
             .as_ref()
             .is_some_and(|value| value != manifest.file_digest())
