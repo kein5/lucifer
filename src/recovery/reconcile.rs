@@ -392,6 +392,7 @@ mod tests {
             ),
             (Record::Expired, Some(4), None, Action::Unknown),
             (Record::Missing, None, Some(4), Action::Unknown),
+            (Record::Missing, Some(4), None, Action::Unknown),
             (Record::Expired, None, Some(4), Action::Unknown),
             (
                 Record::Receipt(4, *manifest.file_digest(), &saved),
