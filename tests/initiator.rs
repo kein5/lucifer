@@ -1,0 +1,538 @@
+#![cfg(target_os = "linux")]
+
+use lucifer_xfer::initiator::PendingJob;
+use std::{
+    fs::{self, File},
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+};
+
+#[test]
+fn pending_request_keeps_its_id_and_excludes_only_its_own_retries() {
+    let path = std::env::temp_dir().join(format!("xfer-pending-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0local\xff\0peer:result";
+    let first = PendingJob::open(&dir, request).unwrap();
+    let id = first.job();
+    assert!(matches!(
+        PendingJob::open(&dir, request),
+        Err(e) if e.kind() == ErrorKind::WouldBlock
+    ));
+    let other = PendingJob::open(&dir, b"push\0local\xff\0peer:other").unwrap();
+    assert_ne!(other.job(), id);
+    drop(first);
+    let reopened = File::open(&path).unwrap();
+    assert_eq!(PendingJob::open(&reopened, request).unwrap().job(), id);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn index_directory_is_private_and_reused_by_a_retried_request() {
+    use lucifer_xfer::initiator::open_index_directory;
+    let home = std::env::temp_dir().join(format!("xfer-home-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o755).create(&home).unwrap();
+    let request = b"push\0source\0server:result";
+    let id = PendingJob::open(&open_index_directory(&home).unwrap(), request)
+        .unwrap()
+        .job();
+    assert_eq!(
+        fs::metadata(home.join(".xfer")).unwrap().mode() & 0o777,
+        0o700
+    );
+    let retry = open_index_directory(&home).unwrap();
+    assert_eq!(PendingJob::open(&retry, request).unwrap().job(), id);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn index_directory_refuses_symlinked_or_exposed_locations() {
+    use lucifer_xfer::initiator::open_index_directory;
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+    };
+    let root = std::env::temp_dir().join(format!("xfer-homes-{}", std::process::id()));
+    let home = root.join("home");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let index = home.join(".xfer");
+    let refused = |path: &Path| open_index_directory(path).unwrap_err();
+    assert_eq!(refused(Path::new("home")).kind(), ErrorKind::InvalidInput);
+    let link = root.join("link");
+    symlink(&home, &link).unwrap();
+    assert_eq!(refused(&link).raw_os_error(), Some(libc::ENOTDIR));
+    assert!(open_index_directory(&link.join("")).is_err());
+    for exposed in [0o775, 0o757] {
+        fs::set_permissions(&home, fs::Permissions::from_mode(exposed)).unwrap();
+        assert_eq!(refused(&home).kind(), ErrorKind::PermissionDenied);
+    }
+    assert!(fs::symlink_metadata(&index).is_err());
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    let elsewhere = root.join("elsewhere");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&elsewhere)
+        .unwrap();
+    symlink(&elsewhere, &index).unwrap();
+    assert_eq!(refused(&home).raw_os_error(), Some(libc::ELOOP));
+    fs::remove_file(&index).unwrap();
+    fs::create_dir(&index).unwrap();
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(refused(&home).kind(), ErrorKind::PermissionDenied);
+    assert_eq!(fs::metadata(&index).unwrap().mode() & 0o777, 0o750);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn damaged_index_cannot_silently_replace_a_pending_job() {
+    let path = std::env::temp_dir().join(format!("xfer-damaged-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"pull\0peer:source\0local";
+    drop(PendingJob::open(&dir, request).unwrap());
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::metadata(&record).unwrap().mode() & 0o777, 0o600);
+    let mut damaged = fs::read(&record).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    for bytes in [&damaged[..], &[]] {
+        fs::write(&record, bytes).unwrap();
+        assert!(PendingJob::open(&dir, request).is_err());
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn refuses_exposed_or_aliased_records() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let path = std::env::temp_dir().join(format!("xfer-private-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0source\0peer:result";
+    assert!(matches!(PendingJob::open(&dir,b""), Err(e) if e.kind()==ErrorKind::InvalidInput));
+    dir.set_permissions(fs::Permissions::from_mode(0o755))
+        .unwrap();
+    assert!(PendingJob::open(&dir, request).is_err());
+    dir.set_permissions(fs::Permissions::from_mode(0o700))
+        .unwrap();
+    let id = PendingJob::open(&dir, request).unwrap().job();
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(PendingJob::open(&dir, request).is_err());
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    let alias = path.join("alias");
+    fs::hard_link(&record, &alias).unwrap();
+    assert!(PendingJob::open(&dir, request).is_err());
+    fs::remove_file(&record).unwrap();
+    symlink(&alias, &record).unwrap();
+    assert!(PendingJob::open(&dir, request).is_err());
+    fs::rename(&alias, &record).unwrap();
+    assert_eq!(PendingJob::open(&dir, request).unwrap().job(), id);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn interrupted_first_write_leaves_the_request_retryable() {
+    use std::process::{Command, Stdio};
+
+    const CHILD_DIR: &str = "XFER_TEST_LIMITED_INDEX";
+    let request = b"push\0source\0peer:result";
+    if let Some(path) = std::env::var_os(CHILD_DIR) {
+        let dir = File::open(path).unwrap();
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the limit pointer is valid. Only the child changes its signal disposition.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        assert!(
+            matches!(PendingJob::open(&dir, request), Err(e) if e.raw_os_error() == Some(libc::EFBIG))
+        );
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("xfer-interrupted-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "interrupted_first_write_leaves_the_request_retryable",
+        ])
+        .env(CHILD_DIR, &path)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let dir = File::open(&path).unwrap();
+    let id = PendingJob::open(&dir, request).unwrap().job();
+    assert_eq!(PendingJob::open(&dir, request).unwrap().job(), id);
+    fs::remove_dir_all(path).unwrap();
+}
+
+fn plan(job: u128) -> (lucifer_xfer::recovery::reconcile::Binding<'static>, Vec<u8>) {
+    use lucifer_xfer::{
+        layout::Layout,
+        manifest::{self, Manifest},
+        recovery::reconcile::{Binding, Direction},
+    };
+    let canonical = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+    let binding = Binding {
+        job,
+        initiator: b"alice",
+        agent: b"server",
+        direction: Direction::Push,
+        source: b"source",
+        parent: b"private",
+        final_name: "result",
+        manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+        expected: Some([7; 32]),
+        no_replace: true,
+    };
+    (binding, canonical)
+}
+
+#[test]
+fn only_a_complete_plan_for_the_pending_job_can_follow_the_request() {
+    use lucifer_xfer::recovery::journal::header;
+    let path = std::env::temp_dir().join(format!("xfer-plan-tail-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0source\0server:result";
+    let job = PendingJob::open(&dir, request).unwrap().job();
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let prefix = fs::read(&record).unwrap();
+    let (mut binding, canonical) = plan(job);
+    let valid = header::encode(&binding, &canonical).unwrap();
+    fs::write(&record, [&prefix[..], &valid].concat()).unwrap();
+    assert_eq!(PendingJob::open(&dir, request).unwrap().job(), job);
+    binding.job ^= 1;
+    let other = header::encode(&binding, &canonical).unwrap();
+    let mut damaged = valid.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let trailing = [&valid[..], &[0]].concat();
+    for tail in [&other[..], &damaged, &valid[..valid.len() - 1], &trailing] {
+        let bytes = [&prefix[..], tail].concat();
+        fs::write(&record, &bytes).unwrap();
+        assert!(
+            matches!(PendingJob::open(&dir, request), Err(e) if e.kind()==ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn retries_keep_the_original_binding_and_manifest() {
+    let path = std::env::temp_dir().join(format!("xfer-plan-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0source\0server:result";
+    let open = || PendingJob::open(&dir, request).unwrap();
+    let first = open();
+    let (mut binding, canonical) = plan(first.job());
+    assert!(first.plan().unwrap().is_none());
+    binding.job ^= 1;
+    assert!(
+        matches!(first.save_plan(&binding, &canonical), Err(e) if e.kind()==ErrorKind::InvalidInput)
+    );
+    binding.job ^= 1;
+    drop(open().save_plan(&binding, &canonical).unwrap());
+    let retry = open().save_plan(&binding, &canonical).unwrap();
+    binding.agent = b"other";
+    assert!(
+        matches!(retry.save_plan(&binding, &canonical), Err(e) if e.kind()==ErrorKind::AlreadyExists)
+    );
+    binding.agent = b"server";
+    let reopened = open();
+    let saved = reopened.plan().unwrap().unwrap();
+    assert!(saved.binding == binding);
+    assert_eq!(saved.manifest.id(), binding.manifest_id);
+    assert_eq!(saved.manifest.chunk_digest(0), Some(&[7; 32]));
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn planning_cannot_append_to_a_displaced_index() {
+    let path = std::env::temp_dir().join(format!("xfer-displaced-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let pending = PendingJob::open(&dir, b"push\0source\0server:result").unwrap();
+    let (binding, canonical) = plan(pending.job());
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let original = fs::read(&record).unwrap();
+    let displaced = path.join("displaced");
+    fs::rename(&record, &displaced).unwrap();
+    fs::copy(&displaced, &record).unwrap();
+    assert!(
+        matches!(pending.save_plan(&binding, &canonical), Err(e) if e.kind() == ErrorKind::InvalidData)
+    );
+    assert_eq!(fs::read(displaced).unwrap(), original);
+    assert_eq!(fs::read(record).unwrap(), original);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn starting_requires_a_plan_and_retries_must_query() {
+    let path = std::env::temp_dir().join(format!("xfer-start-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let open = || PendingJob::open(&dir, b"push\0source\0server:result").unwrap();
+    let (binding, canonical) = plan(open().job());
+    assert!(matches!(open().record_start(), Err(e) if e.kind() == ErrorKind::InvalidInput));
+    let planned = open().save_plan(&binding, &canonical).unwrap();
+    assert!(!planned.has_started());
+    let started = planned.record_start().unwrap();
+    assert!(started.has_started());
+    drop(started);
+    let retry = open().save_plan(&binding, &canonical).unwrap();
+    assert!(retry.has_started());
+    assert!(retry.plan().unwrap().unwrap().binding == binding);
+    assert!(matches!(retry.record_start(), Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(open().has_started());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn a_torn_or_mismatched_start_must_not_allow_a_retry() {
+    use lucifer_xfer::recovery::journal::header;
+    let path = std::env::temp_dir().join(format!("xfer-start-tail-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let request = b"push\0source\0server:result";
+    let open = || PendingJob::open(&dir, request);
+    let pending = open().unwrap();
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let prefix = fs::read(&record).unwrap();
+    let (mut binding, canonical) = plan(pending.job());
+    let planned = pending.save_plan(&binding, &canonical).unwrap();
+    let offset = fs::metadata(&record).unwrap().len() as usize;
+    drop(planned.record_start().unwrap());
+    let full = fs::read(&record).unwrap();
+    let start = &full[offset..];
+    binding.agent = b"another";
+    let other = header::encode(&binding, &canonical).unwrap();
+    let mut corrupt = full.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    for bytes in [
+        full[..full.len() - 1].to_vec(),
+        corrupt,
+        [&full[..], &[0]].concat(),
+        [&prefix[..], &other, start].concat(),
+    ] {
+        fs::write(&record, &bytes).unwrap();
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::InvalidData));
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn starting_refuses_a_displaced_plan() {
+    let path = std::env::temp_dir().join(format!("xfer-start-moved-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let pending = PendingJob::open(&dir, b"push\0source\0server:result").unwrap();
+    let (binding, canonical) = plan(pending.job());
+    let planned = pending.save_plan(&binding, &canonical).unwrap();
+    let record = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+    let displaced = path.join("displaced");
+    fs::rename(&record, &displaced).unwrap();
+    fs::copy(&displaced, &record).unwrap();
+    assert!(matches!(planned.record_start(), Err(e) if e.kind() == ErrorKind::InvalidData));
+    assert_eq!(fs::read(displaced).unwrap(), fs::read(record).unwrap());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
+    use lucifer_xfer::recovery::reconcile::Direction::{Pull, Push};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let path = std::env::temp_dir().join(format!("xfer-copy-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let local = Path::new(OsStr::from_bytes(b"./missing\xff"));
+    let other = Path::new(OsStr::from_bytes(b"./missing\xfe"));
+    let open = |direction, source: &Path, alias, name| {
+        PendingJob::open_copy(&dir, direction, source, alias, name).unwrap()
+    };
+    let first = open(Push, local, "lab", "file");
+    let job = first.job();
+    let attempt = first.new_attempt().unwrap();
+    assert_eq!(attempt.job, job);
+    drop(first);
+
+    let absolute = std::env::current_dir()
+        .unwrap()
+        .join(local.file_name().unwrap());
+    let retry = open(Push, &absolute, "lab", "file").new_attempt().unwrap();
+    assert_eq!(retry.job, job);
+    assert_ne!(retry.nonce, attempt.nonce);
+    for (direction, file, alias, name) in [
+        (Pull, local, "lab", "file"),
+        (Push, other, "lab", "file"),
+        (Push, local, "lab2", "file"),
+        (Push, local, "lab", "file2"),
+        (Push, local, "la", "bfile"),
+    ] {
+        assert_ne!(open(direction, file, alias, name).job(), job);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn interrupted_push_requires_a_query_before_another_start() {
+    use lucifer_xfer::{
+        manifest::{Manifest, wire},
+        recovery::checkpoint::confirmation,
+        sender::linux::rooted::RootedSource,
+    };
+    let path = std::env::temp_dir().join(format!("xfer-push-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    fs::write(path.join("source"), b"abc").unwrap();
+    let source = || RootedSource::plan(&dir, "source", None).unwrap();
+    let open = || PendingJob::open(&dir, b"push\0source\0server:result");
+    let pending = open().unwrap();
+    let attempt = pending.new_attempt().unwrap();
+    let (mut binding, _) = plan(attempt.job);
+    let file = source();
+    let manifest = Manifest::parse(file.canonical(), None).unwrap();
+    binding.manifest_id = manifest.id();
+    binding.expected = Some(*manifest.file_digest());
+
+    let mut output = Vec::new();
+    let mut unrelated = attempt;
+    unrelated.job ^= 1;
+    let result = pending.push_over_stdio(
+        &binding,
+        unrelated,
+        source(),
+        &mut std::io::empty(),
+        &mut output,
+    );
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(output.is_empty());
+
+    let pull = lucifer_xfer::recovery::reconcile::Binding {
+        direction: lucifer_xfer::recovery::reconcile::Direction::Pull,
+        ..binding
+    };
+    let result = open().unwrap().push_over_stdio(
+        &pull,
+        attempt,
+        source(),
+        &mut std::io::empty(),
+        &mut output,
+    );
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(output.is_empty());
+
+    drop(
+        open()
+            .unwrap()
+            .save_plan(&binding, file.canonical())
+            .unwrap(),
+    );
+    let planned = open().unwrap();
+    let attempt = planned.new_attempt().unwrap();
+    let outcome = planned
+        .push_over_stdio(&binding, attempt, file, &mut std::io::empty(), &mut output)
+        .unwrap();
+    assert!(outcome.transfer.is_err());
+    assert!(outcome.pending.has_started());
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(outcome);
+    let mut frames = &output[..];
+    let bytes = wire::read(&mut frames, attempt, 2, None).unwrap();
+    confirmation::read_start(&mut frames, attempt, 3, binding.manifest_id).unwrap();
+
+    let retry = open().unwrap();
+    assert!(retry.has_started());
+    let saved = retry.plan().unwrap().unwrap();
+    assert!(saved.binding == binding);
+    assert_eq!(
+        saved.manifest.id(),
+        Manifest::parse(&bytes, None).unwrap().id()
+    );
+    let next = retry.new_attempt().unwrap();
+    output.clear();
+    let result =
+        retry.push_over_stdio(&binding, next, source(), &mut std::io::empty(), &mut output);
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(output.is_empty());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
+    use lucifer_xfer::recovery::{
+        checkpoint::publication::linux::receiver::ReceiveNewError, reconcile::Direction,
+    };
+    let path = std::env::temp_dir().join(format!("xfer-pull-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let open = || PendingJob::open(&dir, b"pull\0server:source\0result");
+    let attempt = open().unwrap().new_attempt().unwrap();
+    let (push, canonical) = plan(attempt.job);
+    let mut output = Vec::new();
+    let mut unrelated = attempt;
+    unrelated.job ^= 1;
+    let binding = lucifer_xfer::recovery::reconcile::Binding {
+        direction: Direction::Pull,
+        ..push
+    };
+    for (request, id) in [(push, attempt), (binding, unrelated)] {
+        let result = open().unwrap().pull_over_stdio(
+            request,
+            id,
+            dir.try_clone().unwrap(),
+            &canonical,
+            &mut std::io::empty(),
+            &mut output,
+        );
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    }
+    drop(open().unwrap().save_plan(&binding, &canonical).unwrap());
+    let pending = open().unwrap();
+    let attempt = pending.new_attempt().unwrap();
+    let destination = path.join(binding.final_name);
+    fs::write(&destination, b"existing").unwrap();
+    let outcome = pending
+        .pull_over_stdio(
+            binding,
+            attempt,
+            dir.try_clone().unwrap(),
+            &canonical,
+            &mut std::io::empty(),
+            &mut output,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome.transfer, Err(ReceiveNewError::Create(e)) if e.kind() == ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"existing");
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(outcome.pending);
+
+    fs::remove_file(destination).unwrap();
+    let retry = open().unwrap();
+    assert!(retry.has_started());
+    assert!(retry.plan().unwrap().unwrap().binding == binding);
+    let next = retry.new_attempt().unwrap();
+    let result = retry.pull_over_stdio(
+        binding,
+        next,
+        dir,
+        &canonical,
+        &mut std::io::empty(),
+        &mut output,
+    );
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(output.is_empty());
+    fs::remove_dir_all(path).unwrap();
+}

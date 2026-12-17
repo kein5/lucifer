@@ -1,0 +1,191 @@
+use super::super::Journal;
+use super::{Binding, File, Manifest, StageIdentity, encode};
+use crate::{
+    layout::Layout,
+    manifest::Digest,
+    recovery::{Bitmap, journal},
+};
+use std::{
+    cell::Cell,
+    io::{self, Seek, Write},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Ready(u64),
+    Pending(u64),
+    Intent,
+    Closed,
+}
+
+/// Write a fresh Linux receiver journal. LCI1 carries the file digest and LCR1
+/// has no payload. Each ends with a BLAKE3 checksum of all bytes preceding
+/// that checksum, including the bound header and any earlier checksums.
+pub struct DiskJournal<'a> {
+    file: File,
+    binding: Binding<'a>,
+    name: String,
+    identity: StageIdentity,
+    layout: Layout,
+    digest: Digest,
+    recorded: Bitmap,
+    phase: Cell<Phase>,
+    hash: blake3::Hasher,
+}
+
+impl<'a> DiskJournal<'a> {
+    /// Use as the initializer for LinuxStore::create, which syncs the header
+    /// and directory. Pass its exclusive empty file and keep the cursor private.
+    pub fn initialize(
+        mut file: File,
+        name: &str,
+        stage: &File,
+        request: Binding<'a>,
+        canonical: &[u8],
+    ) -> io::Result<Self> {
+        let invalid = io::ErrorKind::InvalidInput;
+        if file.metadata()?.len() != 0 || file.stream_position()? != 0 {
+            return Err(invalid.into());
+        }
+        let header = encode(&request, canonical, name, stage)?;
+        let manifest = Manifest::parse(canonical, None).map_err(|_| invalid)?;
+        let layout = manifest.layout();
+        let identity = StageIdentity::from(&stage.metadata()?);
+        file.write_all(&header)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(&header);
+        Ok(Self {
+            file,
+            binding: request,
+            name: name.to_owned(),
+            identity,
+            layout,
+            digest: *manifest.file_digest(),
+            recorded: Bitmap::new(layout.count(), request.job, request.manifest_id),
+            phase: Cell::new(Phase::Ready(0)),
+            hash,
+        })
+    }
+
+    fn seal(&mut self, tag: &[u8; 4], payload: &[u8]) -> io::Result<()> {
+        self.phase.set(Phase::Closed);
+        let checksum = self.hash.update(tag).update(payload).finalize();
+        self.file.write_all(tag)?;
+        self.file.write_all(payload)?;
+        self.file.write_all(checksum.as_bytes())?;
+        self.file.sync_all()?;
+        self.hash.update(checksum.as_bytes());
+        Ok(())
+    }
+}
+
+impl Journal for DiskJournal<'_> {
+    fn binding(&self) -> Binding<'_> {
+        self.binding
+    }
+
+    fn stage_name(&self) -> &str {
+        &self.name
+    }
+
+    fn stage_identity(&self) -> io::Result<StageIdentity> {
+        Ok(self.identity)
+    }
+
+    fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
+        let record = journal::encode(self.layout, generation, indices)?;
+        if self.phase.get() != Phase::Ready(generation - 1)
+            || indices.iter().any(|&i| self.recorded.has(i))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.phase.set(Phase::Closed);
+        self.file.write_all(&record)?;
+        self.hash.update(&record);
+        for &index in indices {
+            self.recorded.set(index, true);
+        }
+        self.phase.set(Phase::Pending(generation));
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let Phase::Pending(generation) = self.phase.get() else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        self.phase.set(Phase::Closed);
+        self.file.sync_all()?;
+        self.phase.set(Phase::Ready(generation));
+        Ok(())
+    }
+
+    fn sync_intent(&mut self, stage: &File, digest: Digest) -> io::Result<()> {
+        if !matches!(self.phase.get(), Phase::Ready(_))
+            || digest != self.digest
+            || self.recorded.missing().next().is_some()
+            || StageIdentity::from(&stage.metadata()?) != self.identity
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.seal(b"LCI1", &digest)?;
+        self.phase.set(Phase::Intent);
+        Ok(())
+    }
+
+    fn sync_receipt(&mut self) -> io::Result<()> {
+        if self.phase.get() != Phase::Intent {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.seal(b"LCR1", &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        plan::plan,
+        recovery::checkpoint::publication::{PARTIAL_PREFIX, linux::tests::fixture_binding},
+    };
+    use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn rejects_out_of_order_or_unbound_records_without_appending() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-order-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let name = format!("{PARTIAL_PREFIX}{:032x}", 1);
+        let mut stage = File::create_new(dir.join(&name))?;
+        stage.write_all(b"x")?;
+        let path = dir.join("journal");
+        let canonical = plan(&mut &b"x"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let digest = *manifest.file_digest();
+        let mut journal = DiskJournal::initialize(
+            File::create_new(&path)?,
+            &name,
+            &stage,
+            fixture_binding(&manifest),
+            &canonical,
+        )?;
+        let header = fs::read(&path)?;
+        assert!(journal.append(2, &[0]).is_err());
+        assert!(journal.sync_intent(&stage, digest).is_err());
+        assert_eq!(fs::read(&path)?, header);
+        journal.append(1, &[0])?;
+        assert!(journal.sync_intent(&stage, digest).is_err());
+        journal.sync()?;
+        let checkpoint = fs::read(&path)?;
+        assert!(journal.append(2, &[0]).is_err());
+        assert!(journal.sync_receipt().is_err());
+        assert!(journal.sync_intent(&File::open(&path)?, digest).is_err());
+        assert!(journal.sync_intent(&stage, [0; 32]).is_err());
+        assert_eq!(fs::read(&path)?, checkpoint);
+        journal.sync_intent(&stage, digest)?;
+        journal.sync_receipt()?;
+        let completed = fs::read(&path)?;
+        assert!(journal.sync_receipt().is_err());
+        assert!(journal.sync_intent(&stage, digest).is_err());
+        assert_eq!(fs::read(&path)?, completed);
+        fs::remove_dir_all(dir)
+    }
+}

@@ -10,10 +10,18 @@ pub enum Error {
     Inactive,
     WrongAttempt,
     StaleRequest,
+    WrongEnd,
     InvalidIndex,
     Duplicate,
     SourceChanged,
     Io(io::Error),
+    Transport(io::Error),
+}
+
+enum State {
+    Active(u64),
+    Finished,
+    Closed,
 }
 
 /// One authenticated attempt on the authorized handle retained after planning.
@@ -21,7 +29,7 @@ pub struct Sender<'a, R> {
     source: &'a mut R,
     manifest: &'a Manifest<'a>,
     attempt: Attempt,
-    last_number: Option<u64>,
+    state: State,
     served: Vec<u8>,
     buffer: Vec<u8>,
 }
@@ -32,16 +40,41 @@ impl<'a, R: Read + Seek> Sender<'a, R> {
             source,
             manifest,
             attempt,
-            last_number: Some(0),
+            state: State::Active(0),
             served: vec![0; manifest.layout().count().div_ceil(8) as usize],
             buffer: Vec::new(),
         }
     }
 
+    pub(crate) fn transport_error(&mut self, error: io::Error) -> Error {
+        self.state = State::Closed;
+        Error::Transport(error)
+    }
+
+    fn close_and_take_last_number(&mut self) -> Result<u64, Error> {
+        match std::mem::replace(&mut self.state, State::Closed) {
+            State::Active(last) => Ok(last),
+            State::Finished | State::Closed => Err(Error::Inactive),
+        }
+    }
+
+    /// Accept the end of requests. Confirmation may follow. Later requests fail.
+    pub(crate) fn finish(&mut self, attempt: Attempt, last_number: u64) -> Result<(), Error> {
+        let last = self.close_and_take_last_number()?;
+        if attempt != self.attempt {
+            return Err(Error::WrongAttempt);
+        }
+        if last_number != last {
+            return Err(Error::WrongEnd);
+        }
+        self.state = State::Finished;
+        Ok(())
+    }
+
     /// Accept requests in control-channel order. Chunk indices may arrive in
     /// any order. An error permanently closes this attempt.
     pub fn serve(&mut self, request: Request) -> Result<&[u8], Error> {
-        let last = self.last_number.take().ok_or(Error::Inactive)?;
+        let last = self.close_and_take_last_number()?;
         if request.attempt != self.attempt {
             return Err(Error::WrongAttempt);
         }
@@ -78,7 +111,7 @@ impl<'a, R: Read + Seek> Sender<'a, R> {
             return Err(Error::SourceChanged);
         }
         *slot |= bit;
-        self.last_number = Some(request.number);
+        self.state = State::Active(request.number);
         Ok(&self.buffer)
     }
 }
