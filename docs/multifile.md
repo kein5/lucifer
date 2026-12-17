@@ -1,0 +1,64 @@
+# Single-file support for batch transfers
+
+This inventory covers the single-file code at `7012ba4`. The
+[first release design](design.md) describes the intended behavior.
+Batch syntax, scheduling, failure policy and resume rules remain open.
+
+## What a caller can run
+
+[The CLI](../src/main.rs) checks two operands for `push` and `pull`.
+A valid invocation exits with 8 before opening a file. Invalid usage,
+including `--batch`, `--dry-run` and `agent --stdio`, exits with 2.
+For example, the parser rejects `lab:../a` but accepts `lab:CON`.
+It cannot tell whether two names refer to the same file or check
+whether the parent directories are safe. No command connects the following steps over SSH or QUIC.
+
+## What one job can prove
+
+| Step | Available evidence | Work left to the caller |
+| --- | --- | --- |
+| Plan | Linux [`RootedSource`](../src/sender/linux/rooted.rs) retains one file and rechecks its path on transfer. [`plan`](../src/plan.rs) builds one manifest and checks an optional digest. | Authorize the root, check portable names and make the original manifest available for queries. |
+| Checkpoint | [`Batch`](../src/recovery/checkpoint/batch.rs) groups chunk requests for one coordinator and manifest. Each request identifies the job, attempt nonce, request number and chunk. | Route replies and acknowledgments to that attempt. Keep the file list separate. |
+| Publish | [`Coordinator::commit`](../src/recovery/checkpoint/publication.rs) verifies the stage, syncs intent, requests a no-replace rename, syncs publication and records a receipt. | Supply a locked store. Keep each file's outcome separate from its failure cause. |
+| Resume before publication | [`recover`](../src/recovery.rs) checks the binding and rehashes recorded ranges. | Establish that the stage belongs to the job, replay the journal and persist corrections before reuse. |
+
+On Linux, [`LinuxStore::recover`](../src/recovery/checkpoint/publication/linux.rs)
+reopens the stage under the destination lock and syncs the corrected
+generation. The caller supplies the journal loader.
+
+A rename with an unknown outcome returns `Unknown`. A failed publication
+sync or receipt sync after rename returns `PublishedUncertain`. Both
+carry an I/O error. An I/O code alone loses this distinction. The CLI
+does not yet map library failures such as `plan::Error::SourceChanged`
+to the exit codes in section 2 of the design.
+
+## What a retry can learn
+
+[`reconcile`](../src/recovery/reconcile.rs) takes the original manifest,
+a request binding and receiver evidence under the lock. The binding includes
+the job, both principals, direction, source, parent identity, final name,
+manifest ID, optional expectation and no-replace policy. A job ID alone
+cannot answer a query.
+
+For a matching intent, the matching stage alone calls for `ReverifyStage`. The
+matching final file alone calls for `FinishSync` after readback. A matching
+receipt and final file can yield `Completed` after readback. With a valid intent
+or receipt, a different final identity yields `Conflict`.
+Readback can fail even on the same identity.
+
+A missing or expired record yields `Unknown`. It cannot prove that a file
+never started. The caller supplies the expiry classification. The design's
+seven-day retention period requires a receipt store and a clock outside
+this function. The CLI has no persistent index or authenticated query path.
+
+## Limits apply to one file
+
+- [`Layout`](../src/layout.rs) allows 1 TiB in at most 262,144 chunks
+  of 4 MiB. The last chunk can be shorter.
+- [Manifest v1](../src/manifest.rs) accepts at most 9 MiB of input.
+  The largest valid encoding uses 50 header bytes and 262,144 digests of
+  32 bytes each, or 8,388,658 bytes.
+- [A checkpoint](../src/recovery/checkpoint.rs) holds up to 16 chunk
+  indices. At most eight requests can be outstanding per coordinator.
+  Two independent coordinators can therefore have 16 outstanding requests.
+  The library enforces no shared memory budget or file concurrency limit.
