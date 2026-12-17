@@ -61,7 +61,6 @@ impl<'a> RootedSource<'a> {
         })
     }
 
-    /// Return success from `send` only after the request stream ends.
     /// Send `CONF` after final revalidation, then
     /// require `DONE` for the planned file digest.
     pub fn transfer_over_stdio<I: Read, O: Write>(
@@ -70,13 +69,14 @@ impl<'a> RootedSource<'a> {
         number: u64,
         input: &mut I,
         output: &mut O,
-        send: impl FnOnce(&mut Sender<'_, File>, &mut I, &mut O) -> Result<(), crate::sender::Error>,
     ) -> Result<(), StdioError> {
         let digest = *Manifest::parse(self.canonical(), None)
             .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))?
             .file_digest();
         let confirmed = self
-            .transfer(attempt, |sender| send(sender, input, output))
+            .transfer(attempt, |sender| {
+                crate::chunk::serve_all(&mut *input, &mut *output, sender)
+            })
             .map_err(StdioError::Source)?;
         confirmation::write(output, number, confirmed).map_err(StdioError::OutcomeUnknown)?;
         confirmation::read_completion(input, attempt, number, digest)
@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn missing_parent_allows_serving_from_handle_but_blocks_confirmation() -> std::io::Result<()> {
-        use crate::recovery::checkpoint::batch::Request;
+        use crate::{chunk, layout::Layout, recovery::checkpoint::batch::Request};
 
         let dir = std::env::temp_dir().join(format!("lucifer-missing-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -221,26 +221,52 @@ mod tests {
             number: 1,
             index: 0,
         };
+        let mut input = Vec::new();
+        chunk::request(&mut input, request)?;
+        chunk::finish(&mut input, attempt, 1)?;
         let mut output = Vec::new();
-        let result = planned.transfer_over_stdio(
-            attempt,
-            2,
-            &mut std::io::empty(),
-            &mut output,
-            |sender, _, output| {
-                output.extend_from_slice(sender.serve(request)?);
-                Ok(())
-            },
-        );
+        let result = planned.transfer_over_stdio(attempt, 2, &mut &input[..], &mut output);
         fs::remove_dir_all(dir)?;
-        assert_eq!(output, b"abc");
+        let mut replies = &output[..];
+        assert_eq!(
+            chunk::read_reply(&mut replies, request, Layout::new(3).unwrap())?,
+            b"abc"
+        );
+        assert!(replies.is_empty());
         assert!(matches!(result, Err(StdioError::Source(Error::Changed))));
         Ok(())
     }
 
     #[test]
+    fn missing_end_frame_blocks_confirmation() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lucifer-no-end-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let planned = RootedSource::plan(&root, "data", None).unwrap();
+        let mut output = Vec::new();
+        let result = planned.transfer_over_stdio(
+            Attempt { job: 1, nonce: 2 },
+            3,
+            &mut std::io::empty(),
+            &mut output,
+        );
+        fs::remove_dir_all(dir)?;
+        assert!(
+            matches!(
+                &result,
+                Err(StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "{result:?}"
+        );
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn stdio_confirmation_requires_the_matching_completion() -> std::io::Result<()> {
-        use crate::recovery::checkpoint::batch::Request;
+        use crate::{chunk, layout::Layout, recovery::checkpoint::batch::Request};
 
         let dir = std::env::temp_dir().join(format!("lucifer-stdio-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -256,30 +282,30 @@ mod tests {
             frame.extend(digest);
             frame
         };
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        let mut requests = Vec::new();
+        chunk::request(&mut requests, request)?;
+        chunk::finish(&mut requests, attempt, 1)?;
         let done = frame(b"DONE", blake3::hash(b"abc").as_bytes());
         let mut results = Vec::new();
-        for input in [done.as_slice(), &[]] {
+        for completion in [done.as_slice(), &[]] {
             let planned = RootedSource::plan(&root, "data", None).unwrap();
             let id = crate::manifest::Manifest::parse(planned.canonical(), None)
                 .unwrap()
                 .id();
-            let mut input = input;
+            let input = [&requests[..], completion].concat();
             let mut output = Vec::new();
-            let result = planned.transfer_over_stdio(
-                attempt,
-                3,
-                &mut input,
-                &mut output,
-                |sender, _, output| {
-                    output.extend_from_slice(sender.serve(Request {
-                        attempt,
-                        number: 1,
-                        index: 0,
-                    })?);
-                    Ok(())
-                },
+            let result = planned.transfer_over_stdio(attempt, 3, &mut &input[..], &mut output);
+            let mut replies = &output[..];
+            assert_eq!(
+                chunk::read_reply(&mut replies, request, Layout::new(3).unwrap())?,
+                b"abc"
             );
-            assert_eq!(output, [&b"abc"[..], &frame(b"CONF", &id)].concat());
+            assert_eq!(replies, frame(b"CONF", &id));
             results.push(result);
         }
         fs::remove_dir_all(dir)?;
