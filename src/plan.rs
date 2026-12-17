@@ -192,6 +192,22 @@ mod tests {
     }
 
     #[test]
+    fn preserve_read_error_after_interrupted_eof_probe() {
+        struct Probe(io::ErrorKind);
+        impl Read for Probe {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let kind = self.0;
+                self.0 = io::ErrorKind::PermissionDenied;
+                Err(kind.into())
+            }
+        }
+
+        let mut input = b"abc".as_slice().chain(Probe(io::ErrorKind::Interrupted));
+        let result = plan(&mut input, Layout::new(3).unwrap(), None);
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied));
+    }
+
+    #[test]
     fn retry_interrupted_chunk_reads_and_eof_probes() {
         struct InterruptedReader {
             interrupts_left: usize,
