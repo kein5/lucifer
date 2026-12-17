@@ -239,7 +239,7 @@ mod tests {
                 ..Store::default()
             },
             map,
-            1,
+            u64::MAX, // Verification needs no further checkpoint.
             9,
         );
         let result = receiver.verify(

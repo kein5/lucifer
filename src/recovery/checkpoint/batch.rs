@@ -66,11 +66,18 @@ impl<S: StageStore> Coordinator<S> {
 }
 
 impl<S: StageStore> Batch<'_, S> {
+    // A timer flush can consume the last generation with replies still in flight.
+    // Leave the coordinator active for final readback of a complete bitmap.
+    fn require_checkpoint_capacity(&self) -> Result<(), Error> {
+        match self.receiver.generation {
+            None | Some(u64::MAX) => Err(Error::Inactive),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Keep at most eight payloads in flight across checkpoint boundaries.
     pub fn request(&mut self, attempt: Attempt, index: u32) -> Result<Request, Error> {
-        if self.receiver.generation.is_none() {
-            return Err(Error::Inactive);
-        }
+        self.require_checkpoint_capacity()?;
         if attempt != self.receiver.attempt() {
             return Err(Error::WrongAttempt);
         }
@@ -101,9 +108,7 @@ impl<S: StageStore> Batch<'_, S> {
     }
 
     pub fn receive(&mut self, reply: Request, bytes: &[u8]) -> Result<(), Error> {
-        if self.receiver.generation.is_none() {
-            return Err(Error::Inactive);
-        }
+        self.require_checkpoint_capacity()?;
         let outstanding = &mut self.receiver.requests.outstanding;
         let Some(pos) = outstanding.iter().position(|r| *r == reply) else {
             self.receiver.generation = None;
@@ -252,6 +257,59 @@ mod tests {
     }
 
     const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
+
+    #[test]
+    fn exhausted_generation_cannot_assign_or_write_another_chunk() {
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        coordinator.generation = Some(u64::MAX);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        assert!(matches!(batch.request(ATTEMPT, 0), Err(Error::Inactive)));
+        drop(batch);
+        assert_eq!(coordinator.store.data.get_ref(), b"old");
+        assert_eq!(coordinator.requests.last, 0);
+        assert!(coordinator.requests.outstanding.is_empty());
+        assert!(coordinator.store.logged.is_empty());
+    }
+
+    #[test]
+    fn last_checkpoint_blocks_an_outstanding_reply_before_stage_access() {
+        let layout = Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap();
+        let payload = vec![1; CHUNK_SIZE as usize];
+        let encoded = crate::manifest::encode(
+            layout,
+            &[0; 32],
+            &[
+                *blake3::hash(&payload).as_bytes(),
+                *blake3::hash(b"x").as_bytes(),
+            ],
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut coordinator = receiver(&manifest);
+        coordinator.generation = Some(u64::MAX - 1);
+        let mut batch = coordinator.batch(&manifest).unwrap();
+        let late = batch.request(ATTEMPT, 0).unwrap();
+        let ready = batch.request(ATTEMPT, 1).unwrap();
+        batch.receive(ready, b"x").unwrap();
+        let deadline = batch.deadline().unwrap();
+        let ack = batch.flush_if_due(deadline, false).unwrap().unwrap();
+        assert_eq!(ack.generation(), u64::MAX);
+        assert!(ack.requests().eq([ready]));
+        assert!(matches!(
+            batch.receive(late, &payload),
+            Err(Error::Inactive)
+        ));
+        assert!(batch.deadline().is_none());
+        drop(batch);
+        assert_eq!(coordinator.store.data.position(), u64::from(CHUNK_SIZE) + 1);
+        assert!(coordinator.requests.outstanding == [late]);
+        assert_eq!(coordinator.generation, Some(u64::MAX));
+        assert_eq!(&coordinator.store.data.get_ref()[..3], b"old");
+        assert_eq!(coordinator.store.logged, [1]);
+        assert!(coordinator.bitmap().missing().eq([0]));
+    }
 
     #[test]
     fn wrong_first_job_cannot_claim_a_recovered_range() {
