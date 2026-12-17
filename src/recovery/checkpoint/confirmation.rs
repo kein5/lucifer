@@ -1,6 +1,6 @@
-//! Exchange source and publication confirmations on an authenticated stream.
+//! Exchange start permission, source and publication confirmations on an authenticated stream.
 //! A big-endian u32 body length precedes the job, nonce, control request number
-//! (all big-endian), then `CONF` and the manifest ID or `DONE` and the file digest.
+//! (all big-endian), then `STRT` or `CONF` and the manifest ID, or `DONE` and the file digest.
 //! Abort the attempt on error. Without a valid completion, the sender must query the receiver.
 
 use super::{Digest, SourceConfirmation, batch::Attempt};
@@ -68,6 +68,28 @@ pub fn read_completion(
     file_digest: Digest,
 ) -> io::Result<()> {
     check(input, encode(attempt, number, b"DONE", file_digest))
+}
+
+/// Grant a push receiver permission to start over its authenticated SSH stdio.
+/// Call only after the P-05 start record for this job is synced.
+pub fn write_start(
+    output: &mut impl Write,
+    attempt: Attempt,
+    number: u64,
+    manifest_id: Digest,
+) -> io::Result<()> {
+    send(output, attempt, number, b"STRT", manifest_id)
+}
+
+/// Require start permission for this attempt, control number and manifest.
+/// Read it only from the authenticated SSH stdio of a push.
+pub fn read_start(
+    input: &mut impl Read,
+    attempt: Attempt,
+    number: u64,
+    manifest_id: Digest,
+) -> io::Result<()> {
+    check(input, encode(attempt, number, b"STRT", manifest_id))
 }
 
 fn check(input: &mut impl Read, expected: [u8; FRAME]) -> io::Result<()> {
@@ -157,6 +179,23 @@ mod tests {
             input[at] ^= 1;
             assert_eq!(rejected(&input), (io::ErrorKind::InvalidData, 80));
         }
+    }
+
+    #[test]
+    fn start_permission_is_a_flushed_strt_frame_that_confirmation_rejects() {
+        let mut start = frame();
+        start[44..48].copy_from_slice(b"STRT");
+        let mut output = io::BufWriter::new(Vec::new());
+        write_start(&mut output, attempt(), NUMBER, manifest_id()).unwrap();
+        assert!(output.buffer().is_empty());
+        assert_eq!(*output.get_ref(), start);
+
+        let mut input = io::Cursor::new(start.as_slice());
+        read_start(&mut input, attempt(), NUMBER, manifest_id()).unwrap();
+        assert_eq!(input.position(), 80);
+        assert_eq!(rejected(&start), (io::ErrorKind::InvalidData, 80));
+        let conf = read_start(&mut frame().as_slice(), attempt(), NUMBER, manifest_id());
+        assert_eq!(conf.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
