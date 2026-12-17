@@ -162,6 +162,7 @@ mod tests {
         for error in [
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::WouldBlock,
         ] {
             let mut source = FailingSource {
                 prefix: Cursor::new(b"a"),
