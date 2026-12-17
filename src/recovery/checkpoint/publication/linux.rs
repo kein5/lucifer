@@ -1,6 +1,7 @@
 mod capacity;
 mod namespace;
 mod quota;
+pub mod receiver;
 mod stage;
 
 use super::{
