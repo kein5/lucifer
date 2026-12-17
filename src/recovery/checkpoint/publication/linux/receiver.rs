@@ -192,34 +192,39 @@ mod tests {
         fs::write(dir.join("source"), b"payload")?;
         let parent = File::open(&dir)?;
         let source = RootedSource::plan(&parent, "source", None).unwrap();
-        let attempt = Attempt { job: 7, nonce: 91 };
         let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
             let (sender, peer) = UnixStream::pair()?;
             let timeout = Some(std::time::Duration::from_secs(10));
             sender.set_read_timeout(timeout)?;
             peer.set_read_timeout(timeout)?;
-            let canonical = match direction {
+            let attempt = match direction {
                 Direction::Push => {
-                    let bytes = source.canonical().to_vec();
-                    let id = Manifest::parse(&bytes, None).unwrap().id();
+                    let pending = crate::initiator::PendingJob::open(&parent, b"push")?;
+                    let attempt = pending.new_attempt()?;
+                    let request = Binding {
+                        job: attempt.job,
+                        ..fixture_binding(&Manifest::parse(source.canonical(), None).unwrap())
+                    };
                     scope.spawn(move || {
-                        confirmation::write_start(&mut &sender, attempt, 2, id).unwrap();
-                        source
-                            .transfer_over_stdio(attempt, 3, &mut &sender, &mut &sender)
+                        let outcome = pending
+                            .push_over_stdio(&request, attempt, source, &mut &sender, &mut &sender)
                             .unwrap();
+                        outcome.transfer.unwrap();
                     });
-                    bytes
+                    attempt
                 }
                 Direction::Pull => {
+                    let attempt = Attempt { job: 7, nonce: 91 };
                     scope.spawn(move || {
                         let mut output = io::BufWriter::new(&sender);
                         source
                             .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
                             .unwrap();
                     });
-                    crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap()
+                    attempt
                 }
             };
+            let canonical = crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap();
             let manifest = Manifest::parse(&canonical, None).unwrap();
             let request = Binding {
                 job: attempt.job,
@@ -233,8 +238,8 @@ mod tests {
                 attempt.nonce,
                 match direction {
                     Direction::Push => ReceiveControl::Push {
-                        start: 2,
-                        completion: 3,
+                        start: 3,
+                        completion: 4,
                     },
                     Direction::Pull => ReceiveControl::Pull { completion: 3 },
                 },
