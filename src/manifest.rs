@@ -125,6 +125,19 @@ mod tests {
     }
 
     #[test]
+    fn reject_versions_adjacent_to_v1() {
+        for version in [0u16, 2] {
+            let mut bytes = fixture();
+            bytes[..2].copy_from_slice(&version.to_be_bytes());
+            assert_eq!(
+                Manifest::parse(&bytes, None).unwrap_err(),
+                Error::UnsupportedVersion,
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
     fn encode_matches_independent_vector() {
         let layout = Layout::new(4_194_305).unwrap();
         assert_eq!(
