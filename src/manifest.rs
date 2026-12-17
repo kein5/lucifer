@@ -147,6 +147,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_file_manifest_id_matches_portable_c_vector() {
+        let file = blake3::hash(b"");
+        let bytes = encode(Layout::new(0).unwrap(), file.as_bytes(), &[]).unwrap();
+        let id = Manifest::parse(&bytes, None).unwrap().id();
+        assert_eq!(
+            blake3::Hash::from(id).to_hex().as_str(),
+            "c7019d3e41445d179d0b6600e8d33f09a4f1a0d939b745b7e62c04ebe1b5c936"
+        );
+    }
+
+    #[test]
     fn round_trip_repeated_digests_at_boundaries() {
         for size in [0, 1, 4_194_303, 4_194_304, 8_388_608, 1 << 40] {
             let layout = Layout::new(size).unwrap();
