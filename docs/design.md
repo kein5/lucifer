@@ -356,16 +356,17 @@ commit evidence automatically.
 **Result query (P-05).** When a repeated request matches a pending entry
 in the local index, query the receiver by saved job ID before reopening or
 rehashing the source. Use authenticated SSH for push and the local receiver
-for pull. Inspect the evidence under the destination lock. If a durable
-record proves the receiver could not have started, resume planning with
-the saved job ID. An index entry alone does not prove this.
+for pull. Under the destination lock, check the binding
+and follow the recovery table. If only the index entry survives, report
+unknown and preserve it. The entry alone cannot prove the receiver never
+started.
 
-Otherwise check the binding and follow the recovery table. If publication
-is possible and the original binding or manifest is unavailable, preserve
-the evidence and report unknown. Confirm the original job only after
-checking the receipt against the final file's identity and digest, even
-if the source has moved or changed. Only a confirmed unpublished job may
-proceed to source validation and planning for another transfer attempt.
+If publication is possible and the original binding or manifest is
+unavailable, preserve the evidence and report unknown. Confirm the
+original job only after checking the receipt against the final file's
+identity and digest, even if the source has moved or changed. Only a
+confirmed unpublished job may proceed to source validation and planning
+for another transfer attempt.
 
 ## 6. Boundaries and dependency review
 
@@ -489,8 +490,8 @@ Repeat the retry with one change per run.
   failure (5). In all three cases, preserve the files and stop before
   opening the source.
 - Start instead from a verified, resumable stage before publication intent.
-  Remove the source. Expect source validation to fail without publication
-  or loss of the stage.
+  Change the source so its digest differs from the saved plan. Expect a
+  source change (10). Preserve the stage and leave the final name absent.
 
 ### Recovery acceptance (P-03)
 
@@ -532,6 +533,6 @@ evidence and consequences here.
 | Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
 | Linux quota (363, 2026-12-16) | Enforce effective-user limits when available. Unsupported queries leave allocation risk. | Blocking unsupported systems prevents staging. Grace periods can expire during a transfer. |
 | Journal repair (P-03, 2026-12-16) | Sync proven tail repair and full replacement snapshots. Extra reads, log growth and directory syncs buy repeatable recovery. | Skipping a torn suffix can hide later appends. Merging older bits can revive damaged ranges. |
-| Result query (P-05, 2026-12-16) | Query before reading the source. A retry can require a full read of the final file. | Rebuilding the plan first prevents confirmation after source removal. |
+| Result query (P-05, 2026-12-16) | Query before reading the source. A retry can require a full read of the final file. Success confirms the original job even if the source now differs. | Rebuilding the plan first prevents confirmation after source removal. |
 | Publication | Exclusive root, immutable input and atomic no-replace. Limits supported destinations. | Overwrite and shared directories require a stronger concurrency contract. |
 | License | Apache-2.0 for original work, MIT notice for pstack. Audit each release graph. | MIT alone is shorter but lacks the same explicit patent terms. |
