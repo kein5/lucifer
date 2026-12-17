@@ -90,6 +90,29 @@ operation or version, 9 for I/O, 10 for source change and 130 for interruption.
 Preserve the first known cause. Always distinguish unpublished, published with
 uncertain durability, completed and unknown in diagnostics.
 
+### Resume progress (P-04)
+
+Show which phases are active among `planning`, `resume-verification`, `transfer`,
+`final-verification`, `publication` and `receipt-confirmation`. At 100% payload
+transfer, keep showing any unfinished work. Report success only after the
+caller confirms completion.
+
+Measure both delays from the start of the retry. Record when the sender
+starts sending the first missing range and when the caller confirms completion.
+If no ranges are missing, report `N/A` for the first delay and still time
+confirmation. Count payload bytes sent during the retry separately.
+
+Record start and end events, work completed and bytes requested for reads
+and writes per phase. Phases can overlap. Measure total elapsed time directly.
+Report bytes reread and time spent on saved ranges separately from the final
+readback before publication. Keep application I/O separate from available OS
+disk counters. Cached reads need not reach the disk.
+
+Distinguish waits for buffers, unsynced data budget, network, hashing, writes
+and syncs. Report peak memory separately for the application and SSH
+processes at each endpoint. Keep all verification steps even when size and
+timestamps match.
+
 ## 3. SSH control and route selection
 
 SSH carries version negotiation, authorization, the manifest, range requests,
@@ -476,6 +499,13 @@ ranges, verification and exit outcome. Exclude secrets and sensitive paths.
 | REC-06 | Interrupt index, stage and internal directory creation at every boundary. Reconcile names and records without inferring success from absence. |
 | REC-07 | Interrupt rename, parent sync and receipt persistence on both sides of each step. Diagnose the actual publication state and never replace an existing name. |
 
+### Resume progress acceptance (P-04)
+
+| Case | Injection and required observation |
+| --- | --- |
+| OBS-01 | Vary the interruption point and cache state. Record both delays, retry payload bytes and the bytes and time for each verification phase separately. |
+| OBS-02 | Resume with no missing ranges. Delay final readback and sync. Show `N/A` for time to first send and the unfinished phase even at 100% payload. Record elapsed time through confirmation. |
+
 ## 8. First release decisions
 
 Decisions of 2026-12-15, amended 2026-12-16. Changes to these choices require recording the
@@ -490,6 +520,7 @@ evidence and consequences here.
 | Fallback | SSH stdio, also the first implementation milestone. Lower observed throughput. | Live switching adds overlapping writer and authorization risks. |
 | Liveness (P-01, 2026-12-16) | Maintain both active channels and time actual work separately. Costs probe traffic and tuning. | A single timer can interrupt long verification or let probes conceal a stall. |
 | Flow (P-02, 2026-12-16) | Recycle payloads while tracking unsynced ranges separately. Costs bounded metadata and accounting. | Holding eight buffers until ACK can stall at 32 MiB before a full batch. |
+| Resume progress (P-04) | Record phase events and I/O counters. This adds accounting work. | Retry payload alone hides time spent rereading data and confirming publication. |
 | Integrity | Fixed 4 MiB BLAKE3 chunks and independent whole-file readback. Costs extra reads. | Prefix-only resume has smaller state but discards valid work after damage. |
 | Recovery | Receiver-owned bitmap, synced journal and queryable receipts. Requires private storage. | A length or success code cannot prove range integrity or resolve a lost reply. |
 | Checkpoint delta (363, 2026-12-16) | Fixed 109-byte LCP1 records keep boundaries stable at the cost of padding. | Variable lengths let a damaged count shift the next boundary. |
