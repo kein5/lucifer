@@ -1,6 +1,19 @@
-use super::{Attempt, Digest, Error, File, Sender, Source, SourceConfirmation, Stamp};
-use crate::linux::lookup;
-use std::ffi::CString;
+use super::{
+    Attempt, Digest, Error, File, Manifest, Sender, Source, SourceConfirmation, Stamp, plan,
+};
+use crate::{linux::lookup, recovery::checkpoint::confirmation};
+use std::{
+    ffi::CString,
+    io::{self, Read, Write},
+};
+
+#[derive(Debug)]
+pub enum StdioError {
+    /// Transfer or source revalidation failed before `CONF` was sent.
+    Source(Error),
+    /// The receiver may have published. Query it before retrying.
+    OutcomeUnknown(io::Error),
+}
 
 /// Retain the authorized root and relative name through final revalidation.
 pub struct RootedSource<'a> {
@@ -46,6 +59,28 @@ impl<'a> RootedSource<'a> {
         self.source.transfer(attempt, send, || {
             lookup(self.root, &self.path, libc::O_PATH)?.metadata()
         })
+    }
+
+    /// Return success from `send` only after the request stream ends.
+    /// Send `CONF` after final revalidation, then
+    /// require `DONE` for the planned file digest.
+    pub fn transfer_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        number: u64,
+        input: &mut I,
+        output: &mut O,
+        send: impl FnOnce(&mut Sender<'_, File>, &mut I, &mut O) -> Result<(), crate::sender::Error>,
+    ) -> Result<(), StdioError> {
+        let digest = *Manifest::parse(self.canonical(), None)
+            .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))?
+            .file_digest();
+        let confirmed = self
+            .transfer(attempt, |sender| send(sender, input, output))
+            .map_err(StdioError::Source)?;
+        confirmation::write(output, number, confirmed).map_err(StdioError::OutcomeUnknown)?;
+        confirmation::read_completion(input, attempt, number, digest)
+            .map_err(StdioError::OutcomeUnknown)
     }
 }
 
@@ -186,14 +221,73 @@ mod tests {
             number: 1,
             index: 0,
         };
-        let mut payload = Vec::new();
-        let result = planned.transfer(attempt, |sender| {
-            payload.extend_from_slice(sender.serve(request)?);
-            Ok(())
-        });
+        let mut output = Vec::new();
+        let result = planned.transfer_over_stdio(
+            attempt,
+            2,
+            &mut std::io::empty(),
+            &mut output,
+            |sender, _, output| {
+                output.extend_from_slice(sender.serve(request)?);
+                Ok(())
+            },
+        );
         fs::remove_dir_all(dir)?;
-        assert_eq!(payload, b"abc");
-        assert!(matches!(result, Err(Error::Changed)));
+        assert_eq!(output, b"abc");
+        assert!(matches!(result, Err(StdioError::Source(Error::Changed))));
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_confirmation_requires_the_matching_completion() -> std::io::Result<()> {
+        use crate::recovery::checkpoint::batch::Request;
+
+        let dir = std::env::temp_dir().join(format!("lucifer-stdio-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("data"), b"abc")?;
+        let root = File::open(&dir)?;
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let frame = |tag: &[u8; 4], digest: &[u8]| {
+            let mut frame = 76u32.to_be_bytes().to_vec();
+            frame.extend(1u128.to_be_bytes());
+            frame.extend(2u128.to_be_bytes());
+            frame.extend(3u64.to_be_bytes());
+            frame.extend(tag);
+            frame.extend(digest);
+            frame
+        };
+        let done = frame(b"DONE", blake3::hash(b"abc").as_bytes());
+        let mut results = Vec::new();
+        for input in [done.as_slice(), &[]] {
+            let planned = RootedSource::plan(&root, "data", None).unwrap();
+            let id = crate::manifest::Manifest::parse(planned.canonical(), None)
+                .unwrap()
+                .id();
+            let mut input = input;
+            let mut output = Vec::new();
+            let result = planned.transfer_over_stdio(
+                attempt,
+                3,
+                &mut input,
+                &mut output,
+                |sender, _, output| {
+                    output.extend_from_slice(sender.serve(Request {
+                        attempt,
+                        number: 1,
+                        index: 0,
+                    })?);
+                    Ok(())
+                },
+            );
+            assert_eq!(output, [&b"abc"[..], &frame(b"CONF", &id)].concat());
+            results.push(result);
+        }
+        fs::remove_dir_all(dir)?;
+        assert!(matches!(results[0], Ok(())));
+        assert!(matches!(
+            &results[1],
+            Err(StdioError::OutcomeUnknown(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
         Ok(())
     }
 }
