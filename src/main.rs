@@ -50,6 +50,13 @@ fn drive_path(bytes: &[u8]) -> bool {
 
 fn local(value: &OsStr) -> bool {
     let bytes = value.as_encoded_bytes();
+    #[cfg(target_os = "linux")]
+    if matches!(
+        bytes.rsplit(|&b| b == b'/').next(),
+        Some(b"" | b"." | b"..")
+    ) {
+        return false;
+    }
     !bytes.is_empty()
         && !bytes.starts_with(b"-")
         && (!bytes.contains(&b':') || bytes.starts_with(b"./") || drive_path(bytes))

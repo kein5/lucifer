@@ -61,6 +61,8 @@ fn non_utf8_local_paths_still_obey_operand_rules() {
     let remote = OsStr::new("lab:remote-secret");
     for (local, code) in [
         (OsStr::from_bytes(b"secret-\xff"), 8),
+        #[cfg(target_os = "linux")]
+        (OsStr::from_bytes(b"secret-\xff/"), 2),
         (OsStr::from_bytes(b"./lab:secret-\xff"), 8),
         (OsStr::from_bytes(b"C:/secret-\xff"), 8),
         (OsStr::from_bytes(b"lab:secret-\xff"), 2),
@@ -303,6 +305,16 @@ fn remote_paths_reject_reserved_device_components() {
         check(&["push", "local", remote], 8);
         check(&["pull", remote, "local"], 8);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_directory_operands_fail_before_ssh() {
+    for local in [".", "..", "dir/", "dir/.", "dir/.."] {
+        check(&["push", local, "missing:secret"], 2);
+        check(&["pull", "missing:secret", local], 2);
+    }
+    check(&["push", "dir/./file", "missing:secret"], 4);
 }
 
 #[cfg(target_os = "linux")]
