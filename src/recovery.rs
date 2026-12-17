@@ -115,19 +115,20 @@ fn revalidate_ranges(
         persist(&mut std::iter::empty())?;
         return Ok(map);
     }
-    let mut buffer = vec![0; layout.size().min(u64::from(CHUNK_SIZE)) as usize];
+    let mut buffer = Vec::with_capacity(layout.size().min(u64::from(CHUNK_SIZE)) as usize);
     for index in 0..layout.count() {
         if !map.has(index) {
             continue;
         }
         let range = layout.range(index).unwrap();
         stage.seek(SeekFrom::Start(range.start))?;
-        let chunk = &mut buffer[..(range.end - range.start) as usize];
-        let intact = match stage.read_exact(chunk) {
-            Ok(()) => Some(blake3::hash(chunk).as_bytes()) == manifest.chunk_digest(index),
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
-            Err(e) => return Err(e),
-        };
+        let len = range.end - range.start;
+        // A short successful read means missing data. Preserve errors reported
+        // by the reader itself, even UnexpectedEof, before correcting progress.
+        buffer.clear();
+        let read = stage.take(len).read_to_end(&mut buffer)?;
+        let intact = read as u64 == len
+            && Some(blake3::hash(&buffer).as_bytes()) == manifest.chunk_digest(index);
         map.set(index, intact);
     }
     persist(&mut (0..layout.count()).filter(|&index| map.has(index)))?;
@@ -173,6 +174,43 @@ mod tests {
             Err(io::ErrorKind::StorageFull.into())
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn partial_read_errors_abort_recovery_without_persisting() {
+        struct Stage {
+            data: Cursor<&'static [u8]>,
+            error: io::ErrorKind,
+        }
+        impl Seek for Stage {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.data.seek(pos)
+            }
+        }
+        impl Read for Stage {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.data.position() == 1 {
+                    return Err(self.error.into());
+                }
+                self.data.read(buf)
+            }
+        }
+
+        let encoded = fixture(b"ab");
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        for error in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let mut stage = Stage {
+                data: Cursor::new(b"a"),
+                error,
+            };
+            let result = revalidate(&manifest, &mut stage, &[0], |_| {
+                panic!("must not persist after a read error")
+            });
+            assert_eq!(result.unwrap_err().kind(), error);
+        }
     }
 
     #[test]
