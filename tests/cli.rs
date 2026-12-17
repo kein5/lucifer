@@ -1,15 +1,24 @@
 use std::{ffi::OsStr, fmt::Debug, process::Command};
 
+fn xfer() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xfer"));
+    command
+        .env(
+            "PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+        )
+        .env("XFER", env!("CARGO_BIN_EXE_xfer"));
+    command
+}
+
 fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
-    let output = Command::new(env!("CARGO_BIN_EXE_xfer"))
-        .args(args)
-        .output()
-        .unwrap();
+    let output = xfer().args(args).output().unwrap();
     assert_eq!(output.status.code(), Some(code), "{args:?}");
     assert!(output.stdout.is_empty());
     let message = String::from_utf8(output.stderr).unwrap();
     let prefix = match code {
         2 => "xfer: unpublished: usage:",
+        4 => "xfer: unpublished: SSH",
         8 => "xfer: unpublished: file transfer is unavailable",
         _ => panic!("missing diagnostic expectation for exit {code}"),
     };
@@ -296,6 +305,38 @@ fn remote_paths_reject_reserved_device_components() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_failures_are_distinct_from_an_unsupported_transfer() {
+    check(&["push", "local", "missing:secret"], 4);
+    check(&["pull", "noisy:secret", "local"], 4);
+    check(&["pull", "lab:secret $(echo file)", "local"], 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_name_must_fit_the_request_frame() {
+    let mut remote = format!("lab:{}", "a".repeat(65536 - 41));
+    check(&["push", "local", &remote], 8);
+    remote.push('a');
+    check(&["push", "local", &remote], 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn incompatible_agent_is_distinct_from_an_unsupported_transfer() {
+    let output = xfer()
+        .args(["pull", "incompatible:secret", "local"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8));
+    assert_eq!(
+        output.stderr,
+        b"xfer: unpublished: unsupported SSH agent protocol\n"
+    );
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn remote_paths_exclude_staging_components_but_allow_similar_names() {
     for (remote, code) in [
@@ -307,5 +348,23 @@ fn remote_paths_exclude_staging_components_but_allow_similar_names() {
     ] {
         check(&["push", "local", remote], code);
         check(&["pull", remote, "local"], code);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_stderr_does_not_change_ssh_exit_codes() {
+    for (args, expected) in [
+        (&["agent", "--stdio"][..], 4),
+        (&["push", "local", "missing:file"], 4),
+        (&["pull", "lab:file", "local"], 8),
+        (&["push", "local", "incompatible:file"], 8),
+        (&["push"], 2),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = xfer().args(args).stderr(writer).output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{args:?}");
+        assert!(output.stdout.is_empty());
     }
 }

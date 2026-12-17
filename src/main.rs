@@ -1,23 +1,53 @@
+#[cfg(target_os = "linux")]
+mod control;
+
 use lucifer_xfer::recovery::checkpoint::publication::is_staging_name;
-use std::{env, ffi::OsStr, process::ExitCode};
+use std::{env, ffi::OsStr, io::Write, process::ExitCode};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    if let (Some(command), Some(source), Some(destination), None) =
-        (args.next(), args.next(), args.next(), args.next())
-    {
-        let valid = match command.to_str() {
-            Some("push") => local(&source) && remote(&destination),
-            Some("pull") => remote(&source) && local(&destination),
-            _ => false,
-        };
-        if valid {
-            eprintln!("xfer: unpublished: file transfer is unavailable in this build");
-            return ExitCode::from(8);
+    match (args.next(), args.next(), args.next(), args.next()) {
+        #[cfg(target_os = "linux")]
+        (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
+            return match control::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => failure(error),
+            };
         }
+        (Some(command), Some(source), Some(destination), None) => {
+            let target = match command.to_str() {
+                Some("push") if local(&source) => remote(&destination),
+                Some("pull") if local(&destination) => remote(&source),
+                _ => None,
+            };
+            if let Some((alias, name)) = target {
+                #[cfg(not(target_os = "linux"))]
+                let _ = (alias, name);
+                #[cfg(target_os = "linux")]
+                {
+                    let direction = if command == "push" {
+                        control::Direction::Push
+                    } else {
+                        control::Direction::Pull
+                    };
+                    if let Err(error) = connect(alias, direction, name) {
+                        return failure(error);
+                    }
+                }
+                return diagnostic(8, "file transfer is unavailable in this build");
+            }
+        }
+        _ => {}
     }
-    eprintln!("xfer: unpublished: usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL");
-    ExitCode::from(2)
+    diagnostic(
+        2,
+        "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL",
+    )
+}
+
+fn diagnostic(code: u8, message: &str) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "xfer: unpublished: {message}");
+    ExitCode::from(code)
 }
 
 fn drive_path(bytes: &[u8]) -> bool {
@@ -31,17 +61,24 @@ fn local(value: &OsStr) -> bool {
         && (!bytes.contains(&b':') || bytes.starts_with(b"./") || drive_path(bytes))
 }
 
-fn remote(value: &OsStr) -> bool {
-    let Some((alias, name)) = value.to_str().and_then(|s| s.split_once(':')) else {
-        return false;
-    };
-    !drive_path(value.as_encoded_bytes())
+fn remote(value: &OsStr) -> Option<(&str, &str)> {
+    let (alias, name) = value.to_str()?.split_once(':')?;
+    #[cfg(target_os = "linux")]
+    if name.len() > control::MAX_NAME {
+        return None;
+    }
+    (!drive_path(value.as_encoded_bytes())
         && alias.bytes().any(|b| b.is_ascii_alphanumeric())
         && !alias.starts_with('-')
         && alias
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && !name.contains([':', '*', '?'])
+        && valid_name(name))
+    .then_some((alias, name))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.contains([':', '*', '?', '\0'])
         && name.split(['/', '\\']).all(|part| {
             !matches!(part, "" | "." | "..") && !reserved_device(part) && !is_staging_name(part)
         })
@@ -61,4 +98,58 @@ fn reserved_device(part: &str) -> bool {
         }
         _ => false,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn failure(error: std::io::Error) -> ExitCode {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        diagnostic(8, "unsupported SSH agent protocol")
+    } else {
+        diagnostic(4, "SSH agent exchange failed")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn connect(alias: &str, direction: control::Direction, name: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("ssh")
+        .args([
+            "-T",
+            "-oPermitLocalCommand=no",
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oClearAllForwardings=yes",
+            "-oForwardAgent=no",
+            "-oForwardX11=no",
+            "-oControlMaster=no",
+            "-oControlPath=none",
+            "--",
+            alias,
+            "xfer agent --stdio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdout.take().unwrap();
+    let output = child.stdin.take().unwrap();
+    let exchange =
+        control::initiate(&mut input, output, direction, name).and_then(|()| {
+            match input.read_exact(&mut [0]) {
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
+                Err(error) => Err(error),
+                Ok(()) => Err(ErrorKind::InvalidData.into()),
+            }
+        });
+    if exchange.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    exchange?;
+    if !status.success() {
+        return Err(Error::other("SSH agent failed"));
+    }
+    Ok(())
 }
