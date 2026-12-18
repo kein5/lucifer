@@ -24,7 +24,10 @@ use crate::recovery::{
     journal::header,
     reconcile::{Binding, Direction},
 };
-use crate::sender::linux::rooted::{RootedSource, StdioError};
+use crate::sender::linux::{
+    Error as SenderError,
+    rooted::{RootedSource, StdioError},
+};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -716,6 +719,42 @@ impl StartedPush<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> io::Result<QueryResult> {
+        self.query(input, output)
+    }
+
+    /// Request recovery with STRT 4 after STAG 3. Only STAG 4 confirms that the
+    /// receiver holds the lock and has revalidated the stage. Complete with CONF and DONE 5.
+    pub fn resume_over_stdio<'a>(
+        self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+        open_source: impl FnOnce() -> Result<RootedSource<'a>, SenderError>,
+    ) -> Result<(), StdioError> {
+        if self
+            .query(input, output)
+            .map_err(StdioError::OutcomeUnknown)?
+            == QueryResult::Receipt
+        {
+            return Ok(());
+        }
+        let manifest = &self.plan.manifest;
+        confirmation::write_start(output, self.attempt, 4, manifest.id())
+            .map_err(StdioError::OutcomeUnknown)?;
+        let ready = confirmation::read_result(input, self.attempt, 4, manifest)
+            .map_err(StdioError::OutcomeUnknown)?;
+        if ready != QueryResult::Staging {
+            return Err(StdioError::OutcomeUnknown(
+                io::ErrorKind::InvalidData.into(),
+            ));
+        }
+        let source = open_source().map_err(StdioError::Source)?;
+        if source.canonical() != manifest.canonical() {
+            return Err(StdioError::Source(SenderError::Changed));
+        }
+        source.transfer_over_stdio(self.attempt, 5, input, output)
+    }
+
+    fn query(&self, input: &mut impl Read, output: &mut impl Write) -> io::Result<QueryResult> {
         let binding = &self.plan.binding;
         let principals = Principals {
             initiator: binding.initiator,

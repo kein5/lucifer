@@ -8,7 +8,8 @@ use crate::recovery::{
         publication::linux::{
             FinishError, RootedDestination,
             receiver::{
-                ReceiveControl, ReceiveNewError, check_publication, receive_new_over_stdio,
+                ReceiveControl, ReceiveNewError, check_publication, receive_and_commit,
+                receive_new_over_stdio, recover_staging,
             },
         },
     },
@@ -17,7 +18,7 @@ use crate::recovery::{
 use crate::sender::linux::{Error as SenderError, rooted::RootedSource};
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,8 +144,8 @@ impl AuthenticatedPush<'_> {
     /// Answer a result query for a started push with the same authorized destination,
     /// a fresh attempt and the initiator's saved source and manifest. Check the journal under the
     /// destination lock. Send `DONE` 3 for a verified receipt or `STAG` 3 when the
-    /// bound journal records staging only. Never stage, publish or request data.
-    /// Send nothing after PRNT on any other outcome.
+    /// bound journal records staging only. EOF ends the query. STRT 4 requests
+    /// locked recovery before STAG 4 and transfer with completion 5.
     pub fn answer_query_over_stdio(
         self,
         destination: RootedDestination<'_>,
@@ -163,13 +164,37 @@ impl AuthenticatedPush<'_> {
             destination.final_name(),
             &manifest,
         );
-        match check_publication(&destination, &binding, &manifest, attempt.nonce)
+        let query_error = |error| PushError::Query(FinishError::Io(error));
+        if let Some(receipt) = check_publication(&destination, &binding, &manifest, attempt.nonce)
             .map_err(PushError::Query)?
         {
-            Some(receipt) => receipt.write(output, 3),
-            None => confirmation::write_staging(output, attempt, 3, &manifest),
+            return receipt.write(output, 3).map_err(query_error);
         }
-        .map_err(|error| PushError::Query(FinishError::Io(error)))
+        confirmation::write_staging(output, attempt, 3, &manifest).map_err(query_error)?;
+        let mut input = io::BufReader::new(input);
+        if input.fill_buf().map_err(query_error)?.is_empty() {
+            return Ok(());
+        }
+        confirmation::read_start(&mut input, attempt, 4, manifest.id()).map_err(query_error)?;
+        let receiver =
+            recover_staging(destination, binding, &manifest, attempt.nonce).map_err(|error| {
+                match error {
+                    crate::recovery::RecoveryError::Binding(_) => {
+                        query_error(io::ErrorKind::AlreadyExists.into())
+                    }
+                    crate::recovery::RecoveryError::Io(error) => query_error(error),
+                }
+            })?;
+        confirmation::write_staging(output, attempt, 4, &manifest).map_err(query_error)?;
+        receive_and_commit(
+            receiver,
+            &manifest,
+            self.expected.as_ref(),
+            5,
+            &mut input,
+            output,
+        )
+        .map_err(PushError::Receive)
     }
 }
 

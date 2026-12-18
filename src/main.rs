@@ -52,7 +52,7 @@ fn main() -> ExitCode {
                         (Direction::Push, false) => Operation::Push,
                         (Direction::Pull, false) => Operation::Pull,
                         (Direction::Push, true) => {
-                            return query_push(alias, name, path.as_ref(), &pending);
+                            return recover_push(alias, name, path.as_ref(), &pending);
                         }
                         (Direction::Pull, true) => {
                             return recover_pull(alias, name, path.as_ref(), &pending);
@@ -327,10 +327,7 @@ fn push(
     attempt: Attempt,
     pair: lucifer_xfer::agent::PushPrincipals,
 ) -> ExitCode {
-    use lucifer_xfer::{
-        initiator::AuthenticatedPush,
-        sender::linux::rooted::{RootedSource, StdioError},
-    };
+    use lucifer_xfer::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
 
     let Ok(absolute) = std::path::absolute(path) else {
         return diagnostic(9, "cannot resolve push source");
@@ -363,21 +360,30 @@ fn push(
         Ok(outcome) => outcome,
         Err(error) => return preparation_failure(error.kind(), error.is_exchange(), "push"),
     };
-    match outcome.transfer {
+    push_result(&outcome.pending, outcome.transfer, status)
+}
+
+#[cfg(target_os = "linux")]
+fn push_result(
+    pending: &PendingJob,
+    transfer: Result<(), lucifer_xfer::sender::linux::rooted::StdioError>,
+    status: std::io::Result<()>,
+) -> ExitCode {
+    use lucifer_xfer::sender::linux::rooted::StdioError;
+
+    match transfer {
         Err(StdioError::Source(error)) => source_failure(error, "push"),
         Err(StdioError::OutcomeUnknown(_)) => unknown(4, "push completion unconfirmed"),
         Ok(()) => complete(
-            &outcome.pending,
+            pending,
             status.err().map(|_| "SSH shutdown failed after completion"),
         ),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn query_push(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
-    use lucifer_xfer::{
-        initiator::AuthenticatedPush, recovery::checkpoint::confirmation::QueryResult,
-    };
+fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
+    use lucifer_xfer::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
 
     let pair = match pending.push_principals(alias) {
         Ok(Some(pair)) => pair,
@@ -411,17 +417,12 @@ fn query_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pending
     };
     let mut input = child.stdout.take().unwrap();
     let mut output = child.stdin.take().unwrap();
-    let result = query.query_over_stdio(&mut input, &mut output);
+    let result = query.resume_over_stdio(&mut input, &mut output, || {
+        RootedSource::plan_local(path, None)
+    });
     drop(output);
     let status = finish(child, input, result.is_ok());
-    match result {
-        Ok(QueryResult::Receipt) => complete(
-            pending,
-            status.err().map(|_| "SSH shutdown failed after completion"),
-        ),
-        Ok(QueryResult::Staging) => unknown(4, "receiver journal records staging only"),
-        Err(_) => unknown(4, "push completion unconfirmed"),
-    }
+    push_result(pending, result, status)
 }
 
 #[cfg(target_os = "linux")]
