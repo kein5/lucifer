@@ -1,9 +1,19 @@
 use crate::linux::{lookup, reopen_private, validate_directory};
-use crate::recovery::{checkpoint::publication::linux::RootedDestination, reconcile::Direction};
+use crate::manifest::{Digest, Manifest, wire};
+use crate::recovery::{
+    checkpoint::{
+        batch::Attempt,
+        publication::linux::{
+            RootedDestination,
+            receiver::{ReceiveControl, ReceiveNewError, receive_new_over_stdio},
+        },
+    },
+    reconcile::{Binding, Direction},
+};
 use crate::sender::linux::{Error as SenderError, rooted::RootedSource};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +41,62 @@ pub enum PrepareError {
     Denied,
     Io(io::Error),
     Sender(SenderError),
+}
+
+/// Supply both authenticated principals and the validated canonical source.
+pub struct AuthenticatedPush<'a> {
+    pub initiator: &'a [u8],
+    pub agent: &'a [u8],
+    pub source: &'a [u8],
+    pub expected: Option<Digest>,
+}
+
+#[derive(Debug)]
+pub enum PushError {
+    Manifest(wire::ReadError),
+    Receive(ReceiveNewError),
+}
+
+impl AuthenticatedPush<'_> {
+    /// Use the authorized destination and attempt for a new push after resolving any prior job.
+    pub fn receive_over_stdio(
+        self,
+        destination: RootedDestination<'_>,
+        attempt: Attempt,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), PushError> {
+        let canonical =
+            wire::read(input, attempt, 2, self.expected.as_ref()).map_err(PushError::Manifest)?;
+        let manifest = Manifest::parse(&canonical, self.expected.as_ref())
+            .map_err(|error| PushError::Manifest(wire::ReadError::Manifest(error)))?;
+        let parent = *destination.parent_id();
+        let binding = Binding {
+            job: attempt.job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Push,
+            source: self.source,
+            parent: &parent,
+            final_name: destination.final_name(),
+            manifest_id: manifest.id(),
+            expected: self.expected,
+            no_replace: true,
+        };
+        receive_new_over_stdio(
+            destination,
+            binding,
+            &canonical,
+            attempt.nonce,
+            ReceiveControl::Push {
+                start: 3,
+                completion: 4,
+            },
+            input,
+            output,
+        )
+        .map_err(PushError::Receive)
+    }
 }
 
 impl AgentRoot {
