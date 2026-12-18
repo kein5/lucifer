@@ -6,13 +6,15 @@ use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
 use crate::recovery::{
     checkpoint::{
+        Coordinator,
         batch::Attempt,
         publication::{
             Completion,
             linux::{
-                FinishError, RootedDestination,
+                FinishError, LinuxStore, RootedDestination,
                 receiver::{
-                    ReceiveControl, ReceiveNewError, confirm_receipt, receive_new_over_stdio,
+                    DiskJournal, ReceiveControl, ReceiveNewError, check_publication,
+                    confirm_receipt, receive_and_commit, receive_new_over_stdio, recover_staging,
                 },
             },
         },
@@ -479,13 +481,11 @@ impl AuthenticatedPull<'_> {
             .map_err(PullError::Preparation)
     }
 
-    /// Confirm a started job's receipt under the destination lock without
-    /// contacting the sender. The saved plan must match this request.
-    pub fn confirm_started(
+    fn started_plan<'a>(
         &self,
-        pending: &PendingJob,
-        destination: RootedDestination<'_>,
-    ) -> Result<Completion, FinishError> {
+        pending: &'a PendingJob,
+        destination: &RootedDestination<'_>,
+    ) -> Result<header::Header<'a>, FinishError> {
         let (true, Some(plan)) = (pending.has_started(), pending.plan()?) else {
             return Err(FinishError::Io(io::ErrorKind::InvalidInput.into()));
         };
@@ -499,8 +499,100 @@ impl AuthenticatedPull<'_> {
         if plan.binding != binding {
             return Err(FinishError::Io(io::ErrorKind::AlreadyExists.into()));
         }
+        pending.validate_index()?;
+        Ok(plan)
+    }
+
+    /// Confirm a started job's receipt under the destination lock without
+    /// contacting the sender. The saved plan must match this request.
+    pub fn confirm_started(
+        &self,
+        pending: &PendingJob,
+        destination: RootedDestination<'_>,
+    ) -> Result<Completion, FinishError> {
+        let plan = self.started_plan(pending, &destination)?;
+        confirm_receipt(
+            destination,
+            &plan.binding,
+            &plan.manifest,
+            pending.new_attempt()?.nonce,
+        )
+    }
+
+    /// Query local publication before contacting the sender. Only a locked,
+    /// revalidated stage permits another transfer attempt.
+    pub fn recover_started<'a>(
+        &self,
+        pending: &'a PendingJob,
+        destination: RootedDestination<'_>,
+    ) -> Result<StartedPull<'a>, FinishError> {
+        let plan = self.started_plan(pending, &destination)?;
         let nonce = pending.new_attempt()?.nonce;
-        confirm_receipt(destination, &binding, &plan.manifest, nonce)
+        if let Some(completion) =
+            check_publication(&destination, &plan.binding, &plan.manifest, nonce)?
+        {
+            return Ok(StartedPull::Completed(completion));
+        }
+        let receiver =
+            recover_staging(destination, plan.binding, &plan.manifest, nonce).map_err(|error| {
+                match error {
+                    crate::recovery::RecoveryError::Binding(_) => {
+                        FinishError::Io(io::ErrorKind::AlreadyExists.into())
+                    }
+                    crate::recovery::RecoveryError::Io(error) => FinishError::Io(error),
+                }
+            })?;
+        Ok(StartedPull::Resume(Box::new(ResumedPull {
+            receiver,
+            manifest: plan.manifest,
+            expected: self.expected,
+        })))
+    }
+}
+
+pub enum StartedPull<'a> {
+    Completed(Completion),
+    Resume(Box<ResumedPull<'a>>),
+}
+
+pub struct ResumedPull<'a> {
+    receiver: Coordinator<LinuxStore<DiskJournal<'a>>>,
+    manifest: Manifest<'a>,
+    expected: Option<Digest>,
+}
+
+#[derive(Debug)]
+pub enum ResumePullError {
+    Manifest(wire::ReadError),
+    SourceChanged,
+    Receive(ReceiveNewError),
+}
+
+impl ResumedPull<'_> {
+    pub fn attempt(&self) -> Attempt {
+        self.receiver.attempt()
+    }
+
+    /// Supply the streams after request 1 for this attempt.
+    pub fn receive_over_stdio(
+        self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), ResumePullError> {
+        let canonical =
+            wire::read(input, self.attempt(), 2, None).map_err(ResumePullError::Manifest)?;
+        if canonical != self.manifest.canonical() {
+            return Err(ResumePullError::SourceChanged);
+        }
+        receive_and_commit(
+            self.receiver,
+            &self.manifest,
+            self.expected.as_ref(),
+            3,
+            input,
+            output,
+        )
+        .map_err(ResumePullError::Receive)
     }
 }
 

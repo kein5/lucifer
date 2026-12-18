@@ -115,7 +115,7 @@ impl<S: CheckpointStore> Coordinator<S> {
         }
     }
 
-    fn attempt(&self) -> batch::Attempt {
+    pub(crate) fn attempt(&self) -> batch::Attempt {
         batch::Attempt {
             job: self.map.job,
             nonce: self.attempt_nonce,

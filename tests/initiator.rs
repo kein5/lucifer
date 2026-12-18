@@ -914,3 +914,100 @@ fn authenticated_pull_reads_only_for_its_unstarted_job_and_stays_locked_on_refus
     assert!(!path.join("result").exists());
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn interrupted_pull_requires_the_saved_manifest_and_skips_checkpointed_data() {
+    use lucifer_xfer::{
+        chunk,
+        initiator::{AuthenticatedPull, ResumePullError, StartedPull},
+        recovery::checkpoint::{
+            batch::Request,
+            publication::{
+                StdioError,
+                linux::{RootedDestination, receiver::ReceiveNewError},
+            },
+        },
+        sender::linux::rooted::RootedSource,
+    };
+    let path = std::env::temp_dir().join(format!("xfer-retry-pull-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let target = || RootedDestination::open(&dir, "result").unwrap();
+    let open = || PendingJob::open(&dir, b"pull\0server:source\0result").unwrap();
+    let pull = || AuthenticatedPull {
+        initiator: b"alice",
+        agent: b"server",
+        source: b"source",
+        expected: None,
+    };
+    let pending = open();
+    let attempt = pending.new_attempt().unwrap();
+    let serve = |attempt, bytes: &[u8], mut requests: &[u8]| {
+        fs::write(path.join("source"), bytes).unwrap();
+        let source = RootedSource::plan(&dir, "source", None).unwrap();
+        let mut replies = Vec::new();
+        assert!(
+            source
+                .serve_pull_over_stdio(attempt, 2, 3, &mut requests, &mut replies)
+                .is_err()
+        );
+        replies
+    };
+    let mut request = Vec::new();
+    chunk::request(
+        &mut request,
+        Request {
+            attempt,
+            number: 1,
+            index: 0,
+        },
+    )
+    .unwrap();
+    let input = serve(attempt, b"abc", &request);
+    let first = pull()
+        .receive_over_stdio(
+            pending,
+            attempt,
+            target(),
+            &mut input.as_slice(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert!(first.transfer.is_err());
+    drop(first);
+
+    for (bytes, confirm) in [(b"xyz", true), (b"abc", false), (b"abc", true)] {
+        let pending = open();
+        let StartedPull::Resume(resume) = pull().recover_started(&pending, target()).unwrap()
+        else {
+            panic!("missing source confirmation");
+        };
+        let next = resume.attempt();
+        assert_eq!(next.job, attempt.job);
+        assert_ne!(next.nonce, attempt.nonce);
+        let mut end = Vec::new();
+        chunk::finish(&mut end, next, 0).unwrap();
+        let frames = serve(next, bytes, if confirm { &end } else { &[] });
+        let mut output = Vec::new();
+        let result = resume.receive_over_stdio(&mut frames.as_slice(), &mut output);
+        if bytes == b"xyz" {
+            assert!(matches!(result, Err(ResumePullError::SourceChanged)));
+            assert!(output.is_empty());
+            assert!(!path.join("result").exists());
+        } else if !confirm {
+            assert!(matches!(
+                result,
+                Err(ResumePullError::Receive(ReceiveNewError::Commit(
+                    StdioError::Confirmation(_)
+                )))
+            ));
+            assert_eq!(output, end);
+            assert!(!path.join("result").exists());
+        } else {
+            result.unwrap();
+            assert!(output.starts_with(&end));
+            assert_eq!(fs::read(path.join("result")).unwrap(), b"abc");
+        }
+    }
+    fs::remove_dir_all(path).unwrap();
+}
