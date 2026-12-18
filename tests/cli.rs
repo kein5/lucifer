@@ -526,7 +526,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
             .stderr
             .ends_with(b"xfer: unpublished: push preparation failed\n")
     );
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x15");
     fs::remove_file(&hello).unwrap();
     let missing = run(["pull", "configured:file", "missing/destination"]);
     assert_eq!(missing.status.code(), Some(9));
@@ -539,7 +539,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     );
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x03");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x13");
     assert!(!home.0.join("destination").exists());
     fs::remove_file(&hello).unwrap();
     fs::write(pair, b"invalid").unwrap();
@@ -559,4 +559,50 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
         b"xfer: unpublished: cannot read pull principals\n"
     );
     assert!(!hello.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn import_requires_explicit_consent_and_never_displays_ids() {
+    use std::{fs, io::Write, process::Stdio};
+    for args in [
+        ["setup", "--access", ""],
+        ["setup", "--import", "-bad"],
+        ["setup", "--import", "a:b"],
+        ["setup", "--access", "all"],
+    ] {
+        check(&args, 2);
+    }
+    let home = Home::new();
+    let run = |answer: &[u8], code: i32| {
+        let mut child = xfer()
+            .args(["setup", "--import", "setup-fixture"])
+            .env("HOME", &home.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!err.contains("abcdefghijklmnop") && !err.contains("ABCDEFGHIJKLMNOP"));
+        assert_eq!(
+            fs::read(home.0.join("hello")).unwrap(),
+            b"\0\0\0\x06XFER\x01\x09"
+        );
+    };
+    for answer in ["", "\n", "y\n", "yes!\n", "yes"] {
+        run(answer.as_bytes(), 9);
+        assert!(!home.0.join(".xfer").exists());
+    }
+    run(b"yes\n", 0);
+    run(b"", 0);
+    let key = blake3::hash(b"setup-fixture");
+    assert_eq!(
+        fs::read(home.0.join(format!(".xfer/principals-{key}"))).unwrap(),
+        b"abcdefghijklmnopABCDEFGHIJKLMNOP"
+    );
 }

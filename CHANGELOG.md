@@ -8,7 +8,7 @@
   new destination. Preserve existing destinations.
 - Repeat the same command to check completion or resume from a journal.
   The receiver checks saved chunks and requests missing or damaged data.
-- Require manual account access policy and local alias configuration.
-  See the [setup requirements](README.md#lucifer) before transferring.
-
-Release blocker: [#540](https://github.com/kein5/lucifer/issues/540).
+- Let the account owner initialize access and the initiator import IDs
+  over verified SSH. See [first setup](README.md#first-setup).
+- Negotiate work notifications and report which SSH wait timed out
+  ([#540](https://github.com/kein5/lucifer/issues/540)).
