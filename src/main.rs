@@ -126,8 +126,9 @@ fn agent_failure(error: control::AgentError) -> ExitCode {
     };
     let source = match error {
         Exchange(error) => return failure(error),
-        Prepare(PrepareError::Denied) => return diagnostic(3, "pull denied"),
-        Prepare(PrepareError::Io(_)) => return diagnostic(9, "cannot open agent configuration"),
+        control::AgentError::Push(error) => return push_failure(error),
+        Prepare(PrepareError::Denied) => return diagnostic(3, "transfer denied"),
+        Prepare(PrepareError::Io(_)) => return diagnostic(9, "cannot prepare transfer"),
         Transfer(StdioError::OutcomeUnknown(_)) => {
             return unknown(4, "pull completion unconfirmed");
         }
@@ -143,6 +144,61 @@ fn agent_failure(error: control::AgentError) -> ExitCode {
         }
         Error::Plan(_) => diagnostic(5, "invalid pull manifest"),
         Error::Send(_) => diagnostic(4, "pull exchange failed"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn push_failure(error: lucifer_xfer::agent::PushError) -> ExitCode {
+    use lucifer_xfer::{
+        agent::PushError,
+        manifest::wire::ReadError,
+        recovery::{
+            checkpoint::{
+                batch::{self, ReceiveError},
+                publication::{Error, StdioError, linux::receiver::ReceiveNewError::*},
+            },
+            readback,
+        },
+    };
+    let error = match error {
+        PushError::Binding(_) | PushError::Manifest(ReadError::Io(_)) => {
+            return diagnostic(4, "push exchange failed");
+        }
+        PushError::Manifest(_) => return diagnostic(5, "invalid push manifest"),
+        PushError::Receive(error) => error,
+    };
+    let io = match error {
+        Start(_) | Receive(ReceiveError::Transport(_)) | Commit(StdioError::Confirmation(_)) => {
+            return diagnostic(4, "push exchange failed");
+        }
+        Commit(
+            StdioError::Published(_)
+            | StdioError::Publication(Error::Unknown(_) | Error::PublishedUncertain(_)),
+        ) => {
+            return unknown(4, "push completion unconfirmed");
+        }
+        Commit(StdioError::Publication(Error::Conflict(_))) => {
+            return diagnostic(6, "push destination conflict");
+        }
+        Create(e)
+        | Receive(ReceiveError::Checkpoint(e) | ReceiveError::Batch(batch::Error::Io(e)))
+        | Commit(StdioError::Publication(
+            Error::Unpublished(e) | Error::Verification(readback::Error::Io(e)),
+        )) => e,
+        Manifest(_)
+        | Receive(ReceiveError::Batch(_))
+        | Commit(StdioError::Publication(Error::Verification(_))) => {
+            return diagnostic(5, "push verification failed");
+        }
+    };
+    match io.kind() {
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock => {
+            diagnostic(6, "push destination conflict")
+        }
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            diagnostic(7, "insufficient space")
+        }
+        _ => diagnostic(9, "cannot store push"),
     }
 }
 

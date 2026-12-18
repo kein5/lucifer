@@ -52,6 +52,16 @@ followed by one newline. The agent uses the account database's home
 directory and ignores `HOME`. Keep both directories private (mode `0700`)
 and set the access file to mode `0600`.
 
+A peer that negotiates feature byte `0x05` can push a new file if the
+account grants `create` or `read-create` and has a private
+`.xfer-agent/principals` file. The file contains two distinct, nonzero
+16-byte binary IDs in order, initiator first and agent second. Use the
+same IDs on the initiating side. Keep them stable across retries. The
+account must own this regular file, with mode `0600`, one link and the
+same mount as the account directory. Anyone with access to that SSH
+account acts as the same initiator. Use a separate account for each
+trust boundary. The bundled CLI still requests only `0x01`.
+
 If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
 A started `pull` needs a local check and skips SSH. In both cases, the CLI

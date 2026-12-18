@@ -51,6 +51,11 @@ pub struct AuthenticatedPush<'a> {
     pub expected: Option<Digest>,
 }
 
+pub(crate) struct PushPrincipals {
+    pub initiator: [u8; 16],
+    pub agent: [u8; 16],
+}
+
 #[derive(Debug)]
 pub enum PushError {
     Binding(io::Error),
@@ -154,9 +159,33 @@ impl AgentRoot {
     }
 }
 
+impl PushPrincipals {
+    pub(crate) fn from_account(directory: &File) -> io::Result<Self> {
+        validate_directory(directory)?;
+        let file = reopen_private(directory, c"principals", libc::O_RDONLY)?;
+        let mut raw = Vec::new();
+        file.take(33).read_to_end(&mut raw)?;
+        let ([initiator, agent], []) = raw.as_chunks::<16>() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let principals = Self {
+            initiator: *initiator,
+            agent: *agent,
+        };
+        if principals.initiator == [0; 16]
+            || principals.agent == [0; 16]
+            || principals.initiator == principals.agent
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(principals)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -234,6 +263,34 @@ mod tests {
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
         fs::set_permissions(&access, fs::Permissions::from_mode(0o600))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn push_principals_require_a_private_pair_of_distinct_nonzero_ids() -> io::Result<()> {
+        let dir = private_dir("principals")?;
+        let account = File::open(&dir)?;
+        let path = dir.join("principals");
+        let pair = [[1; 16], [2; 16]].concat();
+        crate::linux::create_private(&account, c"principals")?.write_all(&pair)?;
+        let error = || {
+            PushPrincipals::from_account(&account)
+                .err()
+                .map(|e| e.kind())
+        };
+        for bytes in [
+            &pair[..31],
+            &[pair.as_slice(), b"\n"].concat(),
+            &[[0; 16], [2; 16]].concat(),
+            &[[1; 16], [0; 16]].concat(),
+            &[1; 32],
+        ] {
+            fs::write(&path, bytes)?;
+            assert_eq!(error(), Some(io::ErrorKind::InvalidData));
+        }
+        fs::write(&path, pair)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
         fs::remove_dir_all(dir)
     }
