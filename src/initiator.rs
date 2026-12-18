@@ -2,7 +2,7 @@
 
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
-use crate::push_binding;
+use crate::push_binding::{self, Principals};
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
@@ -479,8 +479,12 @@ impl AuthenticatedPush<'_> {
                 });
             }
         };
+        let principals = Principals {
+            initiator: self.initiator,
+            agent: self.agent,
+        };
         let push = crate::control::initiate_push(input, output, attempt, self.remote)
-            .and_then(|()| push_binding::initiate(attempt, self.source, input, output));
+            .and_then(|()| push_binding::initiate(attempt, principals, self.source, input, output));
         let push = match push {
             Ok(push) => push,
             Err(error) => {

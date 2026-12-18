@@ -312,8 +312,13 @@ mod tests {
             )))
         ));
         let mut reply = output.as_slice();
-        let ids =
-            crate::push_binding::initiate(attempt, b"/client/source", &mut reply, &mut io::sink())?;
+        let ids = crate::push_binding::initiate(
+            attempt,
+            PRINCIPALS,
+            b"/client/source",
+            &mut reply,
+            &mut io::sink(),
+        )?;
         assert_eq!(ids.parent, parent);
         assert!(reply.is_empty());
         assert!(fs::read_dir(&local.0)?.next().is_none());
@@ -321,35 +326,59 @@ mod tests {
     }
 
     #[test]
-    fn push_rejects_a_source_from_another_attempt_before_any_output() -> io::Result<()> {
+    fn push_rejects_a_source_from_another_attempt_or_principal_before_any_output() -> io::Result<()>
+    {
         use crate::agent::{AuthenticatedPush, PushError};
 
         let local = LocalDir::create("push-source")?;
-        let destination = RootedDestination::open(&File::open(&local.0)?, "copy")?;
         let attempt = Attempt { job: 7, nonce: 9 };
-        let input = source_frame(Attempt {
+        let stale = Attempt {
             nonce: 10,
             ..attempt
-        });
-        let mut output = Vec::new();
-        let result = AuthenticatedPush {
-            initiator: b"client",
-            agent: b"server",
-            expected: None,
+        };
+        for (sent, initiator, agent) in [
+            (stale, &b"client"[..], &b"server"[..]),
+            (attempt, b"other", b"server"),
+            (attempt, b"client", b"other"),
+            (attempt, b"clients", b"erver"),
+        ] {
+            let destination = RootedDestination::open(&File::open(&local.0)?, "copy")?;
+            let input = source_frame(sent);
+            let mut output = Vec::new();
+            let result = AuthenticatedPush {
+                initiator,
+                agent,
+                expected: None,
+            }
+            .receive_over_stdio(
+                destination,
+                attempt,
+                &mut input.as_slice(),
+                &mut output,
+            );
+            assert!(
+                matches!(result, Err(PushError::Binding(e)) if e.kind() == io::ErrorKind::InvalidData)
+            );
+            assert!(output.is_empty());
+            assert!(fs::read_dir(&local.0)?.next().is_none());
         }
-        .receive_over_stdio(destination, attempt, &mut input.as_slice(), &mut output);
-        assert!(
-            matches!(result, Err(PushError::Binding(e)) if e.kind() == io::ErrorKind::InvalidData)
-        );
-        assert!(output.is_empty());
-        assert!(fs::read_dir(&local.0)?.next().is_none());
         Ok(())
     }
 
+    const PRINCIPALS: crate::push_binding::Principals<'static> = crate::push_binding::Principals {
+        initiator: b"client",
+        agent: b"server",
+    };
+
     fn source_frame(attempt: Attempt) -> Vec<u8> {
         let mut frame = Vec::new();
-        let sent =
-            crate::push_binding::initiate(attempt, b"/client/source", &mut io::empty(), &mut frame);
+        let sent = crate::push_binding::initiate(
+            attempt,
+            PRINCIPALS,
+            b"/client/source",
+            &mut io::empty(),
+            &mut frame,
+        );
         assert!(matches!(sent, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
         frame
     }
