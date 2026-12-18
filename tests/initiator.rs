@@ -553,16 +553,32 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     let attempt = pending.new_attempt().unwrap();
     let destination = path.join(binding.final_name);
     fs::write(&destination, b"existing").unwrap();
-    let outcome = pending
-        .pull_over_stdio(
-            binding,
-            attempt,
-            target(),
-            &canonical,
-            &mut std::io::empty(),
-            &mut output,
-        )
-        .unwrap();
+    use lucifer_xfer::{
+        initiator::AuthenticatedPull,
+        manifest::{Manifest, wire},
+    };
+    let mut frames = Vec::new();
+    wire::write(
+        &mut frames,
+        attempt,
+        2,
+        &Manifest::parse(&canonical, None).unwrap(),
+    )
+    .unwrap();
+    let outcome = AuthenticatedPull {
+        initiator: binding.initiator,
+        agent: binding.agent,
+        source: binding.source,
+        expected: binding.expected,
+    }
+    .receive_over_stdio(
+        pending,
+        attempt,
+        target(),
+        &mut frames.as_slice(),
+        &mut output,
+    )
+    .unwrap();
     assert!(
         matches!(outcome.transfer, Err(ReceiveNewError::Create(e)) if e.kind() == ErrorKind::AlreadyExists)
     );
@@ -656,4 +672,86 @@ fn started_cli_request_cannot_report_unpublished() {
     };
     assert_ne!(query(), query());
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn authenticated_pull_reads_only_for_its_unstarted_job_and_stays_locked_on_refusal() {
+    use lucifer_xfer::{
+        initiator::{AuthenticatedPull, PullError},
+        manifest::{Error, Manifest, wire},
+        recovery::checkpoint::publication::linux::{RootedDestination, receiver::ReceiveNewError},
+    };
+    let path = std::env::temp_dir().join(format!("xfer-pull-refused-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let open = || PendingJob::open(&dir, b"pull\0server:source\0result");
+    let attempt = open().unwrap().new_attempt().unwrap();
+    let (mut binding, canonical) = plan(attempt.job);
+    binding.direction = lucifer_xfer::recovery::reconcile::Direction::Pull;
+    let manifest = Manifest::parse(&canonical, None).unwrap();
+    let mut frames = Vec::new();
+    wire::write(&mut frames, attempt, 2, &manifest).unwrap();
+    let mut output = Vec::new();
+    let mut receive = |pending, attempt, input: &mut &[u8], expected| {
+        AuthenticatedPull {
+            initiator: b"alice",
+            agent: b"server",
+            source: b"source",
+            expected,
+        }
+        .receive_over_stdio(
+            pending,
+            attempt,
+            RootedDestination::open(&dir, "result").unwrap(),
+            input,
+            &mut output,
+        )
+    };
+
+    let mut input = frames.as_slice();
+    let result = receive(open().unwrap(), attempt, &mut input, Some([0; 32]));
+    assert!(matches!(
+        &result,
+        Err(PullError::Manifest(e)) if matches!(e.error(), wire::ReadError::Manifest(Error::ExpectationMismatch))
+    ));
+    assert!(input.is_empty());
+    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(result);
+    assert!(open().unwrap().plan().unwrap().is_none());
+
+    assert!(!path.join("result").exists());
+    let mut unrelated = attempt;
+    unrelated.job ^= 1;
+    let parent = *RootedDestination::open(&dir, "result").unwrap().parent_id();
+    binding.parent = &parent;
+    binding.expected = None;
+    for (started, id, kind) in [
+        (false, unrelated, ErrorKind::InvalidInput),
+        (true, attempt, ErrorKind::AlreadyExists),
+    ] {
+        let mut pending = open().unwrap();
+        if started {
+            let dest = path.join("result");
+            fs::write(&dest, b"existing").unwrap();
+            let outcome = receive(pending, attempt, &mut frames.as_slice(), None).unwrap();
+            assert!(
+                matches!(outcome.transfer, Err(ReceiveNewError::Create(e)) if e.kind() == ErrorKind::AlreadyExists)
+            );
+            assert_eq!(fs::read(&dest).unwrap(), b"existing");
+            fs::remove_file(dest).unwrap();
+            drop(outcome.pending);
+            pending = open().unwrap();
+            assert!(pending.has_started());
+            assert!(pending.plan().unwrap().unwrap().binding == binding);
+        }
+        let mut input = frames.as_slice();
+        let result = receive(pending, id, &mut input, None);
+        assert!(matches!(&result, Err(PullError::Preparation(e)) if e.kind() == kind));
+        assert_eq!(input, frames.as_slice());
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        drop(result);
+    }
+    assert!(output.is_empty());
+    assert!(!path.join("result").exists());
+    fs::remove_dir_all(path).unwrap();
 }
