@@ -52,7 +52,7 @@ impl<J: Journal> LinuxStore<J> {
             request,
             manifest,
             metadata_bytes,
-            super::quota::query,
+            |parent, bytes| super::quota::query(parent, bytes, 2),
             initialize,
         )?;
         let map =
@@ -503,7 +503,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lucifer-quota-probe-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let parent = File::open(&dir).unwrap();
-        let probe = super::super::quota::query(&parent, 4097)
+        let probe = super::super::quota::query(&parent, 4097, 2)
             .or_else(super::super::quota::allow_unavailable);
         let encoded =
             crate::plan::plan(&mut &b"x"[..], crate::layout::Layout::new(1).unwrap(), None)

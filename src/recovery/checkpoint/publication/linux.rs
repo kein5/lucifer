@@ -56,12 +56,13 @@ pub trait Journal {
 
 /// A replayed journal with an immutable snapshot of the last durable generation.
 pub trait ReplayJournal: Journal {
-    fn last_generation(&self) -> u64;
-    fn recorded_indices(&self) -> &[u32];
+    /// Repair and sync a torn suffix after name and identity checks.
+    /// Return the last complete generation and its candidate indices.
+    fn prepare_replay(&mut self) -> io::Result<(u64, Vec<u32>)>;
     /// Write a replacement generation, including when no ranges survived.
     /// The caller syncs the journal before exposing the recovered bitmap.
     fn write_correction(
-        &self,
+        &mut self,
         generation: u64,
         good: &mut dyn Iterator<Item = u32>,
     ) -> io::Result<()>;
@@ -198,9 +199,9 @@ impl<J: ReplayJournal> LinuxStore<J> {
         if store.stage.metadata()?.len() > manifest.layout().size() {
             return Err(RecoveryError::Io(io::ErrorKind::InvalidData.into()));
         }
-        let journal = &store.journal;
-        let generation = journal
-            .last_generation()
+        let journal = &mut store.journal;
+        let (previous, recorded) = journal.prepare_replay()?;
+        let generation = previous
             .checked_add(1)
             .ok_or_else(|| RecoveryError::Io(io::ErrorKind::InvalidInput.into()))?;
         let map = recovery::revalidate_ranges(
@@ -208,7 +209,7 @@ impl<J: ReplayJournal> LinuxStore<J> {
             request.job,
             request.manifest_id,
             &mut store.stage,
-            journal.recorded_indices(),
+            &recorded,
             |good| {
                 journal.write_correction(generation, good)?;
                 journal.sync()
@@ -838,14 +839,11 @@ mod tests {
     }
 
     impl ReplayJournal for Log {
-        fn last_generation(&self) -> u64 {
-            self.replayed
-        }
-        fn recorded_indices(&self) -> &[u32] {
-            self.recorded
+        fn prepare_replay(&mut self) -> io::Result<(u64, Vec<u32>)> {
+            Ok((self.replayed, self.recorded.to_vec()))
         }
         fn write_correction(
-            &self,
+            &mut self,
             generation: u64,
             good: &mut dyn Iterator<Item = u32>,
         ) -> io::Result<()> {

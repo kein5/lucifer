@@ -1,6 +1,6 @@
 use std::{fs::File, io, os::fd::AsRawFd};
 
-pub(super) fn query(parent: &File, bytes: u128) -> io::Result<()> {
+pub(super) fn query(parent: &File, bytes: u128, new_inodes: u64) -> io::Result<()> {
     const USRQUOTA: libc::c_int = 0;
     // SAFETY: dqblk consists entirely of integer fields.
     let mut record: libc::dqblk = unsafe { std::mem::zeroed() };
@@ -18,7 +18,7 @@ pub(super) fn query(parent: &File, bytes: u128) -> io::Result<()> {
     if result < 0 {
         return Err(io::Error::last_os_error());
     }
-    require_quota(&record, bytes)
+    require_quota(&record, bytes, new_inodes)
 }
 
 // Only absence or an unsupported query permits skipping the effective-user check.
@@ -29,7 +29,7 @@ pub(super) fn allow_unavailable(error: io::Error) -> io::Result<()> {
     }
 }
 
-fn require_quota(record: &libc::dqblk, bytes: u128) -> io::Result<()> {
+fn require_quota(record: &libc::dqblk, bytes: u128, new_inodes: u64) -> io::Result<()> {
     let needed = libc::QIF_LIMITS | libc::QIF_USAGE;
     if record.dqb_valid & needed != needed {
         return Err(io::ErrorKind::InvalidData.into());
@@ -37,7 +37,7 @@ fn require_quota(record: &libc::dqblk, bytes: u128) -> io::Result<()> {
     // Linux reports space used in bytes and quota limits in 1 KiB blocks.
     // Do not rely on a soft-limit grace period lasting through publication.
     let total = u128::from(record.dqb_curspace) + bytes;
-    let files = u128::from(record.dqb_curinodes) + 2; // stage and journal
+    let files = u128::from(record.dqb_curinodes) + u128::from(new_inodes);
     for (blocks, inodes) in [
         (record.dqb_bhardlimit, record.dqb_ihardlimit),
         (record.dqb_bsoftlimit, record.dqb_isoftlimit),
@@ -68,10 +68,10 @@ mod tests {
             dqb_itime: 0,
             dqb_valid: libc::QIF_ALL,
         };
-        require_quota(&record, 1025).unwrap();
+        require_quota(&record, 1025, 2).unwrap();
         let denied = |r: &libc::dqblk, n| {
             assert_eq!(
-                require_quota(r, n).unwrap_err().raw_os_error(),
+                require_quota(r, n, 2).unwrap_err().raw_os_error(),
                 Some(libc::EDQUOT)
             )
         };
@@ -79,6 +79,7 @@ mod tests {
         record.dqb_bsoftlimit = 1;
         denied(&record, 2);
         record.dqb_isoftlimit = 4;
+        require_quota(&record, 0, 0).unwrap();
         denied(&record, 0);
         record.dqb_isoftlimit = 0;
         record.dqb_curinodes = u64::MAX;
@@ -86,7 +87,7 @@ mod tests {
         record.dqb_ihardlimit = 0;
         record.dqb_bhardlimit = 0;
         record.dqb_bsoftlimit = 0;
-        require_quota(&record, u128::from(u64::MAX)).unwrap();
+        require_quota(&record, u128::from(u64::MAX), 2).unwrap();
         for missing in [
             libc::QIF_SPACE,
             libc::QIF_INODES,
@@ -95,7 +96,7 @@ mod tests {
         ] {
             record.dqb_valid = libc::QIF_ALL & !missing;
             assert_eq!(
-                require_quota(&record, 0).unwrap_err().kind(),
+                require_quota(&record, 0, 2).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
                 "missing quota field {missing:#x}"
             );

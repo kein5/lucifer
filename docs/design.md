@@ -347,6 +347,15 @@ padding and any set bit absent from the current checkpoint set. The final
 32 bytes contain the BLAKE3-256 digest of the entire journal up to that
 digest, including the bound header and all previous checksums.
 
+Linux uses the same journal size limit for staging recovery and receipt
+lookup. The limit covers the largest header and stage record, two full
+passes of one checkpoint per chunk at the maximum file size, one full
+correction, an intent and a receipt. Before appending a correction, allow
+room for one checkpoint per missing chunk and both publication records.
+Further corrections can use any space left within that limit. Check free
+space and quota for the missing bytes and remaining journal writes. Reuse
+the existing stage and journal inodes.
+
 **Linux quota preflight (decision 363).** After checking free space, query
 only the effective user's generic quota. Proceed when no quota applies or
 the query is unsupported. Propagate retrieval errors and reject incomplete
