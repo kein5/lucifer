@@ -62,6 +62,15 @@ fn main() -> ExitCode {
                     let Ok(attempt) = pending.new_attempt() else {
                         return diagnostic(9, "cannot create a transfer attempt");
                     };
+                    if operation == Operation::Push {
+                        match pending.push_principals(alias) {
+                            Ok(Some(pair)) => {
+                                return push(alias, name, path.as_ref(), pending, attempt, pair);
+                            }
+                            Ok(None) => {}
+                            Err(_) => return diagnostic(9, "cannot read push principals"),
+                        }
+                    }
                     if let Err(error) = connect(alias, operation, name, attempt) {
                         return failure(error);
                     }
@@ -116,14 +125,7 @@ fn remote(value: &OsStr) -> Option<(&str, &str)> {
 #[cfg(target_os = "linux")]
 fn agent_failure(error: control::AgentError) -> ExitCode {
     use control::AgentError::{Exchange, Prepare, Transfer};
-    use lucifer_xfer::{
-        agent::PrepareError,
-        plan,
-        sender::{
-            self,
-            linux::{Error, rooted::StdioError},
-        },
-    };
+    use lucifer_xfer::{agent::PrepareError, sender::linux::rooted::StdioError};
     let source = match error {
         Exchange(error) => return failure(error),
         control::AgentError::Push(error) => return push_failure(error),
@@ -134,16 +136,27 @@ fn agent_failure(error: control::AgentError) -> ExitCode {
         }
         Prepare(PrepareError::Sender(error)) | Transfer(StdioError::Source(error)) => error,
     };
+    source_failure(source, "pull")
+}
+
+#[cfg(target_os = "linux")]
+fn source_failure(source: lucifer_xfer::sender::linux::Error, operation: &str) -> ExitCode {
+    use lucifer_xfer::{
+        plan,
+        sender::{self, linux::Error},
+    };
     match source {
         Error::Changed
         | Error::Plan(plan::Error::SourceChanged)
-        | Error::Send(sender::Error::SourceChanged) => diagnostic(10, "pull source changed"),
-        Error::Unsupported => diagnostic(8, "unsupported pull source"),
-        Error::Io(_) | Error::Plan(plan::Error::Io(_)) | Error::Send(sender::Error::Io(_)) => {
-            diagnostic(9, "cannot read pull source")
+        | Error::Send(sender::Error::SourceChanged) => {
+            diagnostic(10, &format!("{operation} source changed"))
         }
-        Error::Plan(_) => diagnostic(5, "invalid pull manifest"),
-        Error::Send(_) => diagnostic(4, "pull exchange failed"),
+        Error::Unsupported => diagnostic(8, &format!("unsupported {operation} source")),
+        Error::Io(_) | Error::Plan(plan::Error::Io(_)) | Error::Send(sender::Error::Io(_)) => {
+            diagnostic(9, &format!("cannot read {operation} source"))
+        }
+        Error::Plan(_) => diagnostic(5, &format!("invalid {operation} manifest")),
+        Error::Send(_) => diagnostic(4, &format!("{operation} exchange failed")),
     }
 }
 
@@ -230,11 +243,10 @@ fn open_copy(
 }
 
 #[cfg(target_os = "linux")]
-fn connect(alias: &str, operation: Operation, name: &str, attempt: Attempt) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Read};
+fn ssh(alias: &str) -> std::io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("ssh")
+    Command::new("ssh")
         .args([
             "-T",
             "-oPermitLocalCommand=no",
@@ -252,16 +264,36 @@ fn connect(alias: &str, operation: Operation, name: &str, attempt: Attempt) -> s
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+}
+
+#[cfg(target_os = "linux")]
+fn connect(alias: &str, operation: Operation, name: &str, attempt: Attempt) -> std::io::Result<()> {
+    let mut child = ssh(alias)?;
     let mut input = child.stdout.take().unwrap();
     let output = child.stdin.take().unwrap();
     let reply = control::initiate(&mut input, output, attempt, operation, name);
-    let exchange = reply.and_then(|()| match input.read_exact(&mut [0]) {
-        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
-        Err(error) => Err(error),
-        Ok(()) => Err(ErrorKind::InvalidData.into()),
-    });
-    if exchange.is_err() {
+    let status = finish(child, input, reply.is_ok());
+    reply.and(status)
+}
+
+#[cfg(target_os = "linux")]
+fn finish(
+    mut child: std::process::Child,
+    mut input: std::process::ChildStdout,
+    success: bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    let exchange = if success {
+        match input.read_exact(&mut [0]) {
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
+            Err(error) => Err(error),
+            Ok(()) => Err(ErrorKind::InvalidData.into()),
+        }
+    } else {
+        Ok(())
+    };
+    if !success || exchange.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
@@ -270,4 +302,88 @@ fn connect(alias: &str, operation: Operation, name: &str, attempt: Attempt) -> s
         return Err(Error::other("SSH agent failed"));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn push(
+    alias: &str,
+    name: &str,
+    path: &std::path::Path,
+    pending: PendingJob,
+    attempt: Attempt,
+    pair: lucifer_xfer::agent::PushPrincipals,
+) -> ExitCode {
+    use lucifer_xfer::{
+        initiator::AuthenticatedPush,
+        sender::linux::rooted::{RootedSource, StdioError},
+    };
+    use std::io::ErrorKind;
+
+    let Ok(absolute) = std::path::absolute(path) else {
+        return diagnostic(9, "cannot resolve push source");
+    };
+    let source = match RootedSource::plan_local(path, None) {
+        Ok(source) => source,
+        Err(error) => return source_failure(error, "push"),
+    };
+    let mut child = match ssh(alias) {
+        Ok(child) => child,
+        Err(error) => return failure(error),
+    };
+    let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
+    let mut input = child.stdout.take().unwrap();
+    let mut output = child.stdin.take().unwrap();
+    let result = AuthenticatedPush {
+        initiator: &pair.initiator,
+        agent: &pair.agent,
+        source: absolute.as_os_str().as_encoded_bytes(),
+        remote: name,
+        expected: None,
+    }
+    .send_over_stdio(pending, attempt, source, &mut input, &mut output);
+    drop(output);
+    let completed = result
+        .as_ref()
+        .is_ok_and(|outcome| outcome.transfer.is_ok());
+    let status = finish(child, input, completed);
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return match error.kind() {
+                ErrorKind::Unsupported if error.is_exchange() => {
+                    diagnostic(8, "unsupported SSH agent protocol")
+                }
+                _ if error.is_exchange() => diagnostic(4, "push preparation failed"),
+                ErrorKind::AlreadyExists => diagnostic(6, "push conflicts with saved plan"),
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                    diagnostic(7, "insufficient space")
+                }
+                _ => diagnostic(9, "cannot save push to pending copy index"),
+            };
+        }
+    };
+    match outcome.transfer {
+        Err(StdioError::Source(error)) => source_failure(error, "push"),
+        Err(StdioError::OutcomeUnknown(_)) => unknown(4, "push completion unconfirmed"),
+        Ok(()) => {
+            let Ok(Some(plan)) = outcome.pending.plan() else {
+                let _ = writeln!(std::io::stderr(), "xfer: completed: cannot read saved plan");
+                return ExitCode::from(9);
+            };
+            let digest = blake3::Hash::from(*plan.manifest.file_digest());
+            let _ = writeln!(
+                std::io::stderr(),
+                "xfer: completed: job {:032x} blake3:{digest}",
+                attempt.job
+            );
+            if status.is_err() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "xfer: SSH shutdown failed after completion"
+                );
+                return ExitCode::from(4);
+            }
+            ExitCode::SUCCESS
+        }
+    }
 }

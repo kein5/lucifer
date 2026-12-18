@@ -1,5 +1,6 @@
 //! The initiator's private index of pending transfers.
 
+use crate::agent::PushPrincipals;
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -57,11 +58,16 @@ pub struct StdioOutcome<E> {
 /// Keep this error until the SSH child exits. Drop it before reopening the request.
 #[derive(Debug)]
 pub struct PreparationError {
+    exchange: bool,
     error: io::Error,
     _index: LockedIndex,
 }
 
 impl PreparationError {
+    pub fn is_exchange(&self) -> bool {
+        self.exchange
+    }
+
     pub fn kind(&self) -> io::ErrorKind {
         self.error.kind()
     }
@@ -164,6 +170,16 @@ impl PendingJob {
             request.extend_from_slice(field);
         }
         Self::open(directory, &request)
+    }
+
+    pub fn push_principals(&self, alias: &str) -> io::Result<Option<PushPrincipals>> {
+        validate_directory(&self.directory)?;
+        let name = CString::new(format!("principals-{}", blake3::hash(alias.as_bytes())))?;
+        match reopen_private(&self.directory, &name, libc::O_RDONLY) {
+            Ok(file) => PushPrincipals::read(file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Create one attempt for the SSH request and all its subsequent frames.
@@ -292,6 +308,7 @@ impl PendingJob {
             return Ok(self);
         };
         Err(PreparationError {
+            exchange: false,
             error: kind.into(),
             _index: self.index,
         })
@@ -313,6 +330,7 @@ impl PendingJob {
         match result {
             Ok(()) => Ok(self),
             Err(error) => Err(PreparationError {
+                exchange: false,
                 error,
                 _index: self.index,
             }),
@@ -349,6 +367,7 @@ impl PendingJob {
     ) -> Result<StdioOutcome<ReceiveNewError>, PreparationError> {
         if let Err(error) = destination.validate_binding(&binding) {
             return Err(PreparationError {
+                exchange: false,
                 error,
                 _index: self.index,
             });
@@ -474,6 +493,7 @@ impl AuthenticatedPush<'_> {
             Ok(manifest) if !self.source.is_empty() => manifest,
             _ => {
                 return Err(PreparationError {
+                    exchange: false,
                     error: io::ErrorKind::InvalidInput.into(),
                     _index: pending.index,
                 });
@@ -489,6 +509,7 @@ impl AuthenticatedPush<'_> {
             Ok(push) => push,
             Err(error) => {
                 return Err(PreparationError {
+                    exchange: true,
                     error,
                     _index: pending.index,
                 });

@@ -38,7 +38,8 @@ sources can use non-UTF-8 names. Invalid operands return `2`.
 
 Retries reuse the saved job ID with a fresh attempt nonce. After the greeting,
 the CLI sends both identifiers, the operation and the remote file name.
-The CLI requests feature byte `0x01`. The agent replies that transfer is
+For pulls and pushes without a configured pair, the CLI requests feature
+byte `0x01`. The agent replies that transfer is
 unavailable and sends no file data. The caller exits with code `8` after this
 reply or if the agent uses an incompatible protocol. SSH exchange failures
 return `4`.
@@ -60,7 +61,21 @@ same IDs on the initiating side. Keep them stable across retries. The
 account must own this regular file, with mode `0600`, one link and the
 same mount as the account directory. Anyone with access to that SSH
 account acts as the same initiator. Use a separate account for each
-trust boundary. The bundled CLI still requests only `0x01`.
+trust boundary.
+
+To enable a new Linux CLI push, put a separate copy of the same 32 bytes
+in `$HOME/.xfer/principals-<hash>` with the same file restrictions.
+Use the lowercase BLAKE3 hex digest of the exact SSH alias without a
+newline. For example, run `printf %s lab | b3sum | cut -d" " -f1` for `lab:file`. Only
+configure aliases whose SSH account and host key you trust. An invalid
+pair stops the push before SSH with code `9`.
+
+For a configured alias, `xfer push ./local.txt lab:file` requests `0x05`.
+The source must stay on the same mount as the working directory for a
+relative path or the filesystem root for an absolute path. The CLI prints
+the job ID before transfer and the verified file digest after confirmation.
+If SSH fails after confirmation, the CLI reports completion and returns
+`4`. A lost confirmation leaves the outcome unknown.
 
 For a new push, the initiator appends a 32-byte BLAKE3 digest to the
 32-byte source ID in `SRCE`. Both peers use derive-key context
