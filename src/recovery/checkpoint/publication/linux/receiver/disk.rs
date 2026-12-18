@@ -1,4 +1,4 @@
-use super::super::{Journal, ReplayJournal, capacity, quota};
+use super::super::{BindingError, Journal, RecoveryError, ReplayJournal, capacity, quota};
 use super::{Binding, File, Manifest, StageIdentity, encode};
 use crate::{
     layout::Layout,
@@ -70,11 +70,14 @@ impl<'a> DiskJournal<'a> {
         })
     }
 
-    pub(super) fn reopen(file: File, request: Binding<'a>) -> io::Result<Self> {
+    pub(super) fn reopen(file: File, request: Binding<'a>) -> Result<Self, RecoveryError> {
         let bytes = super::read_journal(&file)?;
         let saved = super::replay(&bytes)?;
-        if saved.publication != super::Publication::Staging || saved.header.binding != request {
-            return Err(io::ErrorKind::InvalidData.into());
+        if saved.header.binding != request {
+            return Err(RecoveryError::Binding(BindingError::Conflict));
+        }
+        if saved.publication != super::Publication::Staging {
+            return Err(RecoveryError::Io(io::ErrorKind::InvalidInput.into()));
         }
         let layout = saved.header.manifest.layout();
         let mut recorded = Bitmap::new(layout.count(), request.job, request.manifest_id);
@@ -241,6 +244,34 @@ mod tests {
         recovery::checkpoint::publication::{PARTIAL_PREFIX, linux::tests::fixture_binding},
     };
     use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn correction_must_leave_space_for_retransmission_and_publication() -> io::Result<()> {
+        use super::super::{correction_bytes, max_journal_bytes, remaining_journal_bytes};
+        use crate::recovery::checkpoint::publication::linux::tests::LocalDir;
+
+        let dir = LocalDir::create("correction-budget")?;
+        let name = format!("{PARTIAL_PREFIX}{:032x}", 1);
+        let stage = File::create_new(dir.0.join(&name))?;
+        let path = dir.0.join("journal");
+        let layout = Layout::new(1).unwrap();
+        let canonical = plan(&mut &b"x"[..], layout, None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = fixture_binding(&manifest);
+        DiskJournal::initialize(File::create_new(&path)?, &name, &stage, request, &canonical)?;
+        let original = fs::read(&path)?;
+        let file = File::options().read(true).write(true).open(&path)?;
+        let mut journal = DiskJournal::reopen(file, request).unwrap();
+        journal.prepare_replay()?;
+        let last = max_journal_bytes() - correction_bytes(layout) - remaining_journal_bytes(1);
+        journal.file.seek(SeekFrom::Start(last + 1))?;
+        let error = journal
+            .write_correction(1, &mut std::iter::empty())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
 
     #[test]
     fn rejects_out_of_order_or_unbound_records_without_appending() -> io::Result<()> {

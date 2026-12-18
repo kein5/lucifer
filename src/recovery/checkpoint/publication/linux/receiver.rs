@@ -406,13 +406,22 @@ mod tests {
             agent: b"other",
             ..request
         };
-        assert!(recover_staging(destination()?, other, &manifest, 91).is_err());
+        assert!(matches!(
+            recover_staging(destination()?, other, &manifest, 91),
+            Err(super::super::RecoveryError::Binding(
+                super::super::BindingError::Conflict
+            ))
+        ));
         assert_eq!(fs::read(&path)?, torn);
 
         let recovered = recover_staging(destination()?, request, &manifest, 92).unwrap();
         assert!(recovered.bitmap().missing().eq([1]));
         drop(recovered);
         assert_eq!(replay(&fs::read(&path)?)?.checkpoints.recorded, [0]);
+        File::options()
+            .append(true)
+            .open(&path)?
+            .write_all(b"LCP1")?;
         file.write_all_at(&[7], CHUNK_SIZE.into())?;
         let mut recovered = recover_staging(destination()?, request, &manifest, 93).unwrap();
         assert!(recovered.bitmap().missing().eq([1]));
@@ -432,7 +441,12 @@ mod tests {
         drop(recovered);
         assert_eq!(fs::read(local.0.join("final"))?, data);
         assert_eq!(replay(&fs::read(&path)?)?.publication, Publication::Receipt);
-        assert!(recover_staging(destination()?, request, &manifest, 94).is_err());
+        assert!(
+            matches!(recover_staging(destination()?, request, &manifest, 94),
+            Err(super::super::RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        let receipt = confirm_receipt(destination()?, &request, &manifest, 95).unwrap();
+        assert_eq!(&receipt.digest, manifest.file_digest());
         Ok(())
     }
 

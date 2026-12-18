@@ -185,7 +185,7 @@ impl<J: ReplayJournal> LinuxStore<J> {
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
         attempt_nonce: u128,
-        load: impl FnOnce(File) -> io::Result<J>,
+        load: impl FnOnce(File) -> Result<J, RecoveryError>,
     ) -> Result<Coordinator<Self>, RecoveryError> {
         let mut store = Self::resume(parent, request.final_name, request.job, |file| {
             let journal = load(file)?;
