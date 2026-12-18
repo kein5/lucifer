@@ -4,7 +4,8 @@ pub use disk::DiskJournal;
 pub use replay::{Publication, ReceiverReplay, replay};
 
 use super::{
-    Attempt, Binding, File, LinuxStore, Manifest, RootedDestination, StageIdentity, stage,
+    Action, Attempt, Binding, Completion, File, FinishError, LinuxStore, Manifest, ReconcileError,
+    Record, RootedDestination, StageIdentity, lock_job, stage,
 };
 use crate::recovery::{
     checkpoint::{
@@ -67,16 +68,12 @@ pub fn receive_new_over_stdio(
         }
         _ => return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into())),
     };
-    let checkpoints = manifest.layout().count() as usize * journal::RECORD;
-    const INTENT: usize = 4 + 32 + 32;
-    const RECEIPT: usize = 4 + 32;
-    let metadata = header + STAGE_BYTES + checkpoints + INTENT + RECEIPT;
     let receiver = LinuxStore::create(
         destination.into_parent(),
         &request,
         &manifest,
         nonce,
-        metadata as u64,
+        journal_limit(header, manifest.layout()),
         |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
     )
     .map_err(ReceiveNewError::Create)?;
@@ -85,6 +82,110 @@ pub fn receive_new_over_stdio(
         .map_err(ReceiveNewError::Receive)?
         .commit_over_stdio(&manifest, request.expected.as_ref(), number, input, output)
         .map_err(ReceiveNewError::Commit)
+}
+
+fn journal_limit(header: usize, layout: crate::layout::Layout) -> u64 {
+    let checkpoints = layout.count() as usize * journal::RECORD;
+    const INTENT: usize = 4 + 32 + 32;
+    const RECEIPT: usize = 4 + 32;
+    (header + STAGE_BYTES + checkpoints + INTENT + RECEIPT) as u64
+}
+
+/// Confirm an unexpired receipt under the destination lock without reopening the source.
+/// The caller checks expiry and supplies the authenticated binding and a fresh nonce.
+/// Staging and intent records return Unknown. This check never resumes or repairs a job.
+pub fn confirm_receipt(
+    destination: RootedDestination<'_>,
+    request: &Binding<'_>,
+    manifest: &Manifest<'_>,
+    nonce: u128,
+) -> Result<Completion, FinishError> {
+    use std::io::Read;
+
+    destination.validate_binding(request)?;
+    let parent = destination.into_parent();
+    let limit = journal_limit(
+        header::MAX_HEADER,
+        crate::layout::Layout::new(crate::layout::MAX_SIZE).unwrap(),
+    );
+    let (lock, destination, entry, bytes) =
+        lock_job(&parent, request.final_name, request.job, |file| {
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            Ok(bytes)
+        })?;
+    let saved = replay(&bytes)?;
+    super::validate_publication(
+        &saved.header.binding,
+        *saved.header.manifest.file_digest(),
+        request,
+        manifest,
+    )?;
+    if saved.publication != Publication::Receipt {
+        return Err(FinishError::Reconcile(ReconcileError::Action(
+            Action::Unknown,
+        )));
+    }
+    let partial = stage::partial_name(saved.header.name)?;
+    check_receipt_names(&parent, &partial, &destination, saved.header.identity)?;
+    let mut store =
+        LinuxStore::open_published(parent, partial, destination, saved.header, entry, lock)?;
+    let receipt = Record::Receipt(
+        store.journal.identity,
+        *store.journal.manifest.file_digest(),
+        &store.journal.binding,
+    );
+    let published = StageIdentity::from(&store.stage.metadata()?);
+    let completion = Completion::reconcile(
+        receipt,
+        None,
+        Some((published, &mut store.stage)),
+        manifest,
+        request,
+        nonce,
+    )
+    .map_err(FinishError::Reconcile)?;
+    store
+        .entry
+        .file
+        .sync_all()
+        .map_err(FinishError::PublishedUncertain)?;
+    store
+        .check_published_files()
+        .map_err(FinishError::PublishedUncertain)?;
+    Ok(completion)
+}
+
+fn check_receipt_names(
+    parent: &File,
+    partial: &std::ffi::CStr,
+    destination: &std::ffi::CStr,
+    identity: StageIdentity,
+) -> Result<(), FinishError> {
+    let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
+    if let Err(e) = super::require_absent(parent, partial) {
+        return Err(if e.kind() == io::ErrorKind::AlreadyExists {
+            conflict
+        } else {
+            e.into()
+        });
+    }
+    let named = match super::lookup(parent, destination, libc::O_PATH | libc::O_NOFOLLOW) {
+        Ok(file) => file.metadata()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(FinishError::Reconcile(ReconcileError::Action(
+                Action::Unknown,
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if StageIdentity::from(&named) != identity || super::validate_private(&named).is_err() {
+        return Err(conflict);
+    }
+    Ok(())
 }
 
 pub struct ReceiverHeader<'a> {
@@ -190,6 +291,102 @@ mod tests {
         check_stdio_completion(Direction::Pull)
     }
 
+    fn check_receipt_query(
+        dir: &std::path::Path,
+        direction: Direction,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        use super::super::{FinishError::Reconcile, namespace};
+        use crate::{initiator::PendingJob, recovery::readback};
+
+        fs::remove_file(dir.join("source"))?;
+        let parent = File::open(dir)?;
+        let key = match direction {
+            Direction::Push => b"push",
+            Direction::Pull => b"pull",
+        };
+        let retry = PendingJob::open(&parent, key)?;
+        let attempt = retry.new_attempt()?;
+        let plan = retry.plan()?.unwrap();
+        let destination = dir.join("inbox/copy");
+        let query = |binding: &Binding<'_>| {
+            confirm_receipt(
+                match direction {
+                    Direction::Push => RootedDestination::open(&parent, "inbox/copy"),
+                    Direction::Pull => RootedDestination::open_local(&destination),
+                }
+                .unwrap(),
+                binding,
+                &plan.manifest,
+                attempt.nonce,
+            )
+        };
+        let inbox = File::open(dir.join("inbox"))?;
+        let lock = namespace::lock(&namespace::existing(&inbox)?, c"copy")?;
+        assert!(
+            matches!(query(&plan.binding), Err(FinishError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(lock);
+        let mut reply = Vec::new();
+        query(&plan.binding).unwrap().write(&mut reply, 1)?;
+        confirmation::read_completion(&mut &reply[..], attempt, 1, *plan.manifest.file_digest())?;
+        let other = Binding {
+            agent: b"other!",
+            ..plan.binding
+        };
+        let conflict = |binding: &Binding<'_>| {
+            assert!(matches!(
+                query(binding),
+                Err(Reconcile(ReconcileError::Action(Action::Conflict)))
+            ));
+        };
+        let partial = dir.join("inbox").join(decode(bytes)?.name);
+        fs::write(&partial, b"stage")?;
+        conflict(&plan.binding);
+        fs::remove_file(partial)?;
+        fs::write(&destination, b"payloae")?;
+        assert!(matches!(
+            query(&plan.binding),
+            Err(Reconcile(ReconcileError::Verification(
+                readback::Error::Digest
+            )))
+        ));
+        let original = dir.join("inbox/original");
+        fs::rename(&destination, &original)?;
+        conflict(&other);
+        assert!(matches!(
+            query(&plan.binding),
+            Err(Reconcile(ReconcileError::Action(Action::Unknown)))
+        ));
+        std::os::unix::fs::symlink(&original, &destination)?;
+        conflict(&plan.binding);
+        fs::remove_file(&destination)?;
+        fs::hard_link(&original, &destination)?;
+        conflict(&plan.binding);
+        fs::remove_file(&destination)?;
+        fs::write(&destination, b"payload")?;
+        for mode in [0o644, 0o600] {
+            fs::set_permissions(
+                &destination,
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )?;
+            conflict(&plan.binding);
+        }
+        let journal = dir.join(format!("inbox/.lucifer/job-{:032x}", attempt.job));
+        assert_eq!(fs::read(&journal)?, bytes);
+        fs::rename(original, &destination)?;
+        fs::write(&destination, b"payload")?;
+        let torn = &bytes[..bytes.len() - 1];
+        fs::write(&journal, torn)?;
+        conflict(&other);
+        assert!(matches!(
+            query(&plan.binding),
+            Err(Reconcile(ReconcileError::Action(Action::Unknown)))
+        ));
+        assert_eq!(fs::read(journal)?, torn);
+        Ok(())
+    }
+
     fn check_stdio_completion(direction: Direction) -> io::Result<()> {
         use crate::initiator::PendingJob;
         use crate::sender::linux::rooted::RootedSource;
@@ -290,6 +487,7 @@ mod tests {
         expected.extend(b"LCR1");
         expected.extend(blake3::hash(&expected).as_bytes());
         assert_eq!(&bytes[saved.consumed..], &expected[saved.consumed..]);
+        check_receipt_query(dir, direction, &bytes)?;
         let checkpoint = saved.consumed + journal::RECORD;
         let intent = checkpoint + 68;
         for end in saved.consumed..=bytes.len() {

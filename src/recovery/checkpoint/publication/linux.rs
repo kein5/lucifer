@@ -151,6 +151,28 @@ impl From<io::Error> for FinishError {
     }
 }
 
+fn validate_publication(
+    saved: &Binding<'_>,
+    digest: Digest,
+    request: &Binding<'_>,
+    manifest: &Manifest<'_>,
+) -> Result<(), FinishError> {
+    let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
+    if &digest != manifest.file_digest() {
+        return Err(conflict);
+    }
+    match saved.validate_request(request, manifest) {
+        Ok(()) => {}
+        Err(BindingError::Conflict) => return Err(conflict),
+        Err(BindingError::Expectation) => {
+            return Err(FinishError::Reconcile(ReconcileError::Verification(
+                recovery::readback::Error::Expectation,
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<J: ReplayJournal> LinuxStore<J> {
     /// Replay under the destination lock and rehash the reopened stage.
     /// Supply the authenticated request and the validated private parent.
@@ -233,31 +255,9 @@ impl<J: Journal> LinuxStore<J> {
     ) -> Result<Completion, FinishError> {
         let (lock, destination, entry, (journal, digest)) =
             lock_job(&parent, request.final_name, request.job, load)?;
-        let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
-        if &digest != manifest.file_digest() {
-            return Err(conflict);
-        }
-        match journal.binding().validate_request(request, manifest) {
-            Ok(()) => {}
-            Err(BindingError::Conflict) => return Err(conflict),
-            Err(BindingError::Expectation) => {
-                return Err(FinishError::Reconcile(ReconcileError::Verification(
-                    recovery::readback::Error::Expectation,
-                )));
-            }
-        }
+        validate_publication(&journal.binding(), digest, request, manifest)?;
         let partial = stage::partial_name(journal.stage_name())?;
-        let stage = reopen_private(&parent, &destination, libc::O_RDONLY)?;
-        let mut store = Self {
-            parent,
-            stage,
-            partial,
-            destination,
-            journal,
-            entry,
-            lock,
-        };
-        store.check_published_files()?;
+        let mut store = Self::open_published(parent, partial, destination, journal, entry, lock)?;
         let published = StageIdentity::from(&store.stage.metadata()?);
         let recorded = store.journal.stage_identity()?;
         let saved = store.journal.binding();
@@ -347,6 +347,30 @@ impl<J: Journal> LinuxStore<J> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.check_locked_journal()
+    }
+}
+
+impl<J> LinuxStore<J> {
+    fn open_published(
+        parent: File,
+        partial: CString,
+        destination: CString,
+        journal: J,
+        entry: JournalEntry,
+        lock: namespace::DestinationLock,
+    ) -> io::Result<Self> {
+        let stage = reopen_private(&parent, &destination, libc::O_RDONLY)?;
+        let store = Self {
+            parent,
+            stage,
+            partial,
+            destination,
+            journal,
+            entry,
+            lock,
+        };
+        store.check_published_files()?;
+        Ok(store)
     }
 
     fn check_published_files(&self) -> io::Result<()> {
