@@ -292,16 +292,16 @@ mod tests {
 
         let local = LocalDir::create("push-expectation")?;
         let destination = RootedDestination::open(&File::open(&local.0)?, "copy")?;
+        let parent = *destination.parent_id();
         let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&canonical, None).unwrap();
         let attempt = Attempt { job: 7, nonce: 9 };
-        let mut input = Vec::new();
+        let mut input = source_frame(attempt);
         wire::write(&mut input, attempt, 2, &manifest)?;
         let mut output = Vec::new();
         let result = AuthenticatedPush {
             initiator: b"client",
             agent: b"server",
-            source: b"source",
             expected: Some([0; 32]),
         }
         .receive_over_stdio(destination, attempt, &mut input.as_slice(), &mut output);
@@ -311,9 +311,47 @@ mod tests {
                 Error::ExpectationMismatch
             )))
         ));
+        let mut reply = output.as_slice();
+        let ids =
+            crate::push_binding::initiate(attempt, b"/client/source", &mut reply, &mut io::sink())?;
+        assert_eq!(ids.parent, parent);
+        assert!(reply.is_empty());
+        assert!(fs::read_dir(&local.0)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn push_rejects_a_source_from_another_attempt_before_any_output() -> io::Result<()> {
+        use crate::agent::{AuthenticatedPush, PushError};
+
+        let local = LocalDir::create("push-source")?;
+        let destination = RootedDestination::open(&File::open(&local.0)?, "copy")?;
+        let attempt = Attempt { job: 7, nonce: 9 };
+        let input = source_frame(Attempt {
+            nonce: 10,
+            ..attempt
+        });
+        let mut output = Vec::new();
+        let result = AuthenticatedPush {
+            initiator: b"client",
+            agent: b"server",
+            expected: None,
+        }
+        .receive_over_stdio(destination, attempt, &mut input.as_slice(), &mut output);
+        assert!(
+            matches!(result, Err(PushError::Binding(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
         assert!(output.is_empty());
         assert!(fs::read_dir(&local.0)?.next().is_none());
         Ok(())
+    }
+
+    fn source_frame(attempt: Attempt) -> Vec<u8> {
+        let mut frame = Vec::new();
+        let sent =
+            crate::push_binding::initiate(attempt, b"/client/source", &mut io::empty(), &mut frame);
+        assert!(matches!(sent, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        frame
     }
 
     #[test]
@@ -482,12 +520,9 @@ mod tests {
                         assert!(outcome.pending.plan().unwrap().unwrap().binding == request);
                         outcome.transfer.unwrap();
                     });
-                    let remote_source =
-                        crate::push_binding::accept(attempt, &target, &mut &peer, &mut &peer)?;
                     crate::agent::AuthenticatedPush {
                         initiator: b"client",
                         agent: b"server",
-                        source: &remote_source,
                         expected,
                     }
                     .receive_over_stdio(target, attempt, &mut &peer, &mut &peer)
