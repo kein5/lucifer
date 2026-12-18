@@ -1,4 +1,5 @@
 mod capacity;
+mod destination;
 mod namespace;
 mod quota;
 pub mod receiver;
@@ -17,6 +18,7 @@ use crate::{
         reconcile::{Action, Binding, BindingError, Record, reconcile},
     },
 };
+pub use destination::RootedDestination;
 use std::{
     ffi::CString,
     os::{fd::AsRawFd, unix::fs::MetadataExt},

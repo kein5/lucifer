@@ -192,6 +192,11 @@ mod tests {
         fs::write(dir.join("source"), b"payload")?;
         let parent = File::open(&dir)?;
         let source = RootedSource::plan(&parent, "source", None).unwrap();
+        let inbox = dir.join("inbox");
+        fs::DirBuilder::new().mode(0o700).create(&inbox)?;
+        let target = super::super::RootedDestination::open(&parent, "inbox/copy")?;
+        let parent_id = *target.parent_id();
+        let final_name = target.final_name();
         let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
             let (sender, peer) = UnixStream::pair()?;
             let timeout = Some(std::time::Duration::from_secs(10));
@@ -203,6 +208,8 @@ mod tests {
                     let attempt = pending.new_attempt()?;
                     let request = Binding {
                         job: attempt.job,
+                        parent: &parent_id,
+                        final_name,
                         ..fixture_binding(&Manifest::parse(source.canonical(), None).unwrap())
                     };
                     scope.spawn(move || {
@@ -230,6 +237,8 @@ mod tests {
             let request = Binding {
                 job: attempt.job,
                 direction,
+                parent: &parent_id,
+                final_name,
                 ..fixture_binding(&manifest)
             };
             if let Some(pending) = pull {
@@ -237,7 +246,7 @@ mod tests {
                     .pull_over_stdio(
                         request,
                         attempt,
-                        parent.try_clone()?,
+                        target.into_parent(),
                         &canonical,
                         &mut &peer,
                         &mut &peer,
@@ -247,7 +256,7 @@ mod tests {
                 assert!(outcome.pending.has_started());
             } else {
                 receive_new_over_stdio(
-                    parent.try_clone()?,
+                    target.into_parent(),
                     request,
                     &canonical,
                     attempt.nonce,
@@ -262,9 +271,9 @@ mod tests {
             }
             Ok((request, manifest.layout()))
         })?;
-        let destination = dir.join(request.final_name);
+        let destination = inbox.join("copy");
         let identity = StageIdentity::from(&destination.metadata()?);
-        let bytes = fs::read(dir.join(format!(".lucifer/job-{:032x}", request.job)))?;
+        let bytes = fs::read(inbox.join(format!(".lucifer/job-{:032x}", request.job)))?;
         let published = fs::read(destination)?;
         fs::remove_dir_all(dir)?;
         assert_eq!(published, b"payload");
