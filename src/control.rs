@@ -7,6 +7,7 @@
 //! The agent echoes an exact feature byte 0x03 (base plus pull). It then accepts an authorized
 //! pull with status 0 and serves manifest 2 and completion 3 on the same streams.
 //! Feature 0x05 accepts a new push after account authorization and principal lookup.
+//! With the same checks it accepts a result query (operation 3) for a started push.
 //! Other operations and base-only requests get status 8. Failed preparation closes the stream.
 
 use crate::agent::{
@@ -74,11 +75,12 @@ pub(crate) fn initiate_push(
     input: &mut impl Read,
     output: &mut impl Write,
     attempt: Attempt,
+    operation: Operation,
     name: &str,
 ) -> io::Result<()> {
     let request = CopyRequest {
         attempt,
-        operation: Operation::Push,
+        operation,
         name,
     };
     negotiate(input, output, PUSH_HELLO, request, ACCEPTED)
@@ -142,7 +144,7 @@ pub(crate) fn serve_from(
     let request = CopyRequest::decode(&request).ok_or_else(|| invalid("malformed request"))?;
     let direction = match (feature, request.operation) {
         (PULL_HELLO, Operation::Pull) => Direction::Pull,
-        (PUSH_HELLO, Operation::Push) => Direction::Push,
+        (PUSH_HELLO, Operation::Push | Operation::QueryPush) => Direction::Push,
         _ => {
             write_frame(&mut output, &reply(request.attempt, UNSUPPORTED))?;
             return Ok(());
@@ -164,12 +166,18 @@ pub(crate) fn serve_from(
         Prepared::Push(destination) => {
             let principals = PushPrincipals::from_account(&directory).map_err(configuration)?;
             write_frame(&mut output, &reply(request.attempt, ACCEPTED))?;
-            AuthenticatedPush {
+            let push = AuthenticatedPush {
                 initiator: &principals.initiator,
                 agent: &principals.agent,
                 expected: None,
+            };
+            let attempt = request.attempt;
+            match request.operation {
+                Operation::QueryPush => {
+                    push.answer_query_over_stdio(destination, attempt, &mut input, &mut output)
+                }
+                _ => push.receive_over_stdio(destination, attempt, &mut input, &mut output),
             }
-            .receive_over_stdio(destination, request.attempt, &mut input, &mut output)
             .map_err(AgentError::Push)
         }
     }
@@ -484,13 +492,134 @@ mod tests {
         Ok(())
     }
 
+    fn exchange<T: Send>(
+        account: &File,
+        client: impl FnOnce(&UnixStream) -> T + Send,
+    ) -> io::Result<(Result<(), AgentError>, T)> {
+        let (agent, peer) = UnixStream::pair()?;
+        let timeout = Some(Duration::from_secs(10));
+        agent.set_read_timeout(timeout)?;
+        peer.set_read_timeout(timeout)?;
+        let account = account.try_clone()?;
+        std::thread::scope(|scope| {
+            let served = scope.spawn(move || serve_from(&agent, &agent, || Ok(account)));
+            let result = client(&peer);
+            drop(peer);
+            Ok((served.join().unwrap(), result))
+        })
+    }
+
+    #[test]
+    fn started_push_query_reports_receipt_or_staging_without_the_source() -> io::Result<()> {
+        use crate::{
+            agent::PushError, initiator::AuthenticatedPush,
+            recovery::checkpoint::confirmation::QueryResult, sender::linux::rooted::RootedSource,
+        };
+
+        let dir = private_dir_in_cwd("query")?;
+        let account = private_root(&dir, b"")?;
+        fs::write(dir.0.join("access"), "create\n")?;
+        let principals = dir.0.join("principals");
+        crate::linux::create_private(&account, c"principals")?
+            .write_all(&[[1; 16], [2; 16]].concat())?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.0.join("root/inbox"))?;
+        let push = |remote| AuthenticatedPush {
+            initiator: &[1; 16],
+            agent: &[2; 16],
+            source: b"/client/source",
+            remote,
+            expected: None,
+        };
+        let source = dir.0.join("source");
+        for (key, remote, staged) in [
+            ("done", "inbox/done", false),
+            ("staged", "inbox/staged", true),
+        ] {
+            fs::write(&source, b"payload")?;
+            let pending = PendingJob::open(&account, key.as_bytes())?;
+            let attempt = pending.new_attempt()?;
+            let planned = RootedSource::plan(&account, "source", None).unwrap();
+            if staged {
+                fs::write(&source, b"PAYLOAD")?;
+            }
+            let (served, sent) = exchange(&account, |peer| {
+                push(remote)
+                    .send_over_stdio(pending, attempt, planned, &mut &*peer, &mut &*peer)
+                    .map(|outcome| outcome.transfer.is_ok())
+                    .unwrap()
+            })?;
+            assert_eq!(served.is_ok(), !staged);
+            assert_eq!(sent, !staged);
+            fs::remove_file(&source)?;
+
+            let retry = PendingJob::open(&account, key.as_bytes())?;
+            assert!(retry.has_started());
+            let final_path = dir.0.join("root").join(remote);
+            let journal = dir
+                .0
+                .join(format!("root/inbox/.lucifer/job-{:032x}", retry.job()));
+            let before = fs::read(&journal)?;
+            let (served, result) = exchange(&account, |peer| {
+                push(remote)
+                    .started(&retry)?
+                    .query_over_stdio(&mut &*peer, &mut &*peer)
+            })?;
+            assert!(served.is_ok());
+            let expected = match staged {
+                true => QueryResult::Staging,
+                false => QueryResult::Receipt,
+            };
+            assert_eq!(result?, expected);
+            assert_eq!(fs::read(&journal)?, before);
+            assert_eq!(
+                fs::read(&final_path).ok(),
+                (!staged).then(|| b"payload".to_vec())
+            );
+            assert!(!source.exists());
+
+            if staged {
+                continue;
+            }
+            let mut other = push(remote);
+            other.agent = &[3; 16];
+            assert_eq!(
+                other.started(&retry).err().map(|e| e.kind()),
+                Some(ErrorKind::AlreadyExists)
+            );
+            fs::write(&principals, [[1; 16], [3; 16]].concat())?;
+            let (served, result) = exchange(&account, |peer| {
+                push(remote)
+                    .started(&retry)?
+                    .query_over_stdio(&mut &*peer, &mut &*peer)
+            })?;
+            assert!(matches!(
+                served,
+                Err(AgentError::Push(PushError::Binding(_)))
+            ));
+            assert!(result.is_err());
+            fs::write(&principals, [[1; 16], [2; 16]].concat())?;
+            fs::write(&final_path, b"paylaod")?;
+            let (served, result) = exchange(&account, |peer| {
+                push(remote)
+                    .started(&retry)?
+                    .query_over_stdio(&mut &*peer, &mut &*peer)
+            })?;
+            assert!(matches!(served, Err(AgentError::Push(PushError::Query(_)))));
+            assert!(result.is_err());
+            assert_eq!(fs::read(&journal)?, before);
+            assert_eq!(fs::read(&final_path)?, b"paylaod");
+        }
+        Ok(())
+    }
+
     #[test]
     fn transfer_features_do_not_authorize_other_operations() -> Result<(), AgentError> {
         for (hello, operation) in [
             (PULL_HELLO, Operation::Push),
             (PULL_HELLO, Operation::QueryPush),
             (PUSH_HELLO, Operation::Pull),
-            (PUSH_HELLO, Operation::QueryPush),
         ] {
             let input = request(hello, operation, "data");
             let mut output = Vec::new();

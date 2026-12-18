@@ -99,8 +99,27 @@ or an older, shorter `SRCE` stops the push before the manifest. SSH and
 the account policy still determine access.
 
 If the index contains a start record, `push` sends a result query over SSH
-without opening the source. The agent cannot confirm the result yet.
-The CLI reports an unknown outcome and exits with code `4`, even if SSH fails.
+without opening the source. Without a configured pair, the agent refuses the
+query. The CLI reports an unknown outcome and exits with code `4`, even if
+SSH fails.
+
+For a configured alias, the CLI first checks the saved plan against the
+pair, the source path and the remote name. A mismatch stops the query before
+SSH. The CLI requests `0x05` with operation `3` and a fresh attempt nonce.
+It repeats `SRCE` with the saved source ID, and the agent checks the same
+access and principal digest. `PRNT` must return the saved parent. The CLI
+then resends the saved manifest. Under the destination lock, the agent
+rereads the final file against an unexpired receipt. It replies `DONE` with
+the file digest. If the journal records staging only, the agent replies
+`STAG` with the manifest ID. Both replies carry the fresh attempt. A query
+never stages, publishes or requests file data.
+
+After `DONE`, the CLI prints the original job ID and digest and exits with
+code `0`. If SSH then fails, it still reports completion and returns `4`.
+`STAG` reports only the journal state. The CLI returns `4` without checking
+whether the staged file still exists or starting a new transfer.
+Any other reply or failure leaves the outcome unknown with code `4`. This
+includes an expired receipt, a changed final file and a lost SSH exchange.
 
 Repeat the same `pull` to check the local journal first. The configured IDs
 and destination must match the saved plan. If the journal proves the file

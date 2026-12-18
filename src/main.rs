@@ -52,13 +52,7 @@ fn main() -> ExitCode {
                         (Direction::Push, false) => Operation::Push,
                         (Direction::Pull, false) => Operation::Pull,
                         (Direction::Push, true) => {
-                            let query = pending.new_attempt().and_then(|attempt| {
-                                connect(alias, Operation::QueryPush, name, attempt)
-                            });
-                            return match query {
-                                Ok(()) => unknown(4, "agent does not support result queries"),
-                                Err(_) => unknown(4, "push result query failed"),
-                            };
+                            return query_push(alias, name, path.as_ref(), &pending);
                         }
                         (Direction::Pull, true) => {
                             return recover_pull(alias, name, path.as_ref(), &pending);
@@ -184,6 +178,7 @@ fn push_failure(error: lucifer_xfer::agent::PushError) -> ExitCode {
         }
         PushError::Manifest(_) => diagnostic(5, "invalid push manifest"),
         PushError::Receive(error) => receive_failure(error, "push"),
+        PushError::Query(_) => unknown(4, "push result unconfirmed"),
     }
 }
 
@@ -375,6 +370,57 @@ fn push(
             &outcome.pending,
             status.err().map(|_| "SSH shutdown failed after completion"),
         ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_push(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
+    use lucifer_xfer::{
+        initiator::AuthenticatedPush, recovery::checkpoint::confirmation::QueryResult,
+    };
+
+    let pair = match pending.push_principals(alias) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            let query = pending
+                .new_attempt()
+                .and_then(|attempt| connect(alias, Operation::QueryPush, name, attempt));
+            return match query {
+                Ok(()) => unknown(4, "agent does not support result queries"),
+                Err(_) => unknown(4, "push result query failed"),
+            };
+        }
+        Err(_) => return unknown(4, "push result query failed"),
+    };
+    let Ok(absolute) = std::path::absolute(path) else {
+        return unknown(4, "push result query failed");
+    };
+    let request = AuthenticatedPush {
+        initiator: &pair.initiator,
+        agent: &pair.agent,
+        source: absolute.as_os_str().as_encoded_bytes(),
+        remote: name,
+        expected: None,
+    };
+    let Ok(query) = request.started(pending) else {
+        return unknown(4, "push result query failed");
+    };
+    let mut child = match ssh(alias) {
+        Ok(child) => child,
+        Err(_) => return unknown(4, "push result query failed"),
+    };
+    let mut input = child.stdout.take().unwrap();
+    let mut output = child.stdin.take().unwrap();
+    let result = query.query_over_stdio(&mut input, &mut output);
+    drop(output);
+    let status = finish(child, input, result.is_ok());
+    match result {
+        Ok(QueryResult::Receipt) => complete(
+            pending,
+            status.err().map(|_| "SSH shutdown failed after completion"),
+        ),
+        Ok(QueryResult::Staging) => unknown(4, "receiver journal records staging only"),
+        Err(_) => unknown(4, "push completion unconfirmed"),
     }
 }
 

@@ -31,11 +31,25 @@ pub fn initiate(
     if source.is_empty() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let source = blake3::derive_key("lucifer xfer push source v1", source);
+    let source = source_id(source);
+    let parent = exchange(attempt, principals, source, input, output)?;
+    Ok(PushBinding { source, parent })
+}
+
+pub(crate) fn source_id(source: &[u8]) -> [u8; 32] {
+    blake3::derive_key("lucifer xfer push source v1", source)
+}
+
+pub(crate) fn exchange(
+    attempt: Attempt,
+    principals: Principals<'_>,
+    source: [u8; 32],
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> io::Result<[u8; 16]> {
     let frame = [source, principals.digest(attempt)];
     send(output, attempt, b"SRCE", frame.as_flattened())?;
-    let parent = receive(input, attempt, b"PRNT")?;
-    Ok(PushBinding { source, parent })
+    receive(input, attempt, b"PRNT")
 }
 
 /// Keep the same destination for publication. The returned source is opaque to the agent.

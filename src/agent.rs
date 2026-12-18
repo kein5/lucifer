@@ -4,9 +4,12 @@ use crate::push_binding::{self, Principals};
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
+        confirmation,
         publication::linux::{
-            RootedDestination,
-            receiver::{ReceiveControl, ReceiveNewError, receive_new_over_stdio},
+            FinishError, RootedDestination,
+            receiver::{
+                ReceiveControl, ReceiveNewError, check_publication, receive_new_over_stdio,
+            },
         },
     },
     reconcile::{Binding, Direction},
@@ -61,9 +64,51 @@ pub enum PushError {
     Binding(io::Error),
     Manifest(wire::ReadError),
     Receive(ReceiveNewError),
+    /// The receiver could not verify or send a query result.
+    Query(FinishError),
 }
 
 impl AuthenticatedPush<'_> {
+    fn accept(
+        &self,
+        destination: &RootedDestination<'_>,
+        attempt: Attempt,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<([u8; 32], Vec<u8>), PushError> {
+        let principals = Principals {
+            initiator: self.initiator,
+            agent: self.agent,
+        };
+        let source = push_binding::accept(attempt, principals, destination, input, output)
+            .map_err(PushError::Binding)?;
+        let canonical =
+            wire::read(input, attempt, 2, self.expected.as_ref()).map_err(PushError::Manifest)?;
+        Ok((source, canonical))
+    }
+
+    fn binding<'a>(
+        &'a self,
+        attempt: Attempt,
+        source: &'a [u8; 32],
+        parent: &'a [u8; 16],
+        final_name: &'a str,
+        manifest: &Manifest<'_>,
+    ) -> Binding<'a> {
+        Binding {
+            job: attempt.job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Push,
+            source,
+            parent,
+            final_name,
+            manifest_id: manifest.id(),
+            expected: self.expected,
+            no_replace: true,
+        }
+    }
+
     /// Use the authorized destination and attempt for a new push after resolving any prior job.
     /// This answers the initiator's source with the destination parent before manifest 2
     /// only when the source is bound to these principals.
@@ -74,29 +119,12 @@ impl AuthenticatedPush<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<(), PushError> {
-        let principals = Principals {
-            initiator: self.initiator,
-            agent: self.agent,
-        };
-        let source = push_binding::accept(attempt, principals, &destination, input, output)
-            .map_err(PushError::Binding)?;
-        let canonical =
-            wire::read(input, attempt, 2, self.expected.as_ref()).map_err(PushError::Manifest)?;
+        let (source, canonical) = self.accept(&destination, attempt, input, output)?;
         let manifest = Manifest::parse(&canonical, self.expected.as_ref())
             .map_err(|error| PushError::Manifest(wire::ReadError::Manifest(error)))?;
         let parent = *destination.parent_id();
-        let binding = Binding {
-            job: attempt.job,
-            initiator: self.initiator,
-            agent: self.agent,
-            direction: Direction::Push,
-            source: &source,
-            parent: &parent,
-            final_name: destination.final_name(),
-            manifest_id: manifest.id(),
-            expected: self.expected,
-            no_replace: true,
-        };
+        let final_name = destination.final_name();
+        let binding = self.binding(attempt, &source, &parent, final_name, &manifest);
         receive_new_over_stdio(
             destination,
             binding,
@@ -110,6 +138,38 @@ impl AuthenticatedPush<'_> {
             output,
         )
         .map_err(PushError::Receive)
+    }
+
+    /// Answer a result query for a started push with the same authorized destination,
+    /// a fresh attempt and the initiator's saved source and manifest. Check the journal under the
+    /// destination lock. Send `DONE` 3 for a verified receipt or `STAG` 3 when the
+    /// bound journal records staging only. Never stage, publish or request data.
+    /// Send nothing after PRNT on any other outcome.
+    pub fn answer_query_over_stdio(
+        self,
+        destination: RootedDestination<'_>,
+        attempt: Attempt,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), PushError> {
+        let (source, canonical) = self.accept(&destination, attempt, input, output)?;
+        let manifest = Manifest::parse(&canonical, self.expected.as_ref())
+            .map_err(|error| PushError::Manifest(wire::ReadError::Manifest(error)))?;
+        let parent = *destination.parent_id();
+        let binding = self.binding(
+            attempt,
+            &source,
+            &parent,
+            destination.final_name(),
+            &manifest,
+        );
+        match check_publication(&destination, &binding, &manifest, attempt.nonce)
+            .map_err(PushError::Query)?
+        {
+            Some(receipt) => receipt.write(output, 3),
+            None => confirmation::write_staging(output, attempt, 3, &manifest),
+        }
+        .map_err(|error| PushError::Query(FinishError::Io(error)))
     }
 }
 

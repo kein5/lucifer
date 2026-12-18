@@ -1,9 +1,12 @@
 //! Exchange start permission, source and publication confirmations on an authenticated stream.
 //! A big-endian u32 body length precedes the job, nonce, control request number
 //! (all big-endian), then `STRT` or `CONF` and the manifest ID, or `DONE` and the file digest.
-//! Abort the attempt on error. Without a valid completion, the sender must query the receiver.
+//! A result query reads `DONE` and the file digest for a receipt, or `STAG` and the
+//! manifest ID for a job that only staged. Abort the attempt on error. Without a valid
+//! completion, the sender must query the receiver.
 
 use super::{Digest, SourceConfirmation, batch::Attempt};
+use crate::manifest::Manifest;
 use std::io::{self, Read, Write};
 
 const BODY: usize = 16 + 16 + 8 + 4 + 32;
@@ -92,14 +95,52 @@ pub fn read_start(
     check(input, encode(attempt, number, b"STRT", manifest_id))
 }
 
-fn check(input: &mut impl Read, expected: [u8; FRAME]) -> io::Result<()> {
+/// What the receiver proved about a started job, bound to one query attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryResult {
+    /// The final file matched an unexpired receipt and the planned digest.
+    Receipt,
+    /// The journal records staging only. This does not confirm publication.
+    Staging,
+}
+
+pub(crate) fn write_staging(
+    output: &mut impl Write,
+    attempt: Attempt,
+    number: u64,
+    manifest: &Manifest<'_>,
+) -> io::Result<()> {
+    send(output, attempt, number, b"STAG", manifest.id())
+}
+
+pub(crate) fn read_result(
+    input: &mut impl Read,
+    attempt: Attempt,
+    number: u64,
+    manifest: &Manifest<'_>,
+) -> io::Result<QueryResult> {
+    let frame = read_frame(input)?;
+    if frame == encode(attempt, number, b"DONE", *manifest.file_digest()) {
+        Ok(QueryResult::Receipt)
+    } else if frame == encode(attempt, number, b"STAG", manifest.id()) {
+        Ok(QueryResult::Staging)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+fn read_frame(input: &mut impl Read) -> io::Result<[u8; FRAME]> {
     let mut frame = [0; FRAME];
     input.read_exact(&mut frame[..4])?;
-    if frame[..4] != expected[..4] {
+    if frame[..4] != (BODY as u32).to_be_bytes() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     input.read_exact(&mut frame[4..])?;
-    if frame != expected {
+    Ok(frame)
+}
+
+fn check(input: &mut impl Read, expected: [u8; FRAME]) -> io::Result<()> {
+    if read_frame(input)? != expected {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
@@ -196,6 +237,45 @@ mod tests {
         assert_eq!(rejected(&start), (io::ErrorKind::InvalidData, 80));
         let conf = read_start(&mut frame().as_slice(), attempt(), NUMBER, manifest_id());
         assert_eq!(conf.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn query_result_accepts_only_this_attempts_receipt_or_staging() {
+        use crate::{layout::Layout, manifest::Manifest, plan::plan};
+
+        let canonical = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let receipt = encode(attempt(), NUMBER, b"DONE", *manifest.file_digest());
+        let mut staging = io::BufWriter::new(Vec::new());
+        write_staging(&mut staging, attempt(), NUMBER, &manifest).unwrap();
+        assert!(staging.buffer().is_empty());
+        let staging = staging.into_inner().unwrap();
+        assert_eq!(
+            staging,
+            encode(attempt(), NUMBER, b"STAG", manifest.id()).to_vec()
+        );
+        let read = |frame: &[u8]| read_result(&mut &frame[..], attempt(), NUMBER, &manifest);
+        assert_eq!(read(&receipt).unwrap(), QueryResult::Receipt);
+        assert_eq!(read(&staging).unwrap(), QueryResult::Staging);
+        for frame in [&receipt[..], &staging] {
+            for at in 4..80 {
+                let mut other = frame.to_vec();
+                other[at] ^= 1;
+                assert_eq!(read(&other).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+            assert_eq!(
+                read(&frame[..79]).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        for (tag, digest) in [
+            (b"DONE", manifest.id()),
+            (b"STAG", *manifest.file_digest()),
+            (b"CONF", manifest.id()),
+        ] {
+            let frame = encode(attempt(), NUMBER, tag, digest);
+            assert_eq!(read(&frame).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
