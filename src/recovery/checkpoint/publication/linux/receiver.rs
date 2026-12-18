@@ -94,9 +94,9 @@ fn journal_limit(header: usize, layout: crate::layout::Layout) -> u64 {
 const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Confirm an unexpired receipt under the destination lock without reopening the source.
-/// The caller supplies the authenticated binding and a fresh nonce. Expired or
-/// future journals, staging and intent records return Unknown. This check never
-/// resumes or repairs a job.
+/// Supply the authenticated binding and a fresh nonce. For a pull interrupted
+/// after rename, verify the final file and finish syncing its receipt. Staging,
+/// push intents, expired journals and future journals return Unknown.
 pub fn confirm_receipt(
     destination: RootedDestination<'_>,
     request: &Binding<'_>,
@@ -136,30 +136,70 @@ pub fn confirm_receipt(
         request,
         manifest,
     )?;
-    if saved.publication != Publication::Receipt {
-        return Err(FinishError::Reconcile(ReconcileError::Action(
-            Action::Unknown,
-        )));
-    }
+    let digest = *saved.header.manifest.file_digest();
+    let binding = saved.header.binding;
+    let record = match saved.publication {
+        Publication::Receipt => Record::Receipt(saved.header.identity, digest, &binding),
+        Publication::Intent if request.direction == Direction::Pull => {
+            Record::Intent(saved.header.identity, digest, &binding)
+        }
+        _ => {
+            return Err(FinishError::Reconcile(ReconcileError::Action(
+                Action::Unknown,
+            )));
+        }
+    };
     let partial = stage::partial_name(saved.header.name)?;
-    check_receipt_names(&parent, &partial, &destination, saved.header.identity)?;
+    check_receipt_names(
+        &parent,
+        &partial,
+        &destination,
+        saved.header.identity,
+        saved.publication,
+    )?;
     let mut store =
         LinuxStore::open_published(parent, partial, destination, saved.header, entry, lock)?;
-    let receipt = Record::Receipt(
-        store.journal.identity,
-        *store.journal.manifest.file_digest(),
-        &store.journal.binding,
-    );
     let published = StageIdentity::from(&store.stage.metadata()?);
-    let completion = Completion::reconcile(
-        receipt,
+    match super::reconcile(
+        record,
         None,
         Some((published, &mut store.stage)),
         manifest,
         request,
-        nonce,
-    )
-    .map_err(FinishError::Reconcile)?;
+    ) {
+        Ok(Action::Completed) => {}
+        Ok(Action::FinishSync) => {
+            use std::os::unix::fs::FileExt;
+
+            store
+                .parent
+                .sync_all()
+                .map_err(FinishError::PublishedUncertain)?;
+            store
+                .check_published_files()
+                .map_err(FinishError::PublishedUncertain)?;
+            if saved.valid_end < bytes.len() {
+                let journal = &store.entry.file;
+                journal
+                    .set_len(saved.valid_end as u64)
+                    .and_then(|()| journal.sync_all())
+                    .map_err(FinishError::PublishedUncertain)?;
+            }
+            let mut hash = blake3::Hasher::new();
+            let checksum = hash
+                .update(&bytes[..saved.valid_end])
+                .update(b"LCR1")
+                .finalize();
+            let receipt = [b"LCR1".as_slice(), checksum.as_bytes()].concat();
+            store
+                .entry
+                .file
+                .write_all_at(&receipt, saved.valid_end as u64)
+                .map_err(FinishError::PublishedUncertain)?;
+        }
+        Ok(action) => return Err(FinishError::Reconcile(ReconcileError::Action(action))),
+        Err(e) => return Err(FinishError::Reconcile(ReconcileError::Verification(e))),
+    }
     store
         .entry
         .file
@@ -168,7 +208,13 @@ pub fn confirm_receipt(
     store
         .check_published_files()
         .map_err(FinishError::PublishedUncertain)?;
-    Ok(completion)
+    Ok(Completion {
+        attempt: Attempt {
+            job: request.job,
+            nonce,
+        },
+        digest,
+    })
 }
 
 fn check_receipt_names(
@@ -176,7 +222,16 @@ fn check_receipt_names(
     partial: &std::ffi::CStr,
     destination: &std::ffi::CStr,
     identity: StageIdentity,
+    publication: Publication,
 ) -> Result<(), FinishError> {
+    let named = super::lookup(parent, destination, libc::O_PATH | libc::O_NOFOLLOW);
+    if publication == Publication::Intent
+        && matches!(&named, Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(FinishError::Reconcile(ReconcileError::Action(
+            Action::Unknown,
+        )));
+    }
     let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
     if let Err(e) = super::require_absent(parent, partial) {
         return Err(if e.kind() == io::ErrorKind::AlreadyExists {
@@ -185,7 +240,7 @@ fn check_receipt_names(
             e.into()
         });
     }
-    let named = match super::lookup(parent, destination, libc::O_PATH | libc::O_NOFOLLOW) {
+    let named = match named {
         Ok(file) => file.metadata()?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(FinishError::Reconcile(ReconcileError::Action(
@@ -453,7 +508,7 @@ mod tests {
         let partial = dir.join("inbox").join(decode(bytes)?.name);
         fs::write(&partial, b"stage")?;
         conflict(&plan.binding);
-        fs::remove_file(partial)?;
+        fs::remove_file(&partial)?;
         fs::write(&destination, b"payloae")?;
         assert!(matches!(
             query(&plan.binding),
@@ -486,14 +541,47 @@ mod tests {
         assert_eq!(fs::read(&journal)?, bytes);
         fs::rename(original, &destination)?;
         fs::write(&destination, b"payload")?;
-        let torn = &bytes[..bytes.len() - 1];
-        fs::write(&journal, torn)?;
-        conflict(&other);
-        assert!(matches!(
-            query(&plan.binding),
-            Err(Reconcile(ReconcileError::Action(Action::Unknown)))
-        ));
-        assert_eq!(fs::read(journal)?, torn);
+        let intent = bytes.len() - 36;
+        for end in [intent - 1, intent, bytes.len() - 1] {
+            let torn = &bytes[..end];
+            fs::write(&journal, torn)?;
+            conflict(&other);
+            if direction == Direction::Push || end < intent {
+                assert!(matches!(
+                    query(&plan.binding),
+                    Err(Reconcile(ReconcileError::Action(Action::Unknown)))
+                ));
+                assert_eq!(fs::read(&journal)?, torn);
+                continue;
+            }
+            fs::rename(&destination, &partial)?;
+            assert!(matches!(
+                query(&plan.binding),
+                Err(Reconcile(ReconcileError::Action(Action::Unknown)))
+            ));
+            assert_eq!(fs::read(&journal)?, torn);
+            fs::rename(&partial, &destination)?;
+            fs::write(&destination, b"payloae")?;
+            assert!(matches!(
+                query(&plan.binding),
+                Err(Reconcile(ReconcileError::Verification(
+                    readback::Error::Digest
+                )))
+            ));
+            assert_eq!(fs::read(&journal)?, torn);
+            fs::write(&destination, b"payload")?;
+            for _ in 0..2 {
+                let mut reply = Vec::new();
+                query(&plan.binding).unwrap().write(&mut reply, 1)?;
+                confirmation::read_completion(
+                    &mut &reply[..],
+                    attempt,
+                    1,
+                    *plan.manifest.file_digest(),
+                )?;
+                assert_eq!(fs::read(&journal)?, bytes);
+            }
+        }
         Ok(())
     }
 
