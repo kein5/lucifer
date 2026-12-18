@@ -1,5 +1,6 @@
 use crate::linux::{lookup, reopen_private, validate_directory};
 use crate::manifest::{Digest, Manifest, wire};
+use crate::push_binding;
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
@@ -43,22 +44,23 @@ pub enum PrepareError {
     Sender(SenderError),
 }
 
-/// Supply both authenticated principals and the validated canonical source.
+/// Supply both authenticated principals.
 pub struct AuthenticatedPush<'a> {
     pub initiator: &'a [u8],
     pub agent: &'a [u8],
-    pub source: &'a [u8],
     pub expected: Option<Digest>,
 }
 
 #[derive(Debug)]
 pub enum PushError {
+    Binding(io::Error),
     Manifest(wire::ReadError),
     Receive(ReceiveNewError),
 }
 
 impl AuthenticatedPush<'_> {
     /// Use the authorized destination and attempt for a new push after resolving any prior job.
+    /// This answers the initiator's source with the destination parent before manifest 2.
     pub fn receive_over_stdio(
         self,
         destination: RootedDestination<'_>,
@@ -66,6 +68,8 @@ impl AuthenticatedPush<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<(), PushError> {
+        let source = push_binding::accept(attempt, &destination, input, output)
+            .map_err(PushError::Binding)?;
         let canonical =
             wire::read(input, attempt, 2, self.expected.as_ref()).map_err(PushError::Manifest)?;
         let manifest = Manifest::parse(&canonical, self.expected.as_ref())
@@ -76,7 +80,7 @@ impl AuthenticatedPush<'_> {
             initiator: self.initiator,
             agent: self.agent,
             direction: Direction::Push,
-            source: self.source,
+            source: &source,
             parent: &parent,
             final_name: destination.final_name(),
             manifest_id: manifest.id(),
