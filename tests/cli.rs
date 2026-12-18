@@ -494,3 +494,31 @@ impl Drop for Home {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_push_negotiates_file_transfer_and_rejects_invalid_settings() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = Home::new();
+    lucifer_xfer::initiator::open_index_directory(&home.0).unwrap();
+    let key = blake3::hash(b"configured");
+    let pair = home.0.join(format!(".xfer/principals-{key}"));
+    fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
+    fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(home.0.join("source"), b"file").unwrap();
+    let run = || {
+        xfer()
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .args(["push", "source", "configured:file"])
+            .output()
+            .unwrap()
+    };
+    let hello = home.0.join("hello");
+    assert_eq!(run().status.code(), Some(4));
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
+    fs::remove_file(&hello).unwrap();
+    fs::write(pair, b"invalid").unwrap();
+    assert_eq!(run().status.code(), Some(9));
+    assert!(!hello.exists());
+}

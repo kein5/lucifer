@@ -51,7 +51,7 @@ pub struct AuthenticatedPush<'a> {
     pub expected: Option<Digest>,
 }
 
-pub(crate) struct PushPrincipals {
+pub struct PushPrincipals {
     pub initiator: [u8; 16],
     pub agent: [u8; 16],
 }
@@ -167,7 +167,10 @@ impl AgentRoot {
 impl PushPrincipals {
     pub(crate) fn from_account(directory: &File) -> io::Result<Self> {
         validate_directory(directory)?;
-        let file = reopen_private(directory, c"principals", libc::O_RDONLY)?;
+        Self::read(reopen_private(directory, c"principals", libc::O_RDONLY)?)
+    }
+
+    pub(crate) fn read(file: File) -> io::Result<Self> {
         let mut raw = Vec::new();
         file.take(33).read_to_end(&mut raw)?;
         let ([initiator, agent], []) = raw.as_chunks::<16>() else {
@@ -269,6 +272,29 @@ mod tests {
         fs::set_permissions(&access, fs::Permissions::from_mode(0o600))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn pending_push_uses_only_the_exact_alias_private_pair() -> io::Result<()> {
+        let dir = private_dir("alias")?;
+        let index = File::open(&dir)?;
+        let pending = crate::initiator::PendingJob::open(&index, b"request")?;
+        let name = format!("principals-{}", blake3::hash(b"lab"));
+        let path = dir.join(&name);
+        let pair = [[1; 16], [2; 16]].concat();
+        crate::linux::create_private(&index, &std::ffi::CString::new(name)?)?.write_all(&pair)?;
+        assert!(pending.push_principals("Lab")?.is_none());
+        let ids = pending.push_principals("lab")?.unwrap();
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+        fs::write(&path, [1; 32])?;
+        assert!(pending.push_principals("lab").is_err());
+        fs::write(&path, pair)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(pending.push_principals("lab").is_err());
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink("absent", path)?;
+        assert!(pending.push_principals("lab").is_err());
         fs::remove_dir_all(dir)
     }
 

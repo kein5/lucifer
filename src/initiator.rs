@@ -1,5 +1,6 @@
 //! The initiator's private index of pending transfers.
 
+use crate::agent::PushPrincipals;
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -164,6 +165,16 @@ impl PendingJob {
             request.extend_from_slice(field);
         }
         Self::open(directory, &request)
+    }
+
+    pub fn push_principals(&self, alias: &str) -> io::Result<Option<PushPrincipals>> {
+        validate_directory(&self.directory)?;
+        let name = CString::new(format!("principals-{}", blake3::hash(alias.as_bytes())))?;
+        match reopen_private(&self.directory, &name, libc::O_RDONLY) {
+            Ok(file) => PushPrincipals::read(file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Create one attempt for the SSH request and all its subsequent frames.
