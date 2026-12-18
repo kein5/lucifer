@@ -25,6 +25,14 @@ fn main() -> ExitCode {
                 Err(error) => agent_failure(error),
             };
         }
+        #[cfg(target_os = "linux")]
+        (Some(command), Some(flag), value, None) if command == "setup" => {
+            return setup(
+                flag.to_str(),
+                value.as_deref().and_then(OsStr::to_str),
+                value.is_some(),
+            );
+        }
         (Some(command), Some(source), Some(destination), None) => {
             let target = match command.to_str() {
                 Some("push") if local(&source) => remote(&destination),
@@ -95,10 +103,64 @@ fn main() -> ExitCode {
     usage()
 }
 
+#[cfg(target_os = "linux")]
+fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
+    use lucifer_xfer::agent::{Access, setup};
+    fn confirm() -> std::io::Result<()> {
+        use std::io::{BufRead, Read};
+        eprintln!("Type yes to confirm, or press Enter to cancel.");
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(4)
+            .read_until(b'\n', &mut bytes)?;
+        if bytes == b"yes\n" {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("cancelled"))
+        }
+    }
+    fn import(alias: &str) -> std::io::Result<()> {
+        let home = env::var_os("HOME").ok_or(std::io::ErrorKind::NotFound)?;
+        let mut child = ssh(alias)?;
+        let mut input = child.stdout.take().unwrap();
+        let result = control::fetch(&mut input, &mut child.stdin.take().unwrap());
+        let status = finish(child, input, result.is_ok());
+        let config = result.map_err(|e| {
+            std::io::Error::other(format!(
+                "{alias}: cannot import, check SSH and remote xfer setup --check ({e})"
+            ))
+        })?;
+        status?;
+        setup::import(home.as_ref(), alias, config, confirm)
+    }
+    let result = match (flag, value) {
+        (Some("--check"), None) if !has_value => setup::owner(None, confirm),
+        (Some("--access"), Some(mode)) => setup::owner(
+            Some(match mode {
+                "read" => Access::Read,
+                "create" => Access::Create,
+                "read-create" => Access::ReadCreate,
+                _ => return usage(),
+            }),
+            confirm,
+        ),
+        (Some("--import"), Some(alias)) if valid_alias(alias) => import(alias),
+        _ => return usage(),
+    };
+    match result {
+        Ok(()) => {
+            eprintln!("Setup verified.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => diagnostic(9, &format!("setup: {e}")),
+    }
+}
+
 fn usage() -> ExitCode {
     diagnostic(
         2,
-        "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL",
+        "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
 }
 
@@ -118,20 +180,22 @@ fn local(value: &OsStr) -> bool {
         && (!bytes.contains(&b':') || bytes.starts_with(b"./") || drive_path(bytes))
 }
 
+fn valid_alias(alias: &str) -> bool {
+    alias.bytes().any(|b| b.is_ascii_alphanumeric())
+        && !alias.starts_with('-')
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn remote(value: &OsStr) -> Option<(&str, &str)> {
     let (alias, name) = value.to_str()?.split_once(':')?;
     #[cfg(target_os = "linux")]
     if name.len() > control::MAX_NAME {
         return None;
     }
-    (!drive_path(value.as_encoded_bytes())
-        && alias.bytes().any(|b| b.is_ascii_alphanumeric())
-        && !alias.starts_with('-')
-        && alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && valid_name(name))
-    .then_some((alias, name))
+    (!drive_path(value.as_encoded_bytes()) && valid_alias(alias) && valid_name(name))
+        .then_some((alias, name))
 }
 
 #[cfg(target_os = "linux")]
@@ -244,6 +308,9 @@ fn receive_failure(
 
 #[cfg(target_os = "linux")]
 fn failure(error: std::io::Error) -> ExitCode {
+    if let Some(reason) = control::refusal(&error) {
+        return diagnostic(4, reason);
+    }
     if error.kind() == std::io::ErrorKind::Unsupported {
         diagnostic(8, "unsupported SSH agent protocol")
     } else {
@@ -369,6 +436,9 @@ fn push(
         Ok(outcome) => push_result(&outcome.pending, outcome.transfer, child, input),
         Err(error) => {
             let _ = finish(child, input, false);
+            if let Some(reason) = error.refusal() {
+                return diagnostic(4, reason);
+            }
             preparation_failure(error.kind(), error.is_exchange(), "push")
         }
     }

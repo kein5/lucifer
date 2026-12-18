@@ -18,6 +18,10 @@ const PASSWD_BUFFER_LIMIT: usize = 1 << 20;
 /// The effective user must own both directories. The home must deny group
 /// and other writes. The account directory must have rwx bits 0700 and share the home mount.
 pub fn open_account_directory() -> io::Result<File> {
+    open_under_home(&passwd_home()?)
+}
+
+pub(super) fn passwd_home() -> io::Result<PathBuf> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let mut buffer: Vec<libc::c_char> = vec![0; 1024];
@@ -58,10 +62,17 @@ pub fn open_account_directory() -> io::Result<File> {
         let dir = unsafe { CStr::from_ptr(entry.pw_dir) };
         break PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
     };
-    open_under_home(&home)
+    Ok(home)
 }
 
 fn open_under_home(home: &Path) -> io::Result<File> {
+    let home = checked_home(home)?;
+    let directory = lookup(&home, c".xfer-agent", libc::O_RDONLY | libc::O_DIRECTORY)?;
+    validate_directory(&directory)?;
+    Ok(directory)
+}
+
+pub(super) fn checked_home(home: &Path) -> io::Result<File> {
     if !home.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -92,9 +103,7 @@ fn open_under_home(home: &Path) -> io::Result<File> {
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let directory = lookup(&home, c".xfer-agent", libc::O_RDONLY | libc::O_DIRECTORY)?;
-    validate_directory(&directory)?;
-    Ok(directory)
+    Ok(home)
 }
 
 #[cfg(test)]

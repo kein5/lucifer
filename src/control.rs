@@ -18,6 +18,7 @@ use crate::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
 use crate::sender::linux::rooted::StdioError;
 use std::io::{self, ErrorKind, Read, Write};
 
+const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
 const PUSH_HELLO: &[u8; 6] = b"XFER\x01\x05";
@@ -86,6 +87,37 @@ pub(crate) fn initiate_push(
     negotiate(input, output, PUSH_HELLO, request, ACCEPTED)
 }
 
+const NO_ACCOUNT: u8 = 10;
+const INVALID_ROOT: u8 = 11;
+const NO_PARENT: u8 = 12;
+const REFUSALS: [(u8, &str); 3] = [
+    (
+        NO_ACCOUNT,
+        "remote .xfer-agent missing: ask the account owner to run xfer setup",
+    ),
+    (
+        INVALID_ROOT,
+        "remote .xfer-agent/root must belong to the SSH user with mode 0700",
+    ),
+    (
+        NO_PARENT,
+        "remote destination parent missing: create it first with mode 0700",
+    ),
+];
+
+#[derive(Debug)]
+struct Refusal(&'static str);
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Refusal {}
+
+pub fn refusal(error: &io::Error) -> Option<&'static str> {
+    Some(error.get_ref()?.downcast_ref::<Refusal>()?.0)
+}
+
 fn negotiate(
     input: &mut impl Read,
     output: &mut impl Write,
@@ -102,7 +134,15 @@ fn negotiate(
     write_frame(output, hello)?;
     check_hello(&read_frame(input)?, hello)?;
     write_frame(output, &request.encode())?;
-    if read_frame(input)? == reply(request.attempt, status) {
+    let response = read_frame(input)?;
+    if status == ACCEPTED {
+        for (code, reason) in REFUSALS {
+            if response == reply(request.attempt, code) {
+                return Err(io::Error::other(Refusal(reason)));
+            }
+        }
+    }
+    if response == reply(request.attempt, status) {
         Ok(())
     } else {
         Err(invalid("unexpected reply"))
@@ -123,6 +163,30 @@ impl From<io::Error> for AgentError {
     }
 }
 
+/// Read configuration only over an authenticated, explicitly selected SSH connection.
+pub fn fetch(
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> io::Result<crate::agent::setup::Configuration> {
+    use crate::agent::{Access, setup::Configuration};
+    write_frame(output, IMPORT)?;
+    check_hello(&read_frame(input)?, IMPORT)?;
+    let frame = read_frame(input)?;
+    let Some((&mode, raw)) = frame.split_first() else {
+        return Err(invalid("empty configuration"));
+    };
+    let access = match mode {
+        1 => Access::Read,
+        2 => Access::Create,
+        3 => Access::ReadCreate,
+        _ => return Err(invalid("invalid access")),
+    };
+    Ok(Configuration {
+        access,
+        ids: PushPrincipals::decode(raw)?,
+    })
+}
+
 pub fn serve(input: impl Read, output: impl Write) -> Result<(), AgentError> {
     serve_from(input, output, open_account_directory)
 }
@@ -134,12 +198,26 @@ pub(crate) fn serve_from(
 ) -> Result<(), AgentError> {
     let hello = read_frame(&mut input)?;
     let feature = match hello.as_slice() {
+        h if h == IMPORT => IMPORT,
         h if h == PULL_HELLO => PULL_HELLO,
         h if h == PUSH_HELLO => PUSH_HELLO,
         _ => HELLO,
     };
     write_frame(&mut output, feature)?;
     check_hello(&hello, feature)?;
+    if feature == IMPORT {
+        use crate::agent::{Access, setup};
+        let config = setup::inspect(&account()?)?;
+        let mut frame = vec![match config.access {
+            Access::Read => 1,
+            Access::Create => 2,
+            Access::ReadCreate => 3,
+        }];
+        frame.extend(config.ids.initiator);
+        frame.extend(config.ids.agent);
+        write_frame(&mut output, &frame)?;
+        return Ok(());
+    }
     let request = read_frame(&mut input)?;
     let request = CopyRequest::decode(&request).ok_or_else(|| invalid("malformed request"))?;
     let direction = match (feature, request.operation) {
@@ -151,12 +229,28 @@ pub(crate) fn serve_from(
         }
     };
     let configuration = |e| AgentError::Prepare(PrepareError::Io(e));
-    let directory = account().map_err(configuration)?;
-    let root = AgentRoot::from_account(&directory).map_err(configuration)?;
-    match root
-        .prepare(direction, request.name)
-        .map_err(AgentError::Prepare)?
+    let mut refuse = |code| write_frame(&mut output, &reply(request.attempt, code));
+    let directory = match account() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            refuse(NO_ACCOUNT)?;
+            return Err(configuration(e));
+        }
+        result => result.map_err(configuration)?,
+    };
+    if crate::linux::lookup(&directory, c"root", libc::O_DIRECTORY)
+        .is_ok_and(|root| crate::linux::validate_directory(&root).is_err())
     {
+        refuse(INVALID_ROOT)?;
+        return Err(configuration(ErrorKind::PermissionDenied.into()));
+    }
+    let root = AgentRoot::from_account(&directory).map_err(configuration)?;
+    let prepared = root.prepare(direction, request.name);
+    if direction == Direction::Push
+        && matches!(&prepared,Err(PrepareError::Io(e)) if e.kind()==ErrorKind::NotFound)
+    {
+        refuse(NO_PARENT)?;
+    }
+    match prepared.map_err(AgentError::Prepare)? {
         Prepared::Pull(source) => {
             write_frame(&mut output, &reply(request.attempt, ACCEPTED))?;
             source

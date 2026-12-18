@@ -76,6 +76,9 @@ pub struct PreparationError {
 }
 
 impl PreparationError {
+    pub fn refusal(&self) -> Option<&'static str> {
+        crate::control::refusal(&self.error)
+    }
     pub fn is_exchange(&self) -> bool {
         self.exchange
     }
