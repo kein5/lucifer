@@ -151,6 +151,28 @@ impl From<io::Error> for FinishError {
     }
 }
 
+fn validate_publication(
+    saved: &Binding<'_>,
+    digest: Digest,
+    request: &Binding<'_>,
+    manifest: &Manifest<'_>,
+) -> Result<(), FinishError> {
+    let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
+    if &digest != manifest.file_digest() {
+        return Err(conflict);
+    }
+    match saved.validate_request(request, manifest) {
+        Ok(()) => {}
+        Err(BindingError::Conflict) => return Err(conflict),
+        Err(BindingError::Expectation) => {
+            return Err(FinishError::Reconcile(ReconcileError::Verification(
+                recovery::readback::Error::Expectation,
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<J: ReplayJournal> LinuxStore<J> {
     /// Replay under the destination lock and rehash the reopened stage.
     /// Supply the authenticated request and the validated private parent.
@@ -233,19 +255,7 @@ impl<J: Journal> LinuxStore<J> {
     ) -> Result<Completion, FinishError> {
         let (lock, destination, entry, (journal, digest)) =
             lock_job(&parent, request.final_name, request.job, load)?;
-        let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
-        if &digest != manifest.file_digest() {
-            return Err(conflict);
-        }
-        match journal.binding().validate_request(request, manifest) {
-            Ok(()) => {}
-            Err(BindingError::Conflict) => return Err(conflict),
-            Err(BindingError::Expectation) => {
-                return Err(FinishError::Reconcile(ReconcileError::Verification(
-                    recovery::readback::Error::Expectation,
-                )));
-            }
-        }
+        validate_publication(&journal.binding(), digest, request, manifest)?;
         let partial = stage::partial_name(journal.stage_name())?;
         let mut store = Self::open_published(parent, partial, destination, journal, entry, lock)?;
         let published = StageIdentity::from(&store.stage.metadata()?);
