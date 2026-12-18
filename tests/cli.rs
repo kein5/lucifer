@@ -117,7 +117,7 @@ fn single_character_aliases_accept_relative_remote_files() {
 
 #[test]
 fn drive_paths_and_explicit_relative_paths_stay_local() {
-    for local in [r"C:\secret", "C:/secret", "c:/secret", "./lab:secret"] {
+    for local in [r"C:\secret", "C:/secret", "c:/secret"] {
         check(&["push", local, "lab:out"], 8);
         check(&["pull", "lab:out/file", local], 8);
         check(&["push", "source", local], 2);
@@ -604,4 +604,28 @@ fn import_requires_explicit_consent_and_never_displays_ids() {
         fs::read(home.0.join(format!(".xfer/principals-{key}"))).unwrap(),
         b"abcdefghijklmnopABCDEFGHIJKLMNOP"
     );
+}
+
+#[test]
+fn explicit_relative_prefix_does_not_allow_windows_streams() {
+    let status = if cfg!(windows) { 2 } else { 8 };
+    check(&["push", "source", "./lab:secret"], 2);
+    check(&["pull", "./lab:secret", "destination"], 2);
+    check(&["push", "./lab:secret", "lab:out"], status);
+    check(&["pull", "lab:out", "./lab:secret"], status);
+}
+
+#[cfg(windows)]
+#[test]
+fn reject_unsafe_local_paths_before_attempting_a_copy() {
+    for path in [
+        "secret.",
+        "dir /file",
+        r"C:\nul.txt",
+        r"\\host\share",
+        "dir/../file",
+    ] {
+        check(&["push", path, "lab:out"], 2);
+        check(&["pull", "lab:out", path], 2);
+    }
 }
