@@ -40,8 +40,10 @@ impl AgentRoot {
         Ok(Self { root, access })
     }
 
-    /// Load a trusted SSH account directory with a private `root` subdirectory.
-    /// Its sibling `access` must be a private 0600 file containing exactly
+    /// The caller selects the trusted SSH account directory. It and its `root`
+    /// subdirectory must have rwx bits 0700. Both directories and the sibling
+    /// `access` file must belong to the effective user and share one mount.
+    /// `access` must be a single-link regular file with mode 0600 containing exactly
     /// `read`, `create` or `read-create` followed by a single LF.
     pub fn from_account(directory: &File) -> io::Result<Self> {
         validate_directory(directory)?;
