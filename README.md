@@ -46,7 +46,7 @@ return `4`.
 A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
 
 On Linux, a peer that negotiates feature byte `0x03` can pull a file through
-`xfer agent --stdio`. The bundled CLI does not request this feature yet.
+`xfer agent --stdio`.
 Anyone who can run the agent as your SSH account can request files under
 `.xfer-agent/root` if `.xfer-agent/access` contains `read` or `read-create`
 followed by one newline. The agent uses the account database's home
@@ -63,12 +63,24 @@ same mount as the account directory. Anyone with access to that SSH
 account acts as the same initiator. Use a separate account for each
 trust boundary.
 
-To enable a new Linux CLI push, put a separate copy of the same 32 bytes
-in `$HOME/.xfer/principals-<hash>` with the same file restrictions.
+To enable new Linux CLI pushes and pulls, store the two IDs in
+`$HOME/.xfer/principals-<hash>` with the same format and file restrictions.
+For pushes, the IDs must match the agent's pair. A read-only agent does
+not need a `.xfer-agent/principals` file.
 Use the lowercase BLAKE3 hex digest of the exact SSH alias without a
 newline. For example, run `printf %s lab | b3sum | cut -d" " -f1` for `lab:file`. Only
 configure aliases whose SSH account and host key you trust. An invalid
-pair stops the push before SSH with code `9`.
+pair stops either operation before SSH with code `9`.
+
+For a configured alias, `xfer pull lab:file ./local.txt` requests `0x03`.
+The CLI records the pair and the remote name in the local transfer plan.
+The agent checks read access without exchanging principal IDs. The local
+destination directory must already exist, belong to you and have mode
+`0700`. Use a relative path from the same mount or an absolute path on
+the root filesystem. The receiver verifies the file before it publishes
+the final name and never replaces an existing file. If the CLI cannot send
+the completion message after syncing the receipt, it reports the completed
+job and digest and returns `4`.
 
 For a configured alias, `xfer push ./local.txt lab:file` requests `0x05`.
 The source must stay on the same mount as the working directory for a
@@ -88,7 +100,9 @@ the account policy still determine access.
 
 If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
-A started `pull` needs a local check and skips SSH. In both cases, the CLI
+A started `pull` needs a local check and skips SSH. This includes a retry
+after an existing destination blocked publication, even if you removed
+that file. In both cases, the CLI
 reports an unknown outcome and exits with code `4`, even if SSH fails.
 Other platforms still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
