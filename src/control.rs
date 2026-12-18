@@ -1,10 +1,10 @@
 //! SSH stdio negotiation. Every frame is a u32 BE body length (at most 65536) and a body.
 //! Hello is `XFER`, one version byte and one feature byte. The request starts with
 //! a persistent 16-byte job ID and fresh 16-byte attempt nonce, followed by the u64 BE
-//! request number, a direction byte and a UTF-8 name. The reply echoes the first 40 bytes
+//! request number, an operation byte and a UTF-8 name. The reply echoes the first 40 bytes
 //! and adds a status byte.
 
-use lucifer_xfer::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
+use lucifer_xfer::recovery::checkpoint::batch::Attempt;
 use std::io::{self, ErrorKind, Read, Write};
 
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
@@ -14,20 +14,28 @@ pub const MAX_NAME: usize = MAX_FRAME - IDENTITY - 1;
 const REQUEST_NUMBER: u64 = 1;
 const PUSH: u8 = 1;
 const PULL: u8 = 2;
+const QUERY_PUSH: u8 = 3;
 const UNSUPPORTED: u8 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Push,
+    Pull,
+    QueryPush,
+}
 
 pub fn initiate(
     mut input: impl Read,
     mut output: impl Write,
     attempt: Attempt,
-    direction: Direction,
+    operation: Operation,
     name: &str,
 ) -> io::Result<()> {
     write_frame(&mut output, HELLO)?;
     check_hello(&read_frame(&mut input)?)?;
     let request = CopyRequest {
         attempt,
-        direction,
+        operation,
         name,
     };
     write_frame(&mut output, &request.encode())?;
@@ -49,16 +57,17 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
 
 struct CopyRequest<'a> {
     attempt: Attempt,
-    direction: Direction,
+    operation: Operation,
     name: &'a str,
 }
 
 impl<'a> CopyRequest<'a> {
     fn encode(&self) -> Vec<u8> {
         let mut body = identity(self.attempt);
-        body.push(match self.direction {
-            Direction::Push => PUSH,
-            Direction::Pull => PULL,
+        body.push(match self.operation {
+            Operation::Push => PUSH,
+            Operation::Pull => PULL,
+            Operation::QueryPush => QUERY_PUSH,
         });
         body.extend(self.name.as_bytes());
         body
@@ -71,10 +80,11 @@ impl<'a> CopyRequest<'a> {
         if u64::from_be_bytes(*number) != REQUEST_NUMBER {
             return None;
         }
-        let (direction, name) = body.split_first()?;
-        let direction = match *direction {
-            PUSH => Direction::Push,
-            PULL => Direction::Pull,
+        let (operation, name) = body.split_first()?;
+        let operation = match *operation {
+            PUSH => Operation::Push,
+            PULL => Operation::Pull,
+            QUERY_PUSH => Operation::QueryPush,
             _ => return None,
         };
         let name = std::str::from_utf8(name)
@@ -85,7 +95,7 @@ impl<'a> CopyRequest<'a> {
                 job: u128::from_be_bytes(*job),
                 nonce: u128::from_be_bytes(*nonce),
             },
-            direction,
+            operation,
             name,
         })
     }
@@ -145,19 +155,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_preserves_attempt_direction_and_name() {
+    fn request_preserves_attempt_operation_and_name() {
         let job = 0x0001_0203_0405_0607_0809_0a0b_0c0d_0e0f;
         let nonce = 0x1011_1213_1415_1617_1819_1a1b_1c1d_1e1f;
-        for (byte, direction, name) in [
-            (1, Direction::Push, "dir/ファイル.txt"),
-            (2, Direction::Pull, "über/sub/naïve.bin"),
+        for (byte, operation, name) in [
+            (1, Operation::Push, "dir/ファイル.txt"),
+            (2, Operation::Pull, "über/sub/naïve.bin"),
+            (3, Operation::QueryPush, "dir/result"),
         ] {
             let mut body: Vec<u8> = (0..32).collect();
             body.extend([0, 0, 0, 0, 0, 0, 0, 1, byte]);
             body.extend(name.as_bytes());
             let request = CopyRequest::decode(&body).unwrap();
             assert!(request.attempt == Attempt { job, nonce });
-            assert!(request.direction == direction);
+            assert!(request.operation == operation);
             assert_eq!(request.name, name);
             assert_eq!(request.encode(), body);
         }

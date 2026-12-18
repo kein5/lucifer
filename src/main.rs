@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod control;
 
+#[cfg(target_os = "linux")]
+use control::Operation;
 use lucifer_xfer::recovery::checkpoint::publication::is_staging_name;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
@@ -45,13 +47,26 @@ fn main() -> ExitCode {
                         }
                         Err(_) => return unknown(9, "cannot open the pending copy index"),
                     };
-                    if pending.has_started() {
-                        return unknown(4, "prior transfer requires a result query");
-                    }
+                    let operation = match (direction, pending.has_started()) {
+                        (Direction::Push, false) => Operation::Push,
+                        (Direction::Pull, false) => Operation::Pull,
+                        (Direction::Push, true) => {
+                            let query = pending.new_attempt().and_then(|attempt| {
+                                connect(alias, Operation::QueryPush, name, attempt)
+                            });
+                            return match query {
+                                Ok(()) => unknown(4, "agent does not support result queries"),
+                                Err(_) => unknown(4, "push result query failed"),
+                            };
+                        }
+                        (Direction::Pull, true) => {
+                            return unknown(4, "prior pull requires a local result query");
+                        }
+                    };
                     let Ok(attempt) = pending.new_attempt() else {
                         return diagnostic(9, "cannot create a transfer attempt");
                     };
-                    if let Err(error) = connect(alias, direction, name, attempt) {
+                    if let Err(error) = connect(alias, operation, name, attempt) {
                         return failure(error);
                     }
                 }
@@ -153,7 +168,7 @@ fn open_copy(
 }
 
 #[cfg(target_os = "linux")]
-fn connect(alias: &str, direction: Direction, name: &str, attempt: Attempt) -> std::io::Result<()> {
+fn connect(alias: &str, operation: Operation, name: &str, attempt: Attempt) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Read};
     use std::process::{Command, Stdio};
 
@@ -178,7 +193,7 @@ fn connect(alias: &str, direction: Direction, name: &str, attempt: Attempt) -> s
         .spawn()?;
     let mut input = child.stdout.take().unwrap();
     let output = child.stdin.take().unwrap();
-    let reply = control::initiate(&mut input, output, attempt, direction, name);
+    let reply = control::initiate(&mut input, output, attempt, operation, name);
     let exchange = reply.and_then(|()| match input.read_exact(&mut [0]) {
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
         Err(error) => Err(error),
