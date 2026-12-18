@@ -1,8 +1,4 @@
-# Lucifer 0.1.0 release notes (draft)
-
-**Hold for approval.** Replace this paragraph and verify the
-setup instructions, artifact name, platform requirements and timeout
-diagnostics against the approved build before publication.
+# Lucifer 0.1.0 release notes
 
 Use `xfer` to copy one immutable file between two Linux machines over SSH
 stdio. Install compatible binaries on both machines. Check that a
@@ -10,9 +6,9 @@ noninteractive SSH command can find the remote binary. This version
 does not transfer directories or multiple files and has no Windows or
 QUIC transport.
 
-Distribute the GNU build only for the verified x86-64 CachyOS environment
-with Linux 6.18.67 LTS, glibc 2.44 and OpenSSH 10.6p2. Older systems are
-unsupported. The build references `GLIBC_2.39` weakly and will not run
+The GNU build was made on Ubuntu with glibc 2.39. Transfers were verified
+on x86-64 CachyOS with Linux 6.18.67 LTS, glibc 2.44 and OpenSSH 10.6p2.
+Other environments are unverified. The build references `GLIBC_2.39` weakly and will not run
 without required versions such as `GLIBC_2.34`.
 
 ## First use

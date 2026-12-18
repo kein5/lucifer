@@ -7,7 +7,7 @@
 </h1>
 
 <p align="center">
-  <strong>A Rust CLI for resumable file transfers, in development for Linux.</strong>
+  <strong>A Rust CLI for resumable file transfers, for Linux.</strong>
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-B52430">
+  <img alt="Status: 0.1.0" src="https://img.shields.io/badge/status-0.1.0-B52430">
   <a href="#development"><img alt="Rust toolchain" src="https://img.shields.io/badge/Rust-mise-24162D"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-514559"></a>
 </p>
@@ -25,13 +25,14 @@ two machines. Its command is `xfer`. After an interruption, the receiver checks
 the saved chunks and requests only the missing or damaged ones. The destination
 name appears only after the receiver has verified the whole file.
 
-**0.1.0 scope (unreleased).** Both machines must run Linux. The CLI uses
+**0.1.0 scope.** Both machines must run Linux. The CLI uses
 SSH stdio for one file at a time. Windows transfers, QUIC, directory copies
 and multiple files are outside this release.
 
-**Distribution scope.** The GNU binary is limited to the verified environment
-on both ends, x86-64 CachyOS, Linux 6.18.67 LTS, glibc 2.44 and OpenSSH 10.6p2.
-Older systems are unsupported. The binary references `GLIBC_2.39` through
+**Distribution scope.** The 0.1.0 GNU binary was built on Ubuntu with
+glibc 2.39. Transfers were verified on x86-64 CachyOS, Linux 6.18.67 LTS,
+glibc 2.44 and OpenSSH 10.6p2, and the release archive passed setup, push
+and pull checks after extraction. Other environments are unverified. The binary references `GLIBC_2.39` through
 weak symbols. That reference alone does not establish a minimum version.
 Systems missing required versions such as `GLIBC_2.34` cannot run this build.
 
