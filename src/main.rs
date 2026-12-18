@@ -350,12 +350,15 @@ fn push(
         Ok(outcome) => outcome,
         Err(error) => {
             return match error.kind() {
+                ErrorKind::Unsupported if error.is_exchange() => {
+                    diagnostic(8, "unsupported SSH agent protocol")
+                }
+                _ if error.is_exchange() => diagnostic(4, "push preparation failed"),
                 ErrorKind::AlreadyExists => diagnostic(6, "push conflicts with saved plan"),
                 ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
                     diagnostic(7, "insufficient space")
                 }
-                ErrorKind::Unsupported => diagnostic(8, "unsupported SSH agent protocol"),
-                _ => diagnostic(4, "push preparation failed"),
+                _ => diagnostic(9, "cannot save push to pending copy index"),
             };
         }
     };

@@ -66,7 +66,7 @@ trust boundary.
 To enable a new Linux CLI push, put a separate copy of the same 32 bytes
 in `$HOME/.xfer/principals-<hash>` with the same file restrictions.
 Use the lowercase BLAKE3 hex digest of the exact SSH alias without a
-newline. For example, run `printf %s lab | b3sum` for `lab:file`. Only
+newline. For example, run `printf %s lab | b3sum | cut -d" " -f1` for `lab:file`. Only
 configure aliases whose SSH account and host key you trust. An invalid
 pair stops the push before SSH with code `9`.
 

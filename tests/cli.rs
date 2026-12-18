@@ -515,10 +515,24 @@ fn configured_push_negotiates_file_transfer_and_rejects_invalid_settings() {
             .unwrap()
     };
     let hello = home.0.join("hello");
-    assert_eq!(run().status.code(), Some(4));
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(4));
+    assert!(failed.stdout.is_empty());
+    assert!(failed.stderr.starts_with(b"xfer: job "));
+    assert!(
+        failed
+            .stderr
+            .ends_with(b"xfer: unpublished: push preparation failed\n")
+    );
     assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
     fs::remove_file(&hello).unwrap();
     fs::write(pair, b"invalid").unwrap();
-    assert_eq!(run().status.code(), Some(9));
+    let invalid = run();
+    assert_eq!(invalid.status.code(), Some(9));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(
+        invalid.stderr,
+        b"xfer: unpublished: cannot read push principals\n"
+    );
     assert!(!hello.exists());
 }
