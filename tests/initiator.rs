@@ -407,8 +407,7 @@ fn interrupted_push_requires_a_query_before_another_start() {
     fs::write(path.join("source"), b"abc").unwrap();
     let source = || RootedSource::plan(&dir, "source", None).unwrap();
     let open = || PendingJob::open(&dir, b"push\0source\0server:result");
-    let pending = open().unwrap();
-    let attempt = pending.new_attempt().unwrap();
+    let attempt = open().unwrap().new_attempt().unwrap();
     let (mut binding, _) = plan(attempt.job);
     let file = source();
     let manifest = Manifest::parse(file.canonical(), None).unwrap();
@@ -418,17 +417,40 @@ fn interrupted_push_requires_a_query_before_another_start() {
     let mut output = Vec::new();
     let mut unrelated = attempt;
     unrelated.job ^= 1;
-    let result = pending.push_over_stdio(
-        &binding,
-        unrelated,
+    let push = || lucifer_xfer::initiator::AuthenticatedPush {
+        initiator: b"client",
+        agent: b"server",
+        source: b"/client/source",
+        remote: "result",
+        expected: None,
+    };
+    for (id, expected) in [(unrelated, None), (attempt, Some([0; 32]))] {
+        let request = lucifer_xfer::initiator::AuthenticatedPush { expected, ..push() };
+        let result = request.send_over_stdio(
+            open().unwrap(),
+            id,
+            source(),
+            &mut std::io::empty(),
+            &mut output,
+        );
+        assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        drop(result);
+        assert!(output.is_empty());
+    }
+
+    let result = push().send_over_stdio(
+        open().unwrap(),
+        attempt,
         source(),
         &mut std::io::empty(),
         &mut output,
     );
-    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::UnexpectedEof));
     assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
     drop(result);
-    assert!(output.is_empty());
+    assert!(open().unwrap().plan().unwrap().is_none());
+    output.clear();
 
     let pull = lucifer_xfer::recovery::reconcile::Binding {
         direction: lucifer_xfer::recovery::reconcile::Direction::Pull,
@@ -473,8 +495,7 @@ fn interrupted_push_requires_a_query_before_another_start() {
     );
     let next = retry.new_attempt().unwrap();
     output.clear();
-    let result =
-        retry.push_over_stdio(&binding, next, source(), &mut std::io::empty(), &mut output);
+    let result = push().send_over_stdio(retry, next, source(), &mut std::io::empty(), &mut output);
     assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
     assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
     drop(result);

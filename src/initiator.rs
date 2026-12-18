@@ -2,6 +2,7 @@
 
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
+use crate::push_binding;
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
@@ -282,6 +283,20 @@ impl PendingJob {
         Ok(())
     }
 
+    fn check_new_attempt(self, attempt: Attempt) -> Result<Self, PreparationError> {
+        let kind = if attempt.job != self.job {
+            io::ErrorKind::InvalidInput
+        } else if self.has_started() {
+            io::ErrorKind::AlreadyExists
+        } else {
+            return Ok(self);
+        };
+        Err(PreparationError {
+            error: kind.into(),
+            _index: self.index,
+        })
+    }
+
     fn prepare_stdio(
         mut self,
         direction: Direction,
@@ -395,19 +410,9 @@ impl AuthenticatedPull<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<StdioOutcome<ReceiveNewError>, PullError> {
-        let refused = if attempt.job != pending.job {
-            Some(io::ErrorKind::InvalidInput)
-        } else if pending.has_started() {
-            Some(io::ErrorKind::AlreadyExists)
-        } else {
-            None
-        };
-        if let Some(kind) = refused {
-            return Err(PullError::Preparation(PreparationError {
-                error: kind.into(),
-                _index: pending.index,
-            }));
-        }
+        let pending = pending
+            .check_new_attempt(attempt)
+            .map_err(PullError::Preparation)?;
         let read = wire::read(input, attempt, 2, self.expected.as_ref()).and_then(|canonical| {
             let manifest = Manifest::parse(&canonical, self.expected.as_ref())
                 .map_err(wire::ReadError::Manifest)?;
@@ -438,6 +443,63 @@ impl AuthenticatedPull<'_> {
         pending
             .pull_over_stdio(binding, attempt, destination, &canonical, input, output)
             .map_err(PullError::Preparation)
+    }
+}
+
+/// Supply both authenticated principals, the validated canonical local source
+/// and the validated remote name.
+pub struct AuthenticatedPush<'a> {
+    pub initiator: &'a [u8],
+    pub agent: &'a [u8],
+    pub source: &'a [u8],
+    pub remote: &'a str,
+    pub expected: Option<Digest>,
+}
+
+impl AuthenticatedPush<'_> {
+    /// Supply the attempt from request 1 and the planned local source. The agent must
+    /// answer SRCE with PRNT, then expect manifest 2, start 3 and completion 4.
+    /// Query a started job instead.
+    pub fn send_over_stdio(
+        self,
+        pending: PendingJob,
+        attempt: Attempt,
+        source: RootedSource<'_>,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<PushOutcome, PreparationError> {
+        let pending = pending.check_new_attempt(attempt)?;
+        let manifest = match Manifest::parse(source.canonical(), self.expected.as_ref()) {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                return Err(PreparationError {
+                    error: io::ErrorKind::InvalidInput.into(),
+                    _index: pending.index,
+                });
+            }
+        };
+        let push = match push_binding::initiate(attempt, self.source, input, output) {
+            Ok(push) => push,
+            Err(error) => {
+                return Err(PreparationError {
+                    error,
+                    _index: pending.index,
+                });
+            }
+        };
+        let binding = Binding {
+            job: attempt.job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Push,
+            source: &push.source,
+            parent: &push.parent,
+            final_name: self.remote.rsplit('/').next().unwrap(),
+            manifest_id: manifest.id(),
+            expected: self.expected,
+            no_replace: true,
+        };
+        pending.push_over_stdio(&binding, attempt, source, input, output)
     }
 }
 

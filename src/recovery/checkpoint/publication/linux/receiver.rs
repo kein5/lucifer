@@ -470,21 +470,16 @@ mod tests {
             match direction {
                 Direction::Push => {
                     scope.spawn(move || {
-                        let ids = crate::push_binding::initiate(
-                            attempt,
-                            b"/client/source",
-                            &mut &sender,
-                            &mut &sender,
-                        )
+                        let outcome = crate::initiator::AuthenticatedPush {
+                            initiator: b"client",
+                            agent: b"server",
+                            source: b"/client/source",
+                            remote: "inbox/copy",
+                            expected,
+                        }
+                        .send_over_stdio(pending, attempt, source, &mut &sender, &mut &sender)
                         .unwrap();
-                        let request = Binding {
-                            source: &ids.source,
-                            parent: &ids.parent,
-                            ..request
-                        };
-                        let outcome = pending
-                            .push_over_stdio(&request, attempt, source, &mut &sender, &mut &sender)
-                            .unwrap();
+                        assert!(outcome.pending.plan().unwrap().unwrap().binding == request);
                         outcome.transfer.unwrap();
                     });
                     let remote_source =
