@@ -4,7 +4,10 @@ use lucifer_xfer::{
     control::{self, Operation},
     initiator::{PendingJob, open_index_directory, valid_local_path},
     recovery::{
-        checkpoint::{batch::Attempt, publication::linux::receiver::ReceiveNewError},
+        checkpoint::{
+            batch::Attempt,
+            publication::linux::{FinishError, receiver::ReceiveNewError},
+        },
         reconcile::Direction,
     },
 };
@@ -170,6 +173,13 @@ fn source_failure(source: lucifer_xfer::sender::linux::Error, operation: &str) -
 }
 
 #[cfg(target_os = "linux")]
+fn recovery_capacity_error(error: &FinishError) -> bool {
+    matches!(error, FinishError::Io(error) if matches!(
+        error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ))
+}
+
+#[cfg(target_os = "linux")]
 fn push_failure(error: lucifer_xfer::agent::PushError) -> ExitCode {
     use lucifer_xfer::{agent::PushError, manifest::wire::ReadError};
     match error {
@@ -178,6 +188,9 @@ fn push_failure(error: lucifer_xfer::agent::PushError) -> ExitCode {
         }
         PushError::Manifest(_) => diagnostic(5, "invalid push manifest"),
         PushError::Receive(error) => receive_failure(error, "push"),
+        PushError::Query(error) if recovery_capacity_error(&error) => {
+            unknown(7, "insufficient space for push recovery")
+        }
         PushError::Query(_) => unknown(4, "push result unconfirmed"),
     }
 }
@@ -413,7 +426,10 @@ fn push_result(
 
 #[cfg(target_os = "linux")]
 fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
-    use lucifer_xfer::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
+    use lucifer_xfer::{
+        initiator::AuthenticatedPush,
+        sender::linux::rooted::{RootedSource, StdioError},
+    };
 
     let pair = match pending.push_principals(alias) {
         Ok(Some(pair)) => pair,
@@ -447,11 +463,20 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     };
     let mut input = child.stdout.take().unwrap();
     let mut output = child.stdin.take().unwrap();
+    let mut recovering = true;
     let result = query.resume_over_stdio(&mut input, &mut output, || {
+        recovering = false;
         let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", pending.job());
         RootedSource::plan_local(path, None)
     });
     drop(output);
+    if recovering
+        && matches!(&result, Err(StdioError::OutcomeUnknown(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof)
+        && receiver_exit(&mut child) == Some(7)
+    {
+        return unknown(7, "insufficient space for push recovery");
+    }
     push_result(pending, result, child, input)
 }
 
@@ -545,12 +570,7 @@ fn recover_pull(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     let resume = match request.recover_started(pending, destination) {
         Ok(StartedPull::Completed(_)) => return complete(pending, None),
         Ok(StartedPull::Resume(resume)) => resume,
-        Err(lucifer_xfer::recovery::checkpoint::publication::linux::FinishError::Io(error))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
-            ) =>
-        {
+        Err(error) if recovery_capacity_error(&error) => {
             return unknown(7, "insufficient space for pull recovery");
         }
         Err(_) => return unknown(4, "pull completion unconfirmed"),
