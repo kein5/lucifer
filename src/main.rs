@@ -418,6 +418,7 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     let mut input = child.stdout.take().unwrap();
     let mut output = child.stdin.take().unwrap();
     let result = query.resume_over_stdio(&mut input, &mut output, || {
+        let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", pending.job());
         RootedSource::plan_local(path, None)
     });
     drop(output);

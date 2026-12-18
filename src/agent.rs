@@ -18,7 +18,7 @@ use crate::recovery::{
 use crate::sender::linux::{Error as SenderError, rooted::RootedSource};
 use std::{
     fs::File,
-    io::{self, BufRead, Read, Write},
+    io::{self, Read, Write},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,11 +171,22 @@ impl AuthenticatedPush<'_> {
             return receipt.write(output, 3).map_err(query_error);
         }
         confirmation::write_staging(output, attempt, 3, &manifest).map_err(query_error)?;
-        let mut input = io::BufReader::new(input);
-        if input.fill_buf().map_err(query_error)?.is_empty() {
-            return Ok(());
+        let mut first = [0];
+        loop {
+            match input.read(&mut first) {
+                Ok(0) => return Ok(()),
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(query_error(error)),
+            }
         }
-        confirmation::read_start(&mut input, attempt, 4, manifest.id()).map_err(query_error)?;
+        confirmation::read_start(
+            &mut first.as_slice().chain(&mut *input),
+            attempt,
+            4,
+            manifest.id(),
+        )
+        .map_err(query_error)?;
         let receiver =
             recover_staging(destination, binding, &manifest, attempt.nonce).map_err(|error| {
                 match error {
@@ -191,7 +202,7 @@ impl AuthenticatedPush<'_> {
             &manifest,
             self.expected.as_ref(),
             5,
-            &mut input,
+            input,
             output,
         )
         .map_err(PushError::Receive)
