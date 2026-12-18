@@ -25,9 +25,15 @@ fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code
     assert!(output.stdout.is_empty());
     let message = String::from_utf8(output.stderr).unwrap();
     let prefix = match code {
-        2 => "xfer: unpublished: usage:",
-        4 => "xfer: unpublished: SSH",
-        8 => "xfer: unpublished: file transfer is unavailable",
+        2 => "xfer: usage:",
+        4 => "xfer: SSH",
+        8 => {
+            if cfg!(target_os = "linux") {
+                "xfer: no setup for "
+            } else {
+                "xfer: file transfer is unavailable"
+            }
+        }
         _ => panic!("missing diagnostic expectation for exit {code}"),
     };
     assert!(
@@ -371,10 +377,7 @@ fn incompatible_agent_is_distinct_from_an_unsupported_transfer() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(8));
-    assert_eq!(
-        output.stderr,
-        b"xfer: unpublished: unsupported SSH agent protocol\n"
-    );
+    assert_eq!(output.stderr, b"xfer: unsupported SSH agent protocol\n");
     assert!(output.stdout.is_empty());
 }
 
@@ -521,12 +524,8 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
     assert!(failed.stderr.starts_with(b"xfer: job "));
-    assert!(
-        failed
-            .stderr
-            .ends_with(b"xfer: unpublished: push preparation failed\n")
-    );
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
+    assert!(failed.stderr.ends_with(b"xfer: push preparation failed\n"));
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x15");
     fs::remove_file(&hello).unwrap();
     let missing = run(["pull", "configured:file", "missing/destination"]);
     assert_eq!(missing.status.code(), Some(9));
@@ -535,11 +534,11 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert!(
         failed
             .stderr
-            .ends_with(b"xfer: unpublished: SSH agent exchange failed\n")
+            .ends_with(b"xfer: SSH agent exchange failed\n")
     );
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x03");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x13");
     assert!(!home.0.join("destination").exists());
     fs::remove_file(&hello).unwrap();
     fs::write(pair, b"invalid").unwrap();
@@ -548,7 +547,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert!(invalid.stdout.is_empty());
     assert_eq!(
         invalid.stderr,
-        b"xfer: unpublished: cannot read push principals\n"
+        b"xfer: cannot read push principals; check the imported setup\n"
     );
     assert!(!hello.exists());
     let invalid = run(pull);
@@ -556,7 +555,53 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert_eq!(invalid.status.code(), Some(9));
     assert_eq!(
         invalid.stderr,
-        b"xfer: unpublished: cannot read pull principals\n"
+        b"xfer: cannot read pull principals; check the imported setup\n"
     );
     assert!(!hello.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn import_requires_explicit_consent_and_never_displays_ids() {
+    use std::{fs, io::Write, process::Stdio};
+    for args in [
+        ["setup", "--access", ""],
+        ["setup", "--import", "-bad"],
+        ["setup", "--import", "a:b"],
+        ["setup", "--access", "all"],
+    ] {
+        check(&args, 2);
+    }
+    let home = Home::new();
+    let run = |answer: &[u8], code: i32| {
+        let mut child = xfer()
+            .args(["setup", "--import", "setup-fixture"])
+            .env("HOME", &home.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!err.contains("abcdefghijklmnop") && !err.contains("ABCDEFGHIJKLMNOP"));
+        assert_eq!(
+            fs::read(home.0.join("hello")).unwrap(),
+            b"\0\0\0\x06XFER\x01\x09"
+        );
+    };
+    for answer in ["", "\n", "y\n", "yes!\n", "yes"] {
+        run(answer.as_bytes(), 9);
+        assert!(!home.0.join(".xfer").exists());
+    }
+    run(b"yes\n", 0);
+    run(b"", 0);
+    let key = blake3::hash(b"setup-fixture");
+    assert_eq!(
+        fs::read(home.0.join(format!(".xfer/principals-{key}"))).unwrap(),
+        b"abcdefghijklmnopABCDEFGHIJKLMNOP"
+    );
 }

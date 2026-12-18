@@ -7,15 +7,15 @@
 </h1>
 
 <p align="center">
-  <strong>A Rust CLI for resumable file transfers, currently in design.</strong>
+  <strong>A Rust CLI for resumable file transfers, in development for Linux.</strong>
 </p>
 
 <p align="center">
-  <strong><a href="docs/design.md">Design and decisions</a></strong> &nbsp; · &nbsp; <a href="#planned-use">Planned use</a> &nbsp; · &nbsp; <a href="#development">Development</a> &nbsp; · &nbsp; <a href="#license">License</a>
+  <strong><a href="docs/design.md">Design and decisions</a></strong> &nbsp; · &nbsp; <a href="#usage">Usage</a> &nbsp; · &nbsp; <a href="#development">Development</a> &nbsp; · &nbsp; <a href="#license">License</a>
 </p>
 
 <p align="center">
-  <img alt="Status: design stage" src="https://img.shields.io/badge/status-design%20stage-B52430">
+  <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-B52430">
   <a href="#development"><img alt="Rust toolchain" src="https://img.shields.io/badge/Rust-mise-24162D"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-514559"></a>
 </p>
@@ -24,6 +24,77 @@ Lucifer is a standalone Rust CLI for copying one large, immutable file between
 two machines. Its command is `xfer`. After an interruption, the receiver checks
 the saved chunks and requests only the missing or damaged ones. The destination
 name appears only after the receiver has verified the whole file.
+
+**0.1.0 scope (unreleased).** Both machines must run Linux. The CLI uses
+SSH stdio for one file at a time. Windows transfers, QUIC, directory copies
+and multiple files are outside this release.
+
+**Distribution scope.** The GNU binary is limited to the verified environment
+on both ends, x86-64 CachyOS, Linux 6.18.67 LTS, glibc 2.44 and OpenSSH 10.6p2.
+Older systems are unsupported. The binary references `GLIBC_2.39` through
+weak symbols. That reference alone does not establish a minimum version.
+Systems missing required versions such as `GLIBC_2.34` cannot run this build.
+
+## First setup
+
+Install matching binaries on both machines. Use an existing SSH login and
+key. Verify the host key before connecting and check that noninteractive
+SSH can find `xfer`. No registration or persistent server is needed.
+
+1. **On the remote machine**, the account owner runs `xfer setup --access create`.
+   Check the effective user, account database home and permission before
+   typing `yes`. This grants everyone using that login permission to upload
+   new files under `.xfer-agent/root`. Choose `read` for downloads only or
+   `read-create` for both. Use `xfer setup --check` to inspect the result.
+2. **On the initiating machine**, run `xfer setup --import lab`. Replace
+   `lab` with the exact SSH alias you verified. Check the alias, remote access
+   and local path, then type `yes` to store the account's ID pair.
+3. Run `xfer push ./file lab:file`. For a download, use a login with read
+   permission and run `xfer pull lab:file ./copy` in a private directory.
+
+Press Enter to cancel either confirmation. Empty input, EOF and any answer
+other than `yes` grant nothing. Transfers never initialize access. Repeating
+setup with matching settings leaves them intact. A different policy or
+local pair stops setup. Check the SSH alias and account before proceeding.
+Never replace IDs to recover a pending job.
+
+If setup stops, check for `.xfer-agent.setup` beside the account directory
+or a `principals-….setup` file under `$HOME/.xfer`. Once no setup is running,
+inspect and move aside only the incomplete temporary entry, keeping it
+private. Check the active configuration before repeating the original
+command. Setup never repairs permissions or replaces an active directory.
+For a manually provisioned account, preserve the original files and IDs.
+
+## Paths and permissions
+
+The owner must create destination parents in advance. For example,
+`lab:incoming/file` needs a private `incoming` under the remote root.
+The account directory, transfer root and destination parent must belong
+to the effective user and have rwx bits `0700`. A shared `0755` directory
+fails even for a read-only root. Keep intermediate directories under your
+control too. Use real paths throughout the transfer tree. Symlinks and
+mount crossings are refused so a path cannot redirect the operation outside
+the chosen tree. For a local file on another mount, change to that mount
+and use a relative path. Absolute paths start at `/`.
+Use UTF-8 for all remote names and the last component of a local pull
+destination. Rename an incompatible remote file before transferring it.
+SSH `LocalCommand` hooks never run, even silent ones. Run any preparation
+separately so hook output cannot enter the binary protocol.
+
+## When SSH stops responding
+
+The initiator allows 30 seconds for the SSH greeting, then 30 seconds for
+a response or measurable work. Once work starts, 120 seconds without
+transfer progress ends the wait. The final EOF and SSH exit share five
+seconds. These limits apply to communication, not total file size or
+elapsed time. A timeout reports its stage and returns 4 for transfers.
+If you see a completed job and digest, keep that evidence even if SSH
+shutdown fails. Otherwise preserve the files and retry the exact command.
+Local confirmation of a pull requires a journal modified less than seven
+days ago. A future timestamp or exactly seven days is outside the window.
+Check the system clock and keep the journal intact.
+
+## Transfer details
 
 **Current build.** On Linux, `push` and `pull` save a pending job in
 `$HOME/.xfer` before they start `xfer agent --stdio` over SSH. Use an absolute
@@ -38,20 +109,28 @@ sources can use non-UTF-8 names. Invalid operands return `2`.
 
 Retries reuse the saved job ID with a fresh attempt nonce. After the greeting,
 the CLI sends both identifiers, the operation and the remote file name.
-For pulls and pushes without a configured pair, the CLI requests feature
+For new pulls and pushes without a configured pair, the CLI requests feature
 byte `0x01`. The agent replies that transfer is
 unavailable and sends no file data. The caller exits with code `8` after this
 reply or if the agent uses an incompatible protocol. SSH exchange failures
 return `4`.
 A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
 
+Configured CLI transfers first require an exact progress feature echo
+(`0x13` for pull or `0x15` for push and queries). Upgrade both ends if an
+older agent refuses this exchange. The agent wraps its subsequent output
+in length-prefixed records, including work counts bound to the job, nonce
+and request number. The following feature bytes describe the inner exchange.
+Import uses a separate `0x09` greeting over the same SSH transport.
+
 On Linux, a peer that negotiates feature byte `0x03` can pull a file through
 `xfer agent --stdio`.
 Anyone who can run the agent as your SSH account can request files under
 `.xfer-agent/root` if `.xfer-agent/access` contains `read` or `read-create`
 followed by one newline. The agent uses the account database's home
-directory and ignores `HOME`. Keep both directories private (mode `0700`)
-and set the access file to mode `0600`.
+directory and ignores `HOME`. Keep both directories private (rwx bits `0700`)
+and set the access file to mode `0600`. The account must own all three.
+Use a regular, single-link access file on the same mount as the directories.
 
 A peer that negotiates feature byte `0x05` can push a new file if the
 account grants `create` or `read-create` and has a private
@@ -63,13 +142,13 @@ same mount as the account directory. Anyone with access to that SSH
 account acts as the same initiator. Use a separate account for each
 trust boundary.
 
-To enable new Linux CLI pushes and pulls, store the two IDs in
+The import command stores the two IDs in
 `$HOME/.xfer/principals-<hash>` with the same format and file restrictions.
 For pushes, the IDs must match the agent's pair. A read-only agent does
-not need a `.xfer-agent/principals` file.
-Use the lowercase BLAKE3 hex digest of the exact SSH alias without a
-newline. For example, run `printf %s lab | b3sum | cut -d" " -f1` for `lab:file`. Only
-configure aliases whose SSH account and host key you trust. An invalid
+not need a `.xfer-agent/principals` file to serve pulls. Setup creates
+one even for read-only accounts because import requires the pair.
+The hash is the lowercase BLAKE3 hex digest of the exact alias without a
+newline. Only configure aliases whose SSH account and host key you trust. An invalid
 pair stops a new transfer before SSH with code `9`.
 
 For a configured alias, `xfer pull lab:file ./local.txt` requests `0x03`.
@@ -160,7 +239,7 @@ Options such as `--transport ssh` produce a usage error and exit code `2`.
 No release is available. The registry packages named `xfer` and `lucifer`
 belong to other projects.
 
-## Planned use
+## Usage
 
 Install a compatible `xfer` on both machines. Configure a private transfer
 root for the remote account and verify its SSH host key. Run one command
@@ -169,15 +248,18 @@ locally. SSH starts the remote agent for the lifetime of the job.
 ```sh
 xfer push ./model.gguf lab:incoming/model.gguf
 xfer pull lab:exports/image.raw ./image.raw
-xfer push --transport ssh ./model.gguf lab:incoming/model.gguf
 ```
 
-Rerun the same command to resume automatically.
-If UDP is blocked, rerun `push` with `--transport ssh` to resume the upload over SSH.
-Remote names are relative to the configured root. Parent directories must exist.
+Rerun the same command to check the previous outcome or resume a staged
+transfer. Keep the source, saved records and IDs intact. Exit code `4` alone
+does not tell you whether the destination was published.
+Remote names are relative to the configured root. Create the destination
+parent first and keep it private (owner only, mode `0700`). Avoid symlinks
+and mount crossings. For a separate local mount such as `/data`, change
+into that mount and use a relative path. Use UTF-8 for destination names.
 An existing destination is protected, even if its contents match.
 
-Read the [design and decisions](docs/design.md) for route selection, recovery
+The [design and decisions](docs/design.md) include future work on route selection, recovery
 after a lost reply, filesystem limits and the acceptance tests.
 
 ## Development

@@ -760,7 +760,7 @@ fn started_cli_request_cannot_report_unpublished() {
     let hello = home.join("hello");
     let configured = ["push", "source", "configured:result"];
     run(configured, "push completion unconfirmed");
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x15");
     fs::remove_file(&hello).unwrap();
     fs::write(&pair, [[1; 16], [3; 16]].concat()).unwrap();
     run(configured, "push result query failed");

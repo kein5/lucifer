@@ -34,8 +34,17 @@ pub(super) fn readback(
     let mut hash = blake3::Hasher::new();
     // Layout limits size to 1 TiB. One extra byte detects a stale suffix
     // without reading an arbitrarily large oversized stage.
-    hash.update_reader(stage.take(size + 1))
-        .map_err(Error::Io)?;
+    while hash.count() <= size {
+        let before = hash.count();
+        let len = (size + 1 - before).min(u64::from(crate::layout::CHUNK_SIZE));
+        hash.update_reader(stage.take(len)).map_err(Error::Io)?;
+        let read = hash.count() - before;
+        #[cfg(target_os = "linux")]
+        crate::control::progress::worked(read).map_err(Error::Io)?;
+        if read < len {
+            break;
+        }
+    }
     if hash.count() != size {
         return Err(Error::Size);
     }

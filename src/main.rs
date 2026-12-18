@@ -12,18 +12,31 @@ use lucifer_xfer::{
     },
 };
 #[cfg(target_os = "linux")]
-use std::process::{Child, ChildStdin, ChildStdout};
+mod session;
 use std::{env, ffi::OsStr, io::Write, process::ExitCode};
+#[cfg(target_os = "linux")]
+use {
+    session::{Input, Output, finish},
+    std::process::Child,
+};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     match (args.next(), args.next(), args.next(), args.next()) {
         #[cfg(target_os = "linux")]
         (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
-            return match control::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+            return match control::progress::serve_cli() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => agent_failure(error),
             };
+        }
+        #[cfg(target_os = "linux")]
+        (Some(command), Some(flag), value, None) if command == "setup" => {
+            return setup(
+                flag.to_str(),
+                value.as_deref().and_then(OsStr::to_str),
+                value.is_some(),
+            );
         }
         (Some(command), Some(source), Some(destination), None) => {
             let target = match command.to_str() {
@@ -77,8 +90,12 @@ fn main() -> ExitCode {
                             return diagnostic(
                                 9,
                                 match direction {
-                                    Direction::Push => "cannot read push principals",
-                                    Direction::Pull => "cannot read pull principals",
+                                    Direction::Push => {
+                                        "cannot read push principals; check the imported setup"
+                                    }
+                                    Direction::Pull => {
+                                        "cannot read pull principals; check the imported setup"
+                                    }
                                 },
                             );
                         }
@@ -86,7 +103,12 @@ fn main() -> ExitCode {
                     if let Err(error) = connect(alias, operation, name, attempt) {
                         return failure(error);
                     }
+                    return diagnostic(
+                        8,
+                        &format!("no setup for {alias}; run xfer setup --import {alias} first"),
+                    );
                 }
+                #[cfg(not(target_os = "linux"))]
                 return diagnostic(8, "file transfer is unavailable in this build");
             }
         }
@@ -95,15 +117,69 @@ fn main() -> ExitCode {
     usage()
 }
 
+#[cfg(target_os = "linux")]
+fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
+    use lucifer_xfer::agent::{Access, setup};
+    fn confirm() -> std::io::Result<()> {
+        use std::io::{BufRead, Read};
+        eprintln!("Type yes to confirm, or press Enter to cancel.");
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(4)
+            .read_until(b'\n', &mut bytes)?;
+        if bytes == b"yes\n" {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("cancelled"))
+        }
+    }
+    fn import(alias: &str) -> std::io::Result<()> {
+        let home = env::var_os("HOME").ok_or(std::io::ErrorKind::NotFound)?;
+        let (child, mut input, mut output) = session::open(alias, None)?;
+        let result = control::fetch(&mut input, &mut output);
+        drop(output);
+        let status = finish(child, input, result.is_ok());
+        let config = result.map_err(|e| {
+            std::io::Error::other(format!(
+                "{alias}: cannot import, check SSH and remote xfer setup --check ({e})"
+            ))
+        })?;
+        status?;
+        setup::import(home.as_ref(), alias, config, confirm)
+    }
+    let result = match (flag, value) {
+        (Some("--check"), None) if !has_value => setup::owner(None, confirm),
+        (Some("--access"), Some(mode)) => setup::owner(
+            Some(match mode {
+                "read" => Access::Read,
+                "create" => Access::Create,
+                "read-create" => Access::ReadCreate,
+                _ => return usage(),
+            }),
+            confirm,
+        ),
+        (Some("--import"), Some(alias)) if valid_alias(alias) => import(alias),
+        _ => return usage(),
+    };
+    match result {
+        Ok(()) => {
+            eprintln!("Setup verified.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => diagnostic(9, &format!("setup: {e}")),
+    }
+}
+
 fn usage() -> ExitCode {
     diagnostic(
         2,
-        "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL",
+        "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
 }
 
 fn diagnostic(code: u8, message: &str) -> ExitCode {
-    let _ = writeln!(std::io::stderr(), "xfer: unpublished: {message}");
+    let _ = writeln!(std::io::stderr(), "xfer: {message}");
     ExitCode::from(code)
 }
 
@@ -118,20 +194,22 @@ fn local(value: &OsStr) -> bool {
         && (!bytes.contains(&b':') || bytes.starts_with(b"./") || drive_path(bytes))
 }
 
+fn valid_alias(alias: &str) -> bool {
+    alias.bytes().any(|b| b.is_ascii_alphanumeric())
+        && !alias.starts_with('-')
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn remote(value: &OsStr) -> Option<(&str, &str)> {
     let (alias, name) = value.to_str()?.split_once(':')?;
     #[cfg(target_os = "linux")]
     if name.len() > control::MAX_NAME {
         return None;
     }
-    (!drive_path(value.as_encoded_bytes())
-        && alias.bytes().any(|b| b.is_ascii_alphanumeric())
-        && !alias.starts_with('-')
-        && alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && valid_name(name))
-    .then_some((alias, name))
+    (!drive_path(value.as_encoded_bytes()) && valid_alias(alias) && valid_name(name))
+        .then_some((alias, name))
 }
 
 #[cfg(target_os = "linux")]
@@ -244,6 +322,9 @@ fn receive_failure(
 
 #[cfg(target_os = "linux")]
 fn failure(error: std::io::Error) -> ExitCode {
+    if let Some(reason) = control::refusal(&error) {
+        return diagnostic(4, reason);
+    }
     if error.kind() == std::io::ErrorKind::Unsupported {
         diagnostic(8, "unsupported SSH agent protocol")
     } else {
@@ -296,39 +377,10 @@ fn ssh(alias: &str) -> std::io::Result<std::process::Child> {
 
 #[cfg(target_os = "linux")]
 fn connect(alias: &str, operation: Operation, name: &str, attempt: Attempt) -> std::io::Result<()> {
-    let mut child = ssh(alias)?;
-    let mut input = child.stdout.take().unwrap();
-    let output = child.stdin.take().unwrap();
+    let (child, mut input, output) = session::open(alias, None)?;
     let reply = control::initiate(&mut input, output, attempt, operation, name);
     let status = finish(child, input, reply.is_ok());
     reply.and(status)
-}
-
-#[cfg(target_os = "linux")]
-fn finish(
-    mut child: std::process::Child,
-    mut input: std::process::ChildStdout,
-    success: bool,
-) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Read};
-    let exchange = if success {
-        match input.read_exact(&mut [0]) {
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
-            Err(error) => Err(error),
-            Ok(()) => Err(ErrorKind::InvalidData.into()),
-        }
-    } else {
-        Ok(())
-    };
-    if !success || exchange.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    exchange?;
-    if !status.success() {
-        return Err(Error::other("SSH agent failed"));
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -349,13 +401,13 @@ fn push(
         Ok(source) => source,
         Err(error) => return source_failure(error, "push"),
     };
-    let mut child = match ssh(alias) {
-        Ok(child) => child,
-        Err(error) => return failure(error),
-    };
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
-    let mut input = child.stdout.take().unwrap();
-    let mut output = child.stdin.take().unwrap();
+    let (child, mut input, mut output) =
+        match session::open(alias, Some((Operation::Push, attempt))) {
+            Ok(streams) => streams,
+            Err(e) => return preparation_failure(e.kind(), true, "push"),
+        };
+
     let result = AuthenticatedPush {
         initiator: &pair.initiator,
         agent: &pair.agent,
@@ -369,6 +421,9 @@ fn push(
         Ok(outcome) => push_result(&outcome.pending, outcome.transfer, child, input),
         Err(error) => {
             let _ = finish(child, input, false);
+            if let Some(reason) = error.refusal() {
+                return diagnostic(4, reason);
+            }
             preparation_failure(error.kind(), error.is_exchange(), "push")
         }
     }
@@ -395,7 +450,7 @@ fn push_result(
     pending: &PendingJob,
     transfer: Result<(), lucifer_xfer::sender::linux::rooted::StdioError>,
     mut child: Child,
-    input: ChildStdout,
+    input: Input,
 ) -> ExitCode {
     use lucifer_xfer::sender::{
         Error::Transport,
@@ -457,12 +512,12 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     let Ok(query) = request.started(pending) else {
         return unknown(4, "push result query failed");
     };
-    let mut child = match ssh(alias) {
-        Ok(child) => child,
-        Err(_) => return unknown(4, "push result query failed"),
-    };
-    let mut input = child.stdout.take().unwrap();
-    let mut output = child.stdin.take().unwrap();
+    let (mut child, mut input, mut output) =
+        match session::open(alias, Some((Operation::QueryPush, query.attempt()))) {
+            Ok(streams) => streams,
+            Err(_) => return unknown(4, "push completion unconfirmed"),
+        };
+
     let mut recovering = true;
     let result = query.resume_over_stdio(&mut input, &mut output, || {
         recovering = false;
@@ -485,11 +540,11 @@ fn open_pull(
     alias: &str,
     name: &str,
     attempt: Attempt,
-) -> Result<(Child, ChildStdout, ChildStdin), ExitCode> {
-    let mut child = ssh(alias).map_err(failure)?;
+) -> Result<(Child, Input, Output), ExitCode> {
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
-    let mut input = child.stdout.take().unwrap();
-    let mut output = child.stdin.take().unwrap();
+    let (child, mut input, mut output) =
+        session::open(alias, Some((Operation::Pull, attempt))).map_err(failure)?;
+
     if let Err(error) = control::initiate_pull(&mut input, &mut output, attempt, name) {
         drop(output);
         let _ = finish(child, input, false);

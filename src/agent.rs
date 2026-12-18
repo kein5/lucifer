@@ -269,6 +269,10 @@ impl PushPrincipals {
     pub(crate) fn read(file: File) -> io::Result<Self> {
         let mut raw = Vec::new();
         file.take(33).read_to_end(&mut raw)?;
+        Self::decode(&raw)
+    }
+
+    pub(crate) fn decode(raw: &[u8]) -> io::Result<Self> {
         let ([initiator, agent], []) = raw.as_chunks::<16>() else {
             return Err(io::ErrorKind::InvalidData.into());
         };
@@ -474,4 +478,5 @@ mod tests {
 }
 
 mod account;
+pub mod setup;
 pub use account::open_account_directory;
