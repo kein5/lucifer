@@ -16,6 +16,8 @@ pub mod plan;
 pub mod push_binding;
 pub mod recovery;
 pub mod sender;
+#[cfg(any(windows, test))]
+pub mod windows_path;
 
 use recovery::checkpoint::publication::is_staging_name;
 

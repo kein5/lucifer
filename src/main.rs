@@ -188,6 +188,10 @@ fn drive_path(bytes: &[u8]) -> bool {
 }
 
 fn local(value: &OsStr) -> bool {
+    #[cfg(windows)]
+    if !lucifer_xfer::windows_path::local(value) {
+        return false;
+    }
     let bytes = value.as_encoded_bytes();
     !bytes.is_empty()
         && !bytes.starts_with(b"-")
