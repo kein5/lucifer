@@ -356,7 +356,7 @@ impl PendingJob {
     }
 }
 
-/// Supply both authenticated principals and the requested remote source.
+/// Supply both authenticated principals and the validated canonical remote source.
 pub struct AuthenticatedPull<'a> {
     pub initiator: &'a [u8],
     pub agent: &'a [u8],
@@ -368,8 +368,20 @@ pub struct AuthenticatedPull<'a> {
 #[derive(Debug)]
 pub enum PullError {
     /// The job was neither planned nor started by this attempt.
-    Manifest(wire::ReadError, LockedIndex),
+    Manifest(PullManifestError),
     Preparation(PreparationError),
+}
+
+#[derive(Debug)]
+pub struct PullManifestError {
+    error: wire::ReadError,
+    _index: LockedIndex,
+}
+
+impl PullManifestError {
+    pub fn error(&self) -> &wire::ReadError {
+        &self.error
+    }
 }
 
 impl AuthenticatedPull<'_> {
@@ -403,7 +415,12 @@ impl AuthenticatedPull<'_> {
         });
         let (manifest_id, canonical) = match read {
             Ok(read) => read,
-            Err(error) => return Err(PullError::Manifest(error, pending.index)),
+            Err(error) => {
+                return Err(PullError::Manifest(PullManifestError {
+                    error,
+                    _index: pending.index,
+                }));
+            }
         };
         let parent = *destination.parent_id();
         let binding = Binding {
@@ -425,7 +442,7 @@ impl AuthenticatedPull<'_> {
 }
 
 #[derive(Debug)]
-pub struct LockedIndex(File);
+struct LockedIndex(File);
 
 impl LockedIndex {
     fn acquire(file: File) -> io::Result<Self> {
