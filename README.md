@@ -38,10 +38,19 @@ sources can use non-UTF-8 names. Invalid operands return `2`.
 
 Retries reuse the saved job ID with a fresh attempt nonce. After the greeting,
 the CLI sends both identifiers, the operation and the remote file name.
-The agent replies that transfer is unavailable. No file
-data moves. The caller exits with code `8` after this reply or if the agent uses an
-incompatible protocol. SSH exchange failures return `4`.
+The CLI requests feature byte `0x01`. The agent replies that transfer is
+unavailable and sends no file data. The caller exits with code `8` after this
+reply or if the agent uses an incompatible protocol. SSH exchange failures
+return `4`.
 A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
+
+On Linux, a peer that negotiates feature byte `0x03` can pull a file through
+`xfer agent --stdio`. The bundled CLI does not request this feature yet.
+Anyone who can run the agent as your SSH account can request files under
+`.xfer-agent/root` if `.xfer-agent/access` contains `read` or `read-create`
+followed by one newline. The agent uses the account database's home
+directory and ignores `HOME`. Keep both directories private (mode `0700`)
+and set the access file to mode `0600`.
 
 If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
