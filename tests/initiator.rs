@@ -920,7 +920,13 @@ fn interrupted_pull_requires_the_saved_manifest_and_skips_checkpointed_data() {
     use lucifer_xfer::{
         chunk,
         initiator::{AuthenticatedPull, ResumePullError, StartedPull},
-        recovery::checkpoint::{batch::Request, publication::linux::RootedDestination},
+        recovery::checkpoint::{
+            batch::Request,
+            publication::{
+                StdioError,
+                linux::{RootedDestination, receiver::ReceiveNewError},
+            },
+        },
         sender::linux::rooted::RootedSource,
     };
     let path = std::env::temp_dir().join(format!("xfer-retry-pull-{}", std::process::id()));
@@ -989,7 +995,12 @@ fn interrupted_pull_requires_the_saved_manifest_and_skips_checkpointed_data() {
             assert!(output.is_empty());
             assert!(!path.join("result").exists());
         } else if !confirm {
-            assert!(matches!(result, Err(ResumePullError::Receive(_))));
+            assert!(matches!(
+                result,
+                Err(ResumePullError::Receive(ReceiveNewError::Commit(
+                    StdioError::Confirmation(_)
+                )))
+            ));
             assert_eq!(output, end);
             assert!(!path.join("result").exists());
         } else {

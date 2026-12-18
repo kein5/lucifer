@@ -150,12 +150,7 @@ pub fn recover_staging<'a>(
         &request,
         manifest,
         nonce,
-        |file| {
-            if request.direction == Direction::Pull && !current_journal(&file)? {
-                return Err(io::Error::from(io::ErrorKind::InvalidData).into());
-            }
-            DiskJournal::reopen(file, request)
-        },
+        |file| DiskJournal::reopen(file, request),
     )
 }
 
@@ -440,16 +435,27 @@ mod tests {
             .open(&path)?
             .write_all(b"LCS1")?;
         let torn = fs::read(&path)?;
-        let other = Binding {
-            agent: b"other",
-            ..request
-        };
-        assert!(matches!(
-            recover_staging(destination()?, other, &manifest, 91),
-            Err(super::super::RecoveryError::Binding(
-                super::super::BindingError::Conflict
-            ))
-        ));
+        let journal = File::open(&path)?;
+        let modified = journal.metadata()?.modified()?;
+        journal.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        for other in [
+            Binding {
+                agent: b"other",
+                ..request
+            },
+            Binding {
+                direction: Direction::Pull,
+                ..request
+            },
+        ] {
+            assert!(matches!(
+                recover_staging(destination()?, other, &manifest, 91),
+                Err(super::super::RecoveryError::Binding(
+                    super::super::BindingError::Conflict
+                ))
+            ));
+        }
+        journal.set_modified(modified)?;
         assert_eq!(fs::read(&path)?, torn);
 
         let recovered = recover_staging(destination()?, request, &manifest, 92).unwrap();

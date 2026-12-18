@@ -468,6 +468,14 @@ fn recover_pull(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     let resume = match request.recover_started(pending, destination) {
         Ok(StartedPull::Completed(_)) => return complete(pending, None),
         Ok(StartedPull::Resume(resume)) => resume,
+        Err(lucifer_xfer::recovery::checkpoint::publication::linux::FinishError::Io(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) =>
+        {
+            return unknown(7, "insufficient space for pull recovery");
+        }
         Err(_) => return unknown(4, "pull completion unconfirmed"),
     };
     let (child, mut input, mut output) = match open_pull(alias, name, resume.attempt()) {

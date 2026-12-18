@@ -105,6 +105,8 @@ The CLI reports an unknown outcome and exits with code `4`, even if SSH fails.
 Repeat the same `pull` to check the local journal first. The configured IDs
 and destination must match the saved plan. If the journal proves the file
 is still staged and the final name is absent, the CLI rechecks saved chunks.
+It syncs the verified chunk list before connecting. This updates the journal
+even if SSH fails. If recovery runs out of space, the CLI exits with code `7`.
 It reconnects over SSH and requires the original manifest before requesting
 only missing or damaged chunks. The receiver still requires source
 confirmation and verifies the whole file before publication. If the remote
@@ -118,7 +120,7 @@ verification, it syncs the parent directory and finishes the receipt.
 On success it prints the original job ID and digest and exits with code `0`.
 A missing or future-dated journal leaves the outcome unknown, as does a
 journal last modified seven or more days ago.
-If the local check cannot confirm publication or a resumable stage, the CLI
+If the journal cannot prove publication or a resumable stage, the CLI
 exits with code `4` and leaves the files in place. If an existing destination
 prevented staging, removing it cannot restore the missing journal.
 
