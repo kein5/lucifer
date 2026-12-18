@@ -339,6 +339,14 @@ slots. Zero every unused slot. Append the 32-byte BLAKE3-256 digest of those
 77 bytes. Validate the count, padding and digest at fixed boundaries.
 Bindings, full correction snapshots and publication records remain separate.
 
+**Linux receiver correction replay (LCS1).** After the four ASCII bytes
+`LCS1`, read the next big-endian u64 generation and one bit per chunk.
+Chunk `i` uses bit `i % 8` of byte `i / 8`, starting at the least significant
+bit. The bitmap occupies `ceil(chunk_count / 8)` bytes. Reject nonzero
+padding and any set bit absent from the current checkpoint set. The final
+32 bytes contain the BLAKE3-256 digest of the entire journal up to that
+digest, including the bound header and all previous checksums.
+
 **Linux quota preflight (decision 363).** After checking free space, query
 only the effective user's generic quota. Proceed when no quota applies or
 the query is unsupported. Propagate retrieval errors and reject incomplete
