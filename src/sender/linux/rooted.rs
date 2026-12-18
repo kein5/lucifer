@@ -43,6 +43,7 @@ impl RootedSource<'static> {
     /// The source must stay on the same mount as that directory.
     pub fn plan_local(path: &Path, expected: Option<&Digest>) -> Result<Self, Error> {
         use crate::recovery::checkpoint::publication::is_staging_name;
+        use std::os::unix::fs::OpenOptionsExt;
 
         let bytes = path.as_os_str().as_bytes();
         let (anchor, name) = match bytes.strip_prefix(b"/") {
@@ -56,7 +57,11 @@ impl RootedSource<'static> {
         {
             return Err(Error::Unsupported);
         }
-        let root = File::open(anchor).map_err(Error::Io)?;
+        let root = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(anchor)
+            .map_err(Error::Io)?;
         Self::resolve(Anchor::Owned(root), name, expected)
     }
 }
@@ -236,7 +241,14 @@ mod tests {
     fn local_push_rechecks_the_native_path_from_the_working_directory() -> io::Result<()> {
         let dir = std::path::PathBuf::from(format!("./lucifer-push-{}", std::process::id()));
         let path = dir.join("sub").join(OsStr::from_bytes(b"data-\xff"));
+        struct Cleanup<'a>(&'a Path);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(self.0);
+            }
+        }
         fs::create_dir(&dir)?;
+        let _cleanup = Cleanup(&dir);
         fs::create_dir(dir.join("sub"))?;
         fs::write(&path, b"abc")?;
         let expected = blake3::hash(b"abc");
@@ -249,7 +261,6 @@ mod tests {
         fs::create_dir(dir.join("sub"))?;
         fs::write(&path, b"abc")?;
         let result = planned.transfer(Attempt { job: 1, nonce: 2 }, |_| Ok(()));
-        fs::remove_dir_all(dir)?;
         assert!(matches!(result, Err(Error::Changed)), "{:?}", result.err());
         Ok(())
     }
@@ -383,9 +394,10 @@ mod tests {
 
     #[test]
     fn proc_mount_cannot_be_crossed_from_root() {
-        let root = File::open("/").unwrap();
-        let error = lookup(&root, c"proc/version", libc::O_PATH).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
+        assert!(matches!(
+            RootedSource::plan_local(Path::new("/proc/version"), None),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::CrossesDevices
+        ));
     }
 
     #[test]
