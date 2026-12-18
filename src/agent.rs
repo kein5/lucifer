@@ -1,7 +1,10 @@
-use crate::linux::validate_directory;
+use crate::linux::{lookup, reopen_private, validate_directory};
 use crate::recovery::{checkpoint::publication::linux::RootedDestination, reconcile::Direction};
 use crate::sender::linux::{Error as SenderError, rooted::RootedSource};
-use std::{fs::File, io};
+use std::{
+    fs::File,
+    io::{self, Read},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -35,6 +38,24 @@ impl AgentRoot {
     pub fn new(root: File, access: Access) -> io::Result<Self> {
         validate_directory(&root)?;
         Ok(Self { root, access })
+    }
+
+    /// Load a trusted SSH account directory with a private `root` subdirectory.
+    /// Its sibling `access` must be a private 0600 file containing exactly
+    /// `read`, `create` or `read-create` followed by a single LF.
+    pub fn from_account(directory: &File) -> io::Result<Self> {
+        validate_directory(directory)?;
+        let file = reopen_private(directory, c"access", libc::O_RDONLY)?;
+        let mut policy = Vec::new();
+        file.take(b"read-create\n".len() as u64 + 1)
+            .read_to_end(&mut policy)?;
+        let access = match policy.as_slice() {
+            b"read\n" => Access::Read,
+            b"create\n" => Access::Create,
+            b"read-create\n" => Access::ReadCreate,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        Self::new(lookup(directory, c"root", libc::O_DIRECTORY)?, access)
     }
 
     /// Resolve any prior job before calling this with a validated remote name.
@@ -95,19 +116,53 @@ mod tests {
     }
 
     #[test]
-    fn access_grants_only_its_directions() -> io::Result<()> {
+    fn account_access_grants_only_its_directions_under_root() -> io::Result<()> {
         let dir = private_dir("matrix")?;
-        fs::write(dir.join("data"), b"abc")?;
-        for (access, pull, push) in [
-            (Access::Read, ("pull", None), DENIED),
-            (Access::Create, DENIED, ("push", None)),
-            (Access::ReadCreate, ("pull", None), ("push", None)),
+        let account = File::open(&dir)?;
+        let access = dir.join("access");
+        let data = dir.join("root");
+        fs::DirBuilder::new().mode(0o700).create(&data)?;
+        fs::write(data.join("data"), b"abc")?;
+        for (policy, pull, push) in [
+            ("read\n", ("pull", None), DENIED),
+            ("create\n", DENIED, ("push", None)),
+            ("read-create\n", ("pull", None), ("push", None)),
         ] {
-            let root = AgentRoot::new(File::open(&dir)?, access)?;
-            assert_eq!(outcome(&root, Direction::Pull, "data"), pull, "{access:?}");
-            assert_eq!(outcome(&root, Direction::Push, "new"), push, "{access:?}");
+            fs::write(&access, policy)?;
+            fs::set_permissions(&access, fs::Permissions::from_mode(0o600))?;
+            let root = AgentRoot::from_account(&account)?;
+            assert_eq!(outcome(&root, Direction::Pull, "data"), pull, "{policy:?}");
+            assert_eq!(outcome(&root, Direction::Push, "new"), push, "{policy:?}");
+            if pull != DENIED {
+                assert_eq!(
+                    outcome(&root, Direction::Pull, "access"),
+                    ("sender", Some(io::ErrorKind::NotFound))
+                );
+            }
         }
-        assert!(!dir.join("new").try_exists()?);
+        assert!(!data.join("new").try_exists()?);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn account_rejects_invalid_or_shared_access() -> io::Result<()> {
+        let dir = private_dir("policy")?;
+        let account = File::open(&dir)?;
+        fs::DirBuilder::new().mode(0o700).create(dir.join("root"))?;
+        let access = dir.join("access");
+        let error = || AgentRoot::from_account(&account).err().map(|e| e.kind());
+        assert_eq!(error(), Some(io::ErrorKind::NotFound));
+        for policy in ["", "read", "read\ncreate\n", "read-create\nx"] {
+            fs::write(&access, policy)?;
+            fs::set_permissions(&access, fs::Permissions::from_mode(0o600))?;
+            assert_eq!(error(), Some(io::ErrorKind::InvalidData), "{policy:?}");
+        }
+        fs::write(&access, "read\n")?;
+        fs::set_permissions(&access, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        fs::set_permissions(&access, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
         fs::remove_dir_all(dir)
     }
 
