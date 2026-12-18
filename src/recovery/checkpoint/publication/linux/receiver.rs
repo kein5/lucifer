@@ -462,7 +462,8 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         let local = LocalDir::create("disk-stdio")?;
-        let dir = &local.0;
+        let dir = &local.0.join("root");
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
         fs::write(dir.join("source"), b"payload")?;
         let parent = File::open(dir)?;
         let source = RootedSource::plan(&parent, "source", None).unwrap();
@@ -489,7 +490,8 @@ mod tests {
                 },
             )?;
             let attempt = pending.new_attempt()?;
-            let expected = Some(*blake3::hash(b"payload").as_bytes());
+            let expected =
+                (direction == Direction::Pull).then(|| *blake3::hash(b"payload").as_bytes());
             let manifest = Manifest::parse(source.canonical(), expected.as_ref()).unwrap();
             let layout = manifest.layout();
             let request = Binding {
@@ -503,14 +505,17 @@ mod tests {
                     b"source"
                 },
                 final_name,
-                ..fixture_binding(&manifest)
+                initiator: &[1; 16],
+                agent: &[2; 16],
+                manifest_id: manifest.id(),
+                no_replace: true,
             };
             match direction {
                 Direction::Push => {
                     scope.spawn(move || {
                         let outcome = crate::initiator::AuthenticatedPush {
-                            initiator: b"client",
-                            agent: b"server",
+                            initiator: request.initiator,
+                            agent: request.agent,
                             source: b"/client/source",
                             remote: "inbox/copy",
                             expected,
@@ -520,19 +525,11 @@ mod tests {
                         assert!(outcome.pending.plan().unwrap().unwrap().binding == request);
                         outcome.transfer.unwrap();
                     });
-                    crate::control::accept_test_push(
-                        &mut &peer,
-                        &mut &peer,
-                        attempt,
-                        "inbox/copy",
-                    )?;
-                    crate::agent::AuthenticatedPush {
-                        initiator: b"client",
-                        agent: b"server",
-                        expected,
-                    }
-                    .receive_over_stdio(target, attempt, &mut &peer, &mut &peer)
-                    .unwrap();
+                    let account = File::open(&local.0)?;
+                    crate::linux::create_private(&account, c"access")?.write_all(b"create\n")?;
+                    crate::linux::create_private(&account, c"principals")?
+                        .write_all(&[request.initiator, request.agent].concat())?;
+                    crate::control::serve_from(&peer, &peer, || Ok(account)).unwrap();
                 }
                 Direction::Pull => {
                     scope.spawn(move || {

@@ -6,9 +6,13 @@
 //!
 //! The agent echoes an exact feature byte 0x03 (base plus pull). It then accepts an authorized
 //! pull with status 0 and serves manifest 2 and completion 3 on the same streams.
+//! Feature 0x05 accepts a new push after account authorization and principal lookup.
 //! Other operations and base-only requests get status 8. Failed preparation closes the stream.
 
-use crate::agent::{AgentRoot, PrepareError, Prepared, open_account_directory};
+use crate::agent::{
+    AgentRoot, AuthenticatedPush, PrepareError, Prepared, PushError, PushPrincipals,
+    open_account_directory,
+};
 use crate::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
 use crate::sender::linux::rooted::StdioError;
 use std::io::{self, ErrorKind, Read, Write};
@@ -80,24 +84,6 @@ pub(crate) fn initiate_push(
     negotiate(input, output, PUSH_HELLO, request, ACCEPTED)
 }
 
-#[cfg(test)]
-pub(crate) fn accept_test_push(
-    input: &mut impl Read,
-    output: &mut impl Write,
-    attempt: Attempt,
-    name: &str,
-) -> io::Result<()> {
-    check_hello(&read_frame(input)?, PUSH_HELLO)?;
-    write_frame(output, PUSH_HELLO)?;
-    let request = CopyRequest {
-        attempt,
-        operation: Operation::Push,
-        name,
-    };
-    assert_eq!(read_frame(input)?, request.encode());
-    write_frame(output, &reply(attempt, ACCEPTED))
-}
-
 fn negotiate(
     input: &mut impl Read,
     output: &mut impl Write,
@@ -126,6 +112,7 @@ pub enum AgentError {
     Exchange(io::Error),
     Prepare(PrepareError),
     Transfer(StdioError),
+    Push(PushError),
 }
 
 impl From<io::Error> for AgentError {
@@ -135,39 +122,57 @@ impl From<io::Error> for AgentError {
 }
 
 pub fn serve(input: impl Read, output: impl Write) -> Result<(), AgentError> {
-    serve_from(input, output, || {
-        AgentRoot::from_account(&open_account_directory()?)
-    })
+    serve_from(input, output, open_account_directory)
 }
 
-fn serve_from(
+pub(crate) fn serve_from(
     mut input: impl Read,
     mut output: impl Write,
-    account: impl FnOnce() -> io::Result<AgentRoot>,
+    account: impl FnOnce() -> io::Result<std::fs::File>,
 ) -> Result<(), AgentError> {
     let hello = read_frame(&mut input)?;
-    let pull = hello == PULL_HELLO;
-    write_frame(&mut output, if pull { PULL_HELLO } else { HELLO })?;
-    if !pull {
-        check_hello(&hello, HELLO)?;
-    }
+    let feature = match hello.as_slice() {
+        h if h == PULL_HELLO => PULL_HELLO,
+        h if h == PUSH_HELLO => PUSH_HELLO,
+        _ => HELLO,
+    };
+    write_frame(&mut output, feature)?;
+    check_hello(&hello, feature)?;
     let request = read_frame(&mut input)?;
     let request = CopyRequest::decode(&request).ok_or_else(|| invalid("malformed request"))?;
-    if !pull || request.operation != Operation::Pull {
-        write_frame(&mut output, &reply(request.attempt, UNSUPPORTED))?;
-        return Ok(());
-    }
-    let root = account().map_err(|e| AgentError::Prepare(PrepareError::Io(e)))?;
-    let Prepared::Pull(source) = root
-        .prepare(Direction::Pull, request.name)
-        .map_err(AgentError::Prepare)?
-    else {
-        unreachable!("a pull never prepares a push");
+    let direction = match (feature, request.operation) {
+        (PULL_HELLO, Operation::Pull) => Direction::Pull,
+        (PUSH_HELLO, Operation::Push) => Direction::Push,
+        _ => {
+            write_frame(&mut output, &reply(request.attempt, UNSUPPORTED))?;
+            return Ok(());
+        }
     };
-    write_frame(&mut output, &reply(request.attempt, ACCEPTED))?;
-    source
-        .serve_pull_over_stdio(request.attempt, 2, 3, &mut input, &mut output)
-        .map_err(AgentError::Transfer)
+    let configuration = |e| AgentError::Prepare(PrepareError::Io(e));
+    let directory = account().map_err(configuration)?;
+    let root = AgentRoot::from_account(&directory).map_err(configuration)?;
+    match root
+        .prepare(direction, request.name)
+        .map_err(AgentError::Prepare)?
+    {
+        Prepared::Pull(source) => {
+            write_frame(&mut output, &reply(request.attempt, ACCEPTED))?;
+            source
+                .serve_pull_over_stdio(request.attempt, 2, 3, &mut input, &mut output)
+                .map_err(AgentError::Transfer)
+        }
+        Prepared::Push(destination) => {
+            let principals = PushPrincipals::from_account(&directory).map_err(configuration)?;
+            write_frame(&mut output, &reply(request.attempt, ACCEPTED))?;
+            AuthenticatedPush {
+                initiator: &principals.initiator,
+                agent: &principals.agent,
+                expected: None,
+            }
+            .receive_over_stdio(destination, request.attempt, &mut input, &mut output)
+            .map_err(AgentError::Push)
+        }
+    }
 }
 
 struct CopyRequest<'a> {
@@ -269,7 +274,6 @@ fn invalid(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use crate::{
-        agent::Access,
         initiator::{AuthenticatedPull, PendingJob},
         recovery::checkpoint::publication::linux::RootedDestination,
     };
@@ -296,11 +300,13 @@ mod tests {
         Ok(Dir(dir))
     }
 
-    fn private_root(dir: &Dir, payload: &[u8]) -> io::Result<PathBuf> {
+    fn private_root(dir: &Dir, payload: &[u8]) -> io::Result<File> {
         let root = dir.0.join("root");
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         fs::write(root.join("data"), payload)?;
-        Ok(root)
+        let account = File::open(&dir.0)?;
+        crate::linux::create_private(&account, c"access")?.write_all(b"read\n")?;
+        Ok(account)
     }
 
     fn request(hello: &[u8], operation: Operation, name: &str) -> Vec<u8> {
@@ -389,7 +395,7 @@ mod tests {
         let inbox = dir.0.join("inbox");
         fs::DirBuilder::new().mode(0o700).create(&inbox)?;
         let destination = inbox.join("copy");
-        let account = move || AgentRoot::new(File::open(root)?, Access::Read);
+        let account = move || Ok(root);
         let (agent, peer) = UnixStream::pair()?;
         let timeout = Some(Duration::from_secs(10));
         agent.set_read_timeout(timeout)?;
@@ -425,15 +431,40 @@ mod tests {
     fn pull_feature_never_accepts_a_denied_or_missing_source() -> io::Result<()> {
         let dir = private_dir_in_cwd("refused")?;
         let root = private_root(&dir, b"abc")?;
-        for (access, name) in [(Access::Create, "data"), (Access::Read, "missing")] {
+        for (access, name) in [("create", "data"), ("read", "missing")] {
+            fs::write(dir.0.join("access"), format!("{access}\n"))?;
             let input = request(PULL_HELLO, Operation::Pull, name);
             let mut output = Vec::new();
-            let result = serve_from(input.as_slice(), &mut output, || {
-                AgentRoot::new(File::open(&root)?, access)
-            });
+            let result = serve_from(input.as_slice(), &mut output, || root.try_clone());
             assert!(matches!(result, Err(AgentError::Prepare(_))));
             let mut frames = output.as_slice();
             assert_eq!(read_frame(&mut frames)?, PULL_HELLO);
+            assert!(frames.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn push_requires_create_access_and_private_principals_before_acceptance() -> io::Result<()> {
+        let dir = private_dir_in_cwd("push-refused")?;
+        let account = private_root(&dir, b"abc")?;
+        let input = request(PUSH_HELLO, Operation::Push, "copy");
+        for access in ["read", "create"] {
+            fs::write(dir.0.join("access"), format!("{access}\n"))?;
+            let mut output = Vec::new();
+            let result = serve_from(input.as_slice(), &mut output, || account.try_clone());
+            match access {
+                "read" => assert!(matches!(
+                    result,
+                    Err(AgentError::Prepare(PrepareError::Denied))
+                )),
+                _ => assert!(matches!(
+                    result,
+                    Err(AgentError::Prepare(PrepareError::Io(_)))
+                )),
+            }
+            let mut frames = output.as_slice();
+            assert_eq!(read_frame(&mut frames)?, PUSH_HELLO);
             assert!(frames.is_empty());
         }
         Ok(())
@@ -445,9 +476,7 @@ mod tests {
         let root = private_root(&dir, b"")?;
         let mut input = request(PULL_HELLO, Operation::Pull, "data");
         crate::chunk::finish(&mut input, ATTEMPT, 0)?;
-        let result = serve_from(input.as_slice(), io::sink(), || {
-            AgentRoot::new(File::open(root)?, Access::Read)
-        });
+        let result = serve_from(input.as_slice(), io::sink(), || Ok(root));
         assert!(matches!(
             result,
             Err(AgentError::Transfer(StdioError::OutcomeUnknown(_)))
@@ -456,15 +485,20 @@ mod tests {
     }
 
     #[test]
-    fn pull_feature_does_not_authorize_other_operations() -> Result<(), AgentError> {
-        for operation in [Operation::Push, Operation::QueryPush] {
-            let input = request(PULL_HELLO, operation, "data");
+    fn transfer_features_do_not_authorize_other_operations() -> Result<(), AgentError> {
+        for (hello, operation) in [
+            (PULL_HELLO, Operation::Push),
+            (PULL_HELLO, Operation::QueryPush),
+            (PUSH_HELLO, Operation::Pull),
+            (PUSH_HELLO, Operation::QueryPush),
+        ] {
+            let input = request(hello, operation, "data");
             let mut output = Vec::new();
             serve_from(input.as_slice(), &mut output, || {
                 panic!("unexpected account lookup")
             })?;
             let mut frames = output.as_slice();
-            assert_eq!(read_frame(&mut frames)?, PULL_HELLO);
+            assert_eq!(read_frame(&mut frames)?, hello);
             assert_eq!(read_frame(&mut frames)?, reply(ATTEMPT, 8));
             assert!(frames.is_empty());
         }
