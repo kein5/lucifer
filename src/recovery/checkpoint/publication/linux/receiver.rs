@@ -437,6 +437,7 @@ mod tests {
         };
         let parent_id = *target.parent_id();
         let final_name = target.final_name();
+        let push_id = blake3::derive_key("lucifer xfer push source v1", b"/client/source");
         let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
             let (sender, peer) = UnixStream::pair()?;
             let timeout = Some(std::time::Duration::from_secs(10));
@@ -458,21 +459,40 @@ mod tests {
                 direction,
                 expected,
                 parent: &parent_id,
+                source: if direction == Direction::Push {
+                    &push_id
+                } else {
+                    b"source"
+                },
                 final_name,
                 ..fixture_binding(&manifest)
             };
             match direction {
                 Direction::Push => {
                     scope.spawn(move || {
+                        let ids = crate::push_binding::initiate(
+                            attempt,
+                            b"/client/source",
+                            &mut &sender,
+                            &mut &sender,
+                        )
+                        .unwrap();
+                        let request = Binding {
+                            source: &ids.source,
+                            parent: &ids.parent,
+                            ..request
+                        };
                         let outcome = pending
                             .push_over_stdio(&request, attempt, source, &mut &sender, &mut &sender)
                             .unwrap();
                         outcome.transfer.unwrap();
                     });
+                    let remote_source =
+                        crate::push_binding::accept(attempt, &target, &mut &peer, &mut &peer)?;
                     crate::agent::AuthenticatedPush {
                         initiator: b"client",
                         agent: b"server",
-                        source: b"source",
+                        source: &remote_source,
                         expected,
                     }
                     .receive_over_stdio(target, attempt, &mut &peer, &mut &peer)
