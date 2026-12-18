@@ -607,6 +607,7 @@ fn started_cli_request_cannot_report_unpublished() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
     assert!(output.stderr.starts_with(b"xfer: unknown:"));
     assert!(!home.join("request").exists());
     fs::remove_dir_all(home).unwrap();

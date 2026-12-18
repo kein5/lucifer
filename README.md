@@ -27,7 +27,9 @@ name appears only after the receiver has verified the whole file.
 
 **Current build.** On Linux, `push` and `pull` save a pending job in
 `$HOME/.xfer` before they start `xfer agent --stdio` over SSH. Use an absolute
-`HOME` path to a directory you own. Other users must have no write access.
+`HOME` path to a directory you own. Disable group and
+other write permissions on the directory. Neither the home directory itself
+nor `.xfer` may be a symlink.
 Retries reuse the saved job ID with a fresh attempt nonce. After the greeting,
 the CLI sends both identifiers, the direction and the remote file name.
 The agent replies that transfer is unavailable. No file

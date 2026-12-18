@@ -406,6 +406,8 @@ fn retries_send_the_saved_job_with_a_fresh_nonce() {
         let id = pending.job();
         let blocked = xfer().args(args).output().unwrap();
         assert_eq!(blocked.status.code(), Some(6));
+        assert!(blocked.stdout.is_empty());
+        assert!(blocked.stderr.starts_with(b"xfer: unknown:"));
         assert!(!home.join("request").exists());
         drop(pending);
         let send = || {
@@ -419,6 +421,19 @@ fn retries_send_the_saved_job_with_a_fresh_nonce() {
         };
         assert_ne!(send(), send());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_home_stops_before_ssh() {
+    let output = xfer()
+        .env_remove("HOME")
+        .args(["push", "local", "lab:file"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(9));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.starts_with(b"xfer: unknown:"));
 }
 
 #[cfg(target_os = "linux")]
