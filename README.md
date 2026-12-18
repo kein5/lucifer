@@ -70,7 +70,7 @@ not need a `.xfer-agent/principals` file.
 Use the lowercase BLAKE3 hex digest of the exact SSH alias without a
 newline. For example, run `printf %s lab | b3sum | cut -d" " -f1` for `lab:file`. Only
 configure aliases whose SSH account and host key you trust. An invalid
-pair stops either operation before SSH with code `9`.
+pair stops a new transfer before SSH with code `9`.
 
 For a configured alias, `xfer pull lab:file ./local.txt` requests `0x03`.
 The CLI records the pair and the remote name in the local transfer plan.
@@ -100,10 +100,17 @@ the account policy still determine access.
 
 If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
-A started `pull` needs a local check and skips SSH. This includes a retry
-after an existing destination blocked publication, even if you removed
-that file. In both cases, the CLI
-reports an unknown outcome and exits with code `4`, even if SSH fails.
+The CLI reports an unknown outcome and exits with code `4`, even if SSH fails.
+
+A started `pull` checks the local receipt without contacting the agent.
+The configured IDs and destination must match the saved plan. The CLI
+checks the final file's identity and rereads it to verify its digest.
+On success it prints the original job ID and digest and exits with code `0`.
+The receipt expires seven days after the journal's last modification.
+A missing, expired or future-dated receipt leaves the outcome unknown.
+If the check fails, the CLI exits with code `4` and leaves the files in
+place. Removing a conflicting destination does not restart the transfer.
+
 Other platforms still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
 

@@ -56,7 +56,7 @@ fn main() -> ExitCode {
                             };
                         }
                         (Direction::Pull, true) => {
-                            return unknown(4, "prior pull requires a local result query");
+                            return confirm_pull(alias, name, path.as_ref(), &pending);
                         }
                     };
                     let Ok(attempt) = pending.new_attempt() else {
@@ -439,6 +439,33 @@ fn pull(
             &outcome.pending,
             status.err().map(|_| "SSH shutdown failed after completion"),
         ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_pull(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
+    use lucifer_xfer::{
+        initiator::AuthenticatedPull, recovery::checkpoint::publication::linux::RootedDestination,
+    };
+
+    let confirmed = match (
+        pending.push_principals(alias),
+        RootedDestination::open_local(path),
+    ) {
+        (Ok(Some(pair)), Ok(destination)) => AuthenticatedPull {
+            initiator: &pair.initiator,
+            agent: &pair.agent,
+            source: name.as_bytes(),
+            expected: None,
+        }
+        .confirm_started(pending, destination)
+        .is_ok(),
+        _ => false,
+    };
+    if confirmed {
+        complete(pending, None)
+    } else {
+        unknown(4, "pull completion unconfirmed")
     }
 }
 

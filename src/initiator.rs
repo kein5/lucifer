@@ -7,9 +7,14 @@ use crate::push_binding::{self, Principals};
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
-        publication::linux::{
-            RootedDestination,
-            receiver::{ReceiveControl, ReceiveNewError, receive_new_over_stdio},
+        publication::{
+            Completion,
+            linux::{
+                FinishError, RootedDestination,
+                receiver::{
+                    ReceiveControl, ReceiveNewError, confirm_receipt, receive_new_over_stdio,
+                },
+            },
         },
     },
     journal::header,
@@ -419,6 +424,27 @@ impl PullManifestError {
 }
 
 impl AuthenticatedPull<'_> {
+    fn binding<'a>(
+        &'a self,
+        job: u128,
+        parent: &'a [u8; 16],
+        final_name: &'a str,
+        manifest_id: Digest,
+    ) -> Binding<'a> {
+        Binding {
+            job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Pull,
+            source: self.source,
+            parent,
+            final_name,
+            manifest_id,
+            expected: self.expected,
+            no_replace: true,
+        }
+    }
+
     /// Supply the attempt from request 1 and the local destination. The sender must
     /// send manifest 2 and expect completion 3. Query a started job instead.
     pub fn receive_over_stdio(
@@ -447,21 +473,34 @@ impl AuthenticatedPull<'_> {
             }
         };
         let parent = *destination.parent_id();
-        let binding = Binding {
-            job: attempt.job,
-            initiator: self.initiator,
-            agent: self.agent,
-            direction: Direction::Pull,
-            source: self.source,
-            parent: &parent,
-            final_name: destination.final_name(),
-            manifest_id,
-            expected: self.expected,
-            no_replace: true,
-        };
+        let binding = self.binding(attempt.job, &parent, destination.final_name(), manifest_id);
         pending
             .pull_over_stdio(binding, attempt, destination, &canonical, input, output)
             .map_err(PullError::Preparation)
+    }
+
+    /// Confirm a started job's receipt under the destination lock without
+    /// contacting the sender. The saved plan must match this request.
+    pub fn confirm_started(
+        &self,
+        pending: &PendingJob,
+        destination: RootedDestination<'_>,
+    ) -> Result<Completion, FinishError> {
+        let (true, Some(plan)) = (pending.has_started(), pending.plan()?) else {
+            return Err(FinishError::Io(io::ErrorKind::InvalidInput.into()));
+        };
+        let parent = *destination.parent_id();
+        let binding = self.binding(
+            pending.job,
+            &parent,
+            destination.final_name(),
+            plan.manifest.id(),
+        );
+        if plan.binding != binding {
+            return Err(FinishError::Io(io::ErrorKind::AlreadyExists.into()));
+        }
+        let nonce = pending.new_attempt()?.nonce;
+        confirm_receipt(destination, &binding, &plan.manifest, nonce)
     }
 }
 

@@ -91,9 +91,12 @@ fn journal_limit(header: usize, layout: crate::layout::Layout) -> u64 {
     (header + STAGE_BYTES + checkpoints + INTENT + RECEIPT) as u64
 }
 
+const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
 /// Confirm an unexpired receipt under the destination lock without reopening the source.
-/// The caller checks expiry and supplies the authenticated binding and a fresh nonce.
-/// Staging and intent records return Unknown. This check never resumes or repairs a job.
+/// The caller supplies the authenticated binding and a fresh nonce. Expired or
+/// future journals, staging and intent records return Unknown. This check never
+/// resumes or repairs a job.
 pub fn confirm_receipt(
     destination: RootedDestination<'_>,
     request: &Binding<'_>,
@@ -117,6 +120,15 @@ pub fn confirm_receipt(
             }
             Ok(bytes)
         })?;
+    let modified = entry.file.metadata()?.modified()?;
+    if !std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age < RECEIPT_RETENTION)
+    {
+        return Err(FinishError::Reconcile(ReconcileError::Action(
+            Action::Unknown,
+        )));
+    }
     let saved = replay(&bytes)?;
     super::validate_publication(
         &saved.header.binding,

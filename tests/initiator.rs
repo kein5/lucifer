@@ -697,7 +697,7 @@ fn started_cli_request_cannot_report_unpublished() {
     start(Direction::Pull, "result", "capture", "source");
     run(
         ["pull", "capture:source", "result"],
-        "prior pull requires a local result query",
+        "pull completion unconfirmed",
     );
     let capture = home.join("request");
     assert!(!capture.exists());
@@ -725,6 +725,111 @@ fn started_cli_request_cannot_report_unpublished() {
         request[16..32].to_vec()
     };
     assert_ne!(query(), query());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn started_pull_confirms_an_unexpired_receipt_locally_without_ssh() {
+    use lucifer_xfer::{
+        initiator::{AuthenticatedPull, open_index_directory},
+        recovery::{checkpoint::publication::linux::RootedDestination, reconcile::Direction},
+        sender::linux::rooted::RootedSource,
+    };
+    use std::{
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        time::{Duration, SystemTime},
+    };
+    let home = std::env::temp_dir().join(format!("xfer-cli-confirm-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let home = fs::canonicalize(home).unwrap();
+    let dir = open_index_directory(&home).unwrap();
+    let pair = home.join(format!(".xfer/principals-{}", blake3::hash(b"capture")));
+    let configure = |agent: [u8; 16]| {
+        fs::write(&pair, [[1; 16], agent].concat()).unwrap();
+        fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    configure([2; 16]);
+    fs::write(home.join("source"), b"payload").unwrap();
+    let root = File::open(&home).unwrap();
+    let result = home.join("result");
+    let pending = PendingJob::open_copy(&dir, Direction::Pull, &result, "capture", "file").unwrap();
+    let job = pending.job();
+    let attempt = pending.new_attempt().unwrap();
+    let source = RootedSource::plan(&root, "source", None).unwrap();
+    let (sender, receiver) = UnixStream::pair().unwrap();
+    for stream in [&sender, &receiver] {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            source
+                .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut &sender)
+                .unwrap()
+        });
+        let outcome = AuthenticatedPull {
+            initiator: &[1; 16],
+            agent: &[2; 16],
+            source: b"file",
+            expected: None,
+        }
+        .receive_over_stdio(
+            pending,
+            attempt,
+            RootedDestination::open(&root, "result").unwrap(),
+            &mut &receiver,
+            &mut &receiver,
+        )
+        .unwrap();
+        outcome.transfer.unwrap();
+    });
+    fs::remove_file(home.join("source")).unwrap();
+
+    let run = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+            .args(["pull", "capture:file", "result"])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+            )
+            .env("XFER", env!("CARGO_BIN_EXE_xfer"))
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        assert!(!home.join("request").exists());
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let digest = blake3::hash(b"payload");
+    let completed = (
+        Some(0),
+        format!("xfer: completed: job {job:032x} blake3:{digest}\n"),
+    );
+    let unknown = (
+        Some(4),
+        "xfer: unknown: pull completion unconfirmed\n".to_owned(),
+    );
+    assert_eq!(run(), completed);
+    let journal = File::open(home.join(format!(".lucifer/job-{job:032x}"))).unwrap();
+    let week = Duration::from_secs(7 * 24 * 60 * 60);
+    let now = SystemTime::now();
+    for (modified, expected) in [
+        (now - week + Duration::from_secs(60), &completed),
+        (now - week, &unknown),
+        (now + Duration::from_secs(60), &unknown),
+    ] {
+        journal.set_modified(modified).unwrap();
+        assert_eq!(&run(), expected);
+    }
+    journal.set_modified(SystemTime::now()).unwrap();
+    configure([3; 16]);
+    assert_eq!(run(), unknown);
+    assert_eq!(fs::read(&result).unwrap(), b"payload");
     fs::remove_dir_all(home).unwrap();
 }
 
