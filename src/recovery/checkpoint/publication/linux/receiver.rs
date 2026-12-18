@@ -9,7 +9,7 @@ use super::{
 };
 use crate::recovery::{
     checkpoint::{
-        batch::ReceiveError,
+        batch::{ReceiveError, STREAM_BATCH},
         confirmation,
         publication::{PARTIAL_PREFIX, StdioError},
     },
@@ -96,7 +96,7 @@ pub(crate) fn receive_and_commit(
     output: &mut impl io::Write,
 ) -> Result<(), ReceiveNewError> {
     receiver
-        .receive_stream(manifest, &mut *input, &mut *output, true)
+        .receive_prefetched(manifest, &mut *input, &mut *output, STREAM_BATCH)
         .map_err(ReceiveNewError::Receive)?
         .commit_over_stdio(manifest, expected, number, input, output)
         .map_err(ReceiveNewError::Commit)

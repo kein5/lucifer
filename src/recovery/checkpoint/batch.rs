@@ -2,8 +2,9 @@ use super::{CheckpointStore, Coordinator, MAX_BATCH, Manifest};
 use crate::chunk;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
+    mpsc,
 };
 use std::time::{Duration, Instant};
 
@@ -91,6 +92,9 @@ pub enum ReceiveError {
     Checkpoint(io::Error),
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) const STREAM_BATCH: usize = 8;
+
 impl<S: StageStore> Coordinator<S> {
     /// Checkpoint each reply before the next blocking request. The stream
     /// carries requests and a final end frame, without per-chunk acknowledgments.
@@ -98,50 +102,57 @@ impl<S: StageStore> Coordinator<S> {
     /// Receive missing chunks on a fresh stream. On failure, recover the stage
     /// before retrying. Success still requires source confirmation and readback.
     pub fn receive_all(
-        self,
-        manifest: &Manifest<'_>,
-        input: impl Read,
-        output: impl Write,
-    ) -> Result<Self, ReceiveError> {
-        self.receive_stream(manifest, input, output, false)
-    }
-
-    pub(super) fn receive_stream(
         mut self,
         manifest: &Manifest<'_>,
-        mut input: impl Read,
+        input: impl Read,
         mut output: impl Write,
-        prefetch: bool,
     ) -> Result<Self, ReceiveError> {
+        let batch = self.stream_batch(manifest)?;
+        Batch::transfer(&batch, input, &mut output, None)?;
+        drop(batch);
+        self.end_stream(output)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn receive_prefetched(
+        mut self,
+        manifest: &Manifest<'_>,
+        input: impl Read,
+        mut output: impl Write,
+        limit: usize,
+    ) -> Result<Self, ReceiveError>
+    where
+        S: Send,
+    {
+        let shared = self.stream_batch(manifest)?;
+        let batch = &shared;
+        std::thread::scope(|scope| {
+            let (wake, wait) = mpsc::sync_channel(1);
+            let timer = std::thread::Builder::new()
+                .spawn_scoped(scope, move || Batch::run_timer(batch, wait))
+                .map_err(ReceiveError::Checkpoint)?;
+            let result = Batch::transfer(batch, input, &mut output, Some((limit, wake)));
+            timer.join().unwrap().map_err(ReceiveError::Checkpoint)?;
+            result
+        })?;
+        drop(shared);
+        self.end_stream(output)
+    }
+
+    fn stream_batch<'a>(
+        &'a mut self,
+        manifest: &'a Manifest<'a>,
+    ) -> Result<Mutex<Batch<'a, S>>, ReceiveError> {
         if self.requests.ended || self.requests.last != 0 {
             return Err(ReceiveError::Batch(Error::WrongAttempt));
         }
+        self.batch(manifest)
+            .map(Mutex::new)
+            .map_err(ReceiveError::Batch)
+    }
+
+    fn end_stream(mut self, output: impl Write) -> Result<Self, ReceiveError> {
         let attempt = self.attempt();
-        let mut batch = self.batch(manifest).map_err(ReceiveError::Batch)?;
-        let mut indices = 0..manifest.layout().count();
-        let mut next = |batch: &mut Batch<'_, S>| {
-            let Some(index) = indices.find(|&i| !batch.receiver.map.has(i)) else {
-                return Ok(None);
-            };
-            let request = batch.request(attempt, index).map_err(ReceiveError::Batch)?;
-            chunk::request(&mut output, request).map_err(ReceiveError::Transport)?;
-            Ok::<_, ReceiveError>(Some(request))
-        };
-        let mut current = next(&mut batch)?;
-        while let Some(request) = current {
-            let bytes = chunk::read_reply(&mut input, request, manifest.layout())
-                .map_err(ReceiveError::Transport)?;
-            // On SSH, overlap one reply with verification and both syncs. Wait
-            // for the entire current payload before writing to the reverse pipe.
-            // Even a failed lookahead must not discard a complete good reply.
-            let ahead = prefetch.then(|| next(&mut batch));
-            batch
-                .receive(request, &bytes)
-                .map_err(ReceiveError::Batch)?;
-            batch.flush().map_err(ReceiveError::Checkpoint)?;
-            current = ahead.unwrap_or_else(|| next(&mut batch))?;
-        }
-        drop(batch);
         chunk::finish(output, attempt, self.requests.last).map_err(ReceiveError::Transport)?;
         self.requests.ended = true;
         Ok(self)
@@ -163,7 +174,102 @@ impl<S: StageStore> Coordinator<S> {
     }
 }
 
+// A timer failure cannot cancel an in-progress Read. Stop before the
+// next read (even within the same frame) and discard any partial reply.
+struct ReplyInput<'a, 'b, S, R> {
+    batch: &'a Mutex<Batch<'b, S>>,
+    input: R,
+}
+
+impl<S, R: Read> Read for ReplyInput<'_, '_, S, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.batch.lock().unwrap().receiver.generation.is_none() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.input.read(buf)
+    }
+}
+
 impl<S: StageStore> Batch<'_, S> {
+    #[cfg(any(target_os = "linux", test))]
+    fn run_timer(shared: &Mutex<Self>, wait: mpsc::Receiver<()>) -> io::Result<()> {
+        // Notifications can coalesce. Recheck the oldest write under the
+        // writer's lock, including after a count flush and immediate rearm.
+        loop {
+            let deadline = shared.lock().unwrap().deadline();
+            if let Some(end) = deadline {
+                match wait.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                    Ok(()) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        shared.lock().unwrap().flush_if_due(Instant::now(), false)?;
+                    }
+                }
+            } else if wait.recv().is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn transfer(
+        shared: &Mutex<Self>,
+        input: impl Read,
+        mut output: impl Write,
+        policy: Option<(usize, mpsc::SyncSender<()>)>,
+    ) -> Result<(), ReceiveError> {
+        let layout = shared.lock().unwrap().manifest.layout();
+        let mut indices = 0..layout.count();
+        let mut next = || {
+            let mut batch = shared.lock().unwrap();
+            let Some(index) = indices.find(|&i| !batch.receiver.map.has(i)) else {
+                return Ok(None);
+            };
+            let attempt = batch.receiver.attempt();
+            let request = batch.request(attempt, index).map_err(ReceiveError::Batch)?;
+            drop(batch);
+            chunk::request(&mut output, request).map_err(ReceiveError::Transport)?;
+            Ok::<_, ReceiveError>(Some(request))
+        };
+        let mut input = ReplyInput {
+            batch: shared,
+            input,
+        };
+        let mut current = next()?;
+        while let Some(request) = current {
+            let reply = chunk::read_reply(&mut input, request, layout);
+            let mut batch = shared.lock().unwrap();
+            batch
+                .flush_if_due(Instant::now(), reply.is_err())
+                .map_err(ReceiveError::Checkpoint)?;
+            let bytes = reply.map_err(ReceiveError::Transport)?;
+            // At full capacity defer lookahead until the checkpoint frees its slots.
+            let prefetch = policy.is_some() && batch.pending.len() + 1 < MAX_BATCH;
+            drop(batch);
+            let ahead = prefetch.then(&mut next);
+            let mut batch = shared.lock().unwrap();
+            batch
+                .receive(request, &bytes)
+                .map_err(ReceiveError::Batch)?;
+            // Even a failed lookahead must not discard a complete good reply.
+            let close = policy
+                .as_ref()
+                .is_none_or(|(limit, _)| batch.pending.len() >= *limit)
+                || matches!(ahead, Some(Err(_) | Ok(None)));
+            batch
+                .flush_if_due(Instant::now(), close)
+                .map_err(ReceiveError::Checkpoint)?;
+            if let Some((_, wake)) = &policy
+                && batch.pending.len() == 1
+            {
+                let _ = wake.try_send(());
+            }
+            drop(batch);
+            current = ahead.unwrap_or_else(&mut next)?;
+        }
+        Ok(())
+    }
+
     // A timer flush can consume the last generation with replies still in flight.
     // Leave the coordinator active for final readback of a complete bitmap.
     fn require_checkpoint_capacity(&self) -> Result<(), Error> {
@@ -322,6 +428,7 @@ mod tests {
         logged: Vec<u32>,
         write_budget: Option<usize>,
         fail_sync: bool,
+        checkpoints: Option<mpsc::Sender<Vec<u32>>>,
     }
 
     impl CheckpointStore for Store {
@@ -333,6 +440,9 @@ mod tests {
             Ok(())
         }
         fn sync_journal(&mut self) -> io::Result<()> {
+            if let Some(tx) = &self.checkpoints {
+                tx.send(self.logged.clone()).unwrap();
+            }
             if self.fail_sync {
                 return Err(io::ErrorKind::StorageFull.into());
             }
@@ -490,7 +600,7 @@ mod tests {
             let mut output = Vec::new();
             let mut input = &replies[..];
             let result = if prefetch {
-                receiver.receive_stream(&manifest, &mut input, &mut output, true)
+                receiver.receive_prefetched(&manifest, &mut input, &mut output, 1)
             } else {
                 receiver.receive_all(&manifest, &mut input, &mut output)
             };
@@ -512,6 +622,101 @@ mod tests {
                 assert_eq!(complete.store.data.into_inner(), data);
             }
         }
+    }
+
+    fn replies(data: &[u8], manifest: &Manifest<'_>) -> Vec<u8> {
+        let mut source = Cursor::new(data);
+        let mut sender = crate::sender::Sender::new(&mut source, manifest, ATTEMPT);
+        let mut bytes = Vec::new();
+        for index in 0..manifest.layout().count() {
+            let mut frame = Vec::new();
+            chunk::request(
+                &mut frame,
+                Request {
+                    attempt: ATTEMPT,
+                    number: u64::from(index) + 1,
+                    index,
+                },
+            )
+            .unwrap();
+            chunk::serve(&frame[..], &mut bytes, &mut sender).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn prefetched_checkpoint_closes_at_count_and_at_end() {
+        let size = CHUNK_SIZE as usize;
+        let data = vec![7; 2 * size + 1];
+        let encoded = plan(
+            &mut &data[..],
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let frames = replies(&data, &manifest);
+        for fail_sync in [false, true] {
+            let mut coordinator = receiver(&manifest);
+            let (tx, rx) = mpsc::channel();
+            coordinator.store.checkpoints = Some(tx);
+            coordinator.store.fail_sync = fail_sync;
+            let mut input = &frames[..];
+            let result = coordinator.receive_prefetched(&manifest, &mut input, io::sink(), 2);
+            assert_eq!(rx.try_recv().unwrap(), [0, 1]);
+            if fail_sync {
+                assert!(matches!(result, Err(ReceiveError::Checkpoint(_))));
+                assert_eq!(input.len(), 49);
+            } else {
+                assert_eq!(result.unwrap().store.data.into_inner(), data);
+                assert_eq!(rx.try_recv().unwrap(), [0, 1, 2]);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn timer_checkpoints_during_a_partial_reply_and_stops_on_error() {
+        struct Stall<'a> {
+            frames: &'a [u8],
+            synced: mpsc::Receiver<Vec<u32>>,
+        }
+        impl Read for Stall<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                // Pause inside the second header. Only the timer can release us.
+                if self.frames.len() == 49 {
+                    assert_eq!(
+                        self.synced.recv_timeout(Duration::from_secs(5)).unwrap(),
+                        [0]
+                    );
+                    return self.frames.read(&mut buf[..1]);
+                }
+                self.frames.read(buf)
+            }
+        }
+        let data = vec![9; CHUNK_SIZE as usize + 1];
+        let encoded = plan(
+            &mut &data[..],
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let frames = replies(&data, &manifest);
+        let mut coordinator = receiver(&manifest);
+        let (tx, synced) = mpsc::channel();
+        coordinator.store.checkpoints = Some(tx);
+        coordinator.store.fail_sync = true;
+        let mut input = Stall {
+            frames: &frames,
+            synced,
+        };
+        let result =
+            coordinator.receive_prefetched(&manifest, &mut input, io::sink(), STREAM_BATCH);
+        assert!(
+            matches!(result, Err(ReceiveError::Checkpoint(e)) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(input.frames.len(), 48);
     }
 
     #[test]
@@ -541,7 +746,7 @@ mod tests {
         let mut coordinator = receiver(&manifest);
         coordinator.store.fail_sync = true;
         assert!(matches!(
-            coordinator.receive_stream(&manifest, &reply[..], &mut output[..], true),
+            coordinator.receive_prefetched(&manifest, &reply[..], &mut output[..], STREAM_BATCH),
             Err(ReceiveError::Checkpoint(e)) if e.kind() == io::ErrorKind::StorageFull
         ));
         assert_eq!(output, frame);
