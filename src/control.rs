@@ -25,18 +25,16 @@ pub fn initiate(
 ) -> io::Result<()> {
     write_frame(&mut output, HELLO)?;
     check_hello(&read_frame(&mut input)?)?;
-    let mut request = attempt.job.to_be_bytes().to_vec();
-    request.extend(attempt.nonce.to_be_bytes());
-    request.extend(REQUEST_NUMBER.to_be_bytes());
-    request.push(match direction {
-        Direction::Push => PUSH,
-        Direction::Pull => PULL,
-    });
-    request.extend(name.as_bytes());
-    write_frame(&mut output, &request)?;
-    match read_frame(&mut input)?.split_last() {
-        Some((&UNSUPPORTED, identity)) if identity == &request[..IDENTITY] => Ok(()),
-        _ => Err(invalid("unexpected reply")),
+    let request = CopyRequest {
+        attempt,
+        direction,
+        name,
+    };
+    write_frame(&mut output, &request.encode())?;
+    if read_frame(&mut input)? == reply(attempt) {
+        Ok(())
+    } else {
+        Err(invalid("unexpected reply"))
     }
 }
 
@@ -45,19 +43,65 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     write_frame(&mut output, HELLO)?;
     check_hello(&hello)?;
     let request = read_frame(&mut input)?;
-    let valid = request
-        .split_at_checked(IDENTITY + 1)
-        .is_some_and(|(head, name)| {
-            head[32..IDENTITY] == REQUEST_NUMBER.to_be_bytes()
-                && matches!(head[IDENTITY], PUSH | PULL)
-                && std::str::from_utf8(name).is_ok_and(crate::valid_name)
+    let request = CopyRequest::decode(&request).ok_or_else(|| invalid("malformed request"))?;
+    write_frame(&mut output, &reply(request.attempt))
+}
+
+struct CopyRequest<'a> {
+    attempt: Attempt,
+    direction: Direction,
+    name: &'a str,
+}
+
+impl<'a> CopyRequest<'a> {
+    fn encode(&self) -> Vec<u8> {
+        let mut body = identity(self.attempt);
+        body.push(match self.direction {
+            Direction::Push => PUSH,
+            Direction::Pull => PULL,
         });
-    if !valid {
-        return Err(invalid("malformed request"));
+        body.extend(self.name.as_bytes());
+        body
     }
-    let mut reply = request[..IDENTITY].to_vec();
+
+    fn decode(body: &'a [u8]) -> Option<Self> {
+        let (job, body) = body.split_first_chunk()?;
+        let (nonce, body) = body.split_first_chunk()?;
+        let (number, body) = body.split_first_chunk()?;
+        if u64::from_be_bytes(*number) != REQUEST_NUMBER {
+            return None;
+        }
+        let (direction, name) = body.split_first()?;
+        let direction = match *direction {
+            PUSH => Direction::Push,
+            PULL => Direction::Pull,
+            _ => return None,
+        };
+        let name = std::str::from_utf8(name)
+            .ok()
+            .filter(|name| crate::valid_name(name))?;
+        Some(Self {
+            attempt: Attempt {
+                job: u128::from_be_bytes(*job),
+                nonce: u128::from_be_bytes(*nonce),
+            },
+            direction,
+            name,
+        })
+    }
+}
+
+fn identity(attempt: Attempt) -> Vec<u8> {
+    let mut identity = attempt.job.to_be_bytes().to_vec();
+    identity.extend(attempt.nonce.to_be_bytes());
+    identity.extend(REQUEST_NUMBER.to_be_bytes());
+    identity
+}
+
+fn reply(attempt: Attempt) -> Vec<u8> {
+    let mut reply = identity(attempt);
     reply.push(UNSUPPORTED);
-    write_frame(&mut output, &reply)
+    reply
 }
 
 fn check_hello(body: &[u8]) -> io::Result<()> {
@@ -94,4 +138,28 @@ fn write_frame(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_preserves_attempt_direction_and_name() {
+        let job = 0x0001_0203_0405_0607_0809_0a0b_0c0d_0e0f;
+        let nonce = 0x1011_1213_1415_1617_1819_1a1b_1c1d_1e1f;
+        for (byte, direction, name) in [
+            (1, Direction::Push, "dir/ファイル.txt"),
+            (2, Direction::Pull, "über/sub/naïve.bin"),
+        ] {
+            let mut body: Vec<u8> = (0..32).collect();
+            body.extend([0, 0, 0, 0, 0, 0, 0, 1, byte]);
+            body.extend(name.as_bytes());
+            let request = CopyRequest::decode(&body).unwrap();
+            assert!(request.attempt == Attempt { job, nonce });
+            assert!(request.direction == direction);
+            assert_eq!(request.name, name);
+            assert_eq!(request.encode(), body);
+        }
+    }
 }
