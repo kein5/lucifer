@@ -8,6 +8,10 @@ fn xfer() -> Command {
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
         )
         .env("XFER", env!("CARGO_BIN_EXE_xfer"));
+    #[cfg(target_os = "linux")]
+    HOME.with(|home| {
+        command.env("HOME", &home.0);
+    });
     command
 }
 
@@ -378,5 +382,75 @@ fn closed_stderr_does_not_change_ssh_exit_codes() {
         let output = xfer().args(args).stderr(writer).output().unwrap();
         assert_eq!(output.status.code(), Some(expected), "{args:?}");
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retries_send_the_saved_job_with_a_fresh_nonce() {
+    use lucifer_xfer::{
+        initiator::{PendingJob, open_index_directory},
+        recovery::reconcile::Direction,
+    };
+    use std::path::Path;
+
+    let home = HOME.with(|home| home.0.clone());
+    let directory = open_index_directory(&home).unwrap();
+    for (direction, args) in [
+        (Direction::Push, ["push", "local", "capture:file"]),
+        (Direction::Pull, ["pull", "capture:file", "local"]),
+    ] {
+        let pending =
+            PendingJob::open_copy(&directory, direction, Path::new("local"), "capture", "file")
+                .unwrap();
+        let id = pending.job();
+        let blocked = xfer().args(args).output().unwrap();
+        assert_eq!(blocked.status.code(), Some(6));
+        assert!(!home.join("request").exists());
+        drop(pending);
+        let send = || {
+            let output = xfer().args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(8));
+            let bytes = std::fs::read(home.join("request")).unwrap();
+            std::fs::remove_file(home.join("request")).unwrap();
+            let request = &bytes[b"\0\0\0\x06XFER\x01\x01".len() + 4..];
+            assert_eq!(request[..16], id.to_be_bytes());
+            request[16..32].to_vec()
+        };
+        assert_ne!(send(), send());
+    }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static HOME: Home = Home::new();
+}
+
+#[cfg(target_os = "linux")]
+struct Home(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Home {
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "xfer-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Home {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
     }
 }

@@ -574,3 +574,40 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     assert!(output.is_empty());
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn started_cli_request_cannot_report_unpublished() {
+    use lucifer_xfer::{initiator::open_index_directory, recovery::reconcile::Direction};
+    let home = std::env::temp_dir().join(format!("xfer-cli-started-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let dir = open_index_directory(&home).unwrap();
+    let job = PendingJob::open_copy(
+        &dir,
+        Direction::Push,
+        "source".as_ref(),
+        "capture",
+        "result",
+    )
+    .unwrap();
+    let (binding, canonical) = plan(job.job());
+    drop(
+        job.save_plan(&binding, &canonical)
+            .unwrap()
+            .record_start()
+            .unwrap(),
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+        .args(["push", "source", "capture:result"])
+        .env("HOME", &home)
+        .env(
+            "PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+        )
+        .env("XFER", env!("CARGO_BIN_EXE_xfer"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stderr.starts_with(b"xfer: unknown:"));
+    assert!(!home.join("request").exists());
+    fs::remove_dir_all(home).unwrap();
+}

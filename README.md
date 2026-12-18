@@ -25,11 +25,17 @@ two machines. Its command is `xfer`. After an interruption, the receiver checks
 the saved chunks and requests only the missing or damaged ones. The destination
 name appears only after the receiver has verified the whole file.
 
-**Current build.** On Linux, `push` and `pull` start `xfer agent --stdio`
-over SSH. They exchange a protocol greeting and send the direction and
-remote file name. The agent replies that transfer is unavailable. No file
+**Current build.** On Linux, `push` and `pull` save a pending job in
+`$HOME/.xfer` before they start `xfer agent --stdio` over SSH. Use an absolute
+`HOME` path to a directory you own. Other users must have no write access.
+Retries reuse the saved job ID with a fresh attempt nonce. After the greeting,
+the CLI sends both identifiers, the direction and the remote file name.
+The agent replies that transfer is unavailable. No file
 data moves. The caller exits with code `8` after this reply or if the agent uses an
-incompatible protocol. SSH exchange failures return `4`. Other platforms
+incompatible protocol. SSH exchange failures return `4`.
+A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
+A previous start record requires a result query. Until queries are available,
+the CLI reports an unknown outcome and exits with code `4`. Other platforms
 still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
 
