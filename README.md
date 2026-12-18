@@ -102,17 +102,25 @@ If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
 The CLI reports an unknown outcome and exits with code `4`, even if SSH fails.
 
-A started `pull` checks the local journal without contacting the agent.
-The configured IDs and destination must match the saved plan. The CLI
-checks the final file's identity and rereads it to verify its digest.
+Repeat the same `pull` to check the local journal first. The configured IDs
+and destination must match the saved plan. If the journal proves the file
+is still staged and the final name is absent, the CLI rechecks saved chunks.
+It reconnects over SSH and requires the original manifest before requesting
+only missing or damaged chunks. The receiver still requires source
+confirmation and verifies the whole file before publication. If the remote
+manifest changes, the CLI exits with code `10` and keeps the staged file.
+
+For a published file, the CLI checks the final file's identity and rereads
+it to verify its digest without contacting the agent.
 If the rename succeeded but the receipt is missing or incomplete, the CLI
 requires a valid publication intent and no remaining staging file. After
 verification, it syncs the parent directory and finishes the receipt.
 On success it prints the original job ID and digest and exits with code `0`.
 A missing or future-dated journal leaves the outcome unknown, as does a
 journal last modified seven or more days ago.
-If the check fails, the CLI exits with code `4` and leaves the files in
-place. Removing a conflicting destination does not restart the transfer.
+If the local check cannot confirm publication or a resumable stage, the CLI
+exits with code `4` and leaves the files in place. If an existing destination
+prevented staging, removing it cannot restore the missing journal.
 
 Other platforms still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.

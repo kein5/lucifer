@@ -3,8 +3,13 @@ use lucifer_xfer::valid_name;
 use lucifer_xfer::{
     control::{self, Operation},
     initiator::{PendingJob, open_index_directory, valid_local_path},
-    recovery::{checkpoint::batch::Attempt, reconcile::Direction},
+    recovery::{
+        checkpoint::{batch::Attempt, publication::linux::receiver::ReceiveNewError},
+        reconcile::Direction,
+    },
 };
+#[cfg(target_os = "linux")]
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::{env, ffi::OsStr, io::Write, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -56,7 +61,7 @@ fn main() -> ExitCode {
                             };
                         }
                         (Direction::Pull, true) => {
-                            return confirm_pull(alias, name, path.as_ref(), &pending);
+                            return recover_pull(alias, name, path.as_ref(), &pending);
                         }
                     };
                     let Ok(attempt) = pending.new_attempt() else {
@@ -374,6 +379,24 @@ fn push(
 }
 
 #[cfg(target_os = "linux")]
+fn open_pull(
+    alias: &str,
+    name: &str,
+    attempt: Attempt,
+) -> Result<(Child, ChildStdout, ChildStdin), ExitCode> {
+    let mut child = ssh(alias).map_err(failure)?;
+    let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
+    let mut input = child.stdout.take().unwrap();
+    let mut output = child.stdin.take().unwrap();
+    if let Err(error) = control::initiate_pull(&mut input, &mut output, attempt, name) {
+        drop(output);
+        let _ = finish(child, input, false);
+        return Err(failure(error));
+    }
+    Ok((child, input, output))
+}
+
+#[cfg(target_os = "linux")]
 fn pull(
     alias: &str,
     name: &str,
@@ -385,27 +408,16 @@ fn pull(
     use lucifer_xfer::{
         initiator::{AuthenticatedPull, PullError},
         manifest::wire::ReadError,
-        recovery::checkpoint::publication::{
-            StdioError,
-            linux::{RootedDestination, receiver::ReceiveNewError},
-        },
+        recovery::checkpoint::publication::linux::RootedDestination,
     };
 
     let Ok(destination) = RootedDestination::open_local(path) else {
         return diagnostic(9, "cannot open pull destination");
     };
-    let mut child = match ssh(alias) {
-        Ok(child) => child,
-        Err(error) => return failure(error),
+    let (child, mut input, mut output) = match open_pull(alias, name, attempt) {
+        Ok(streams) => streams,
+        Err(code) => return code,
     };
-    let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
-    let mut input = child.stdout.take().unwrap();
-    let mut output = child.stdin.take().unwrap();
-    if let Err(error) = control::initiate_pull(&mut input, &mut output, attempt, name) {
-        drop(output);
-        let _ = finish(child, input, false);
-        return failure(error);
-    }
     let result = AuthenticatedPull {
         initiator: &pair.initiator,
         agent: &pair.agent,
@@ -430,42 +442,70 @@ fn pull(
             };
         }
     };
-    match outcome.transfer {
-        Err(ReceiveNewError::Commit(StdioError::Published(_))) => {
-            complete(&outcome.pending, Some("cannot send pull completion"))
-        }
-        Err(error) => receive_failure(error, "pull"),
-        Ok(()) => complete(
-            &outcome.pending,
-            status.err().map(|_| "SSH shutdown failed after completion"),
-        ),
-    }
+    pull_result(&outcome.pending, outcome.transfer, status)
 }
 
 #[cfg(target_os = "linux")]
-fn confirm_pull(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
+fn recover_pull(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
     use lucifer_xfer::{
-        initiator::AuthenticatedPull, recovery::checkpoint::publication::linux::RootedDestination,
+        initiator::{AuthenticatedPull, ResumePullError, StartedPull},
+        manifest::wire::ReadError,
+        recovery::checkpoint::publication::linux::RootedDestination,
     };
 
-    let confirmed = match (
+    let (Ok(Some(pair)), Ok(destination)) = (
         pending.push_principals(alias),
         RootedDestination::open_local(path),
-    ) {
-        (Ok(Some(pair)), Ok(destination)) => AuthenticatedPull {
-            initiator: &pair.initiator,
-            agent: &pair.agent,
-            source: name.as_bytes(),
-            expected: None,
-        }
-        .confirm_started(pending, destination)
-        .is_ok(),
-        _ => false,
+    ) else {
+        return unknown(4, "pull completion unconfirmed");
     };
-    if confirmed {
-        complete(pending, None)
-    } else {
-        unknown(4, "pull completion unconfirmed")
+    let request = AuthenticatedPull {
+        initiator: &pair.initiator,
+        agent: &pair.agent,
+        source: name.as_bytes(),
+        expected: None,
+    };
+    let resume = match request.recover_started(pending, destination) {
+        Ok(StartedPull::Completed(_)) => return complete(pending, None),
+        Ok(StartedPull::Resume(resume)) => resume,
+        Err(_) => return unknown(4, "pull completion unconfirmed"),
+    };
+    let (child, mut input, mut output) = match open_pull(alias, name, resume.attempt()) {
+        Ok(streams) => streams,
+        Err(code) => return code,
+    };
+    let result = resume.receive_over_stdio(&mut input, &mut output);
+    drop(output);
+    let status = finish(child, input, result.is_ok());
+    let transfer = match result {
+        Err(ResumePullError::Manifest(ReadError::Io(_))) => {
+            return diagnostic(4, "pull exchange failed");
+        }
+        Err(ResumePullError::Manifest(_)) => return diagnostic(5, "invalid pull manifest"),
+        Err(ResumePullError::SourceChanged) => return diagnostic(10, "pull source changed"),
+        Err(ResumePullError::Receive(error)) => Err(error),
+        Ok(()) => Ok(()),
+    };
+    pull_result(pending, transfer, status)
+}
+
+#[cfg(target_os = "linux")]
+fn pull_result(
+    pending: &PendingJob,
+    transfer: Result<(), ReceiveNewError>,
+    status: std::io::Result<()>,
+) -> ExitCode {
+    use lucifer_xfer::recovery::checkpoint::publication::StdioError;
+
+    match transfer {
+        Err(ReceiveNewError::Commit(StdioError::Published(_))) => {
+            complete(pending, Some("cannot send pull completion"))
+        }
+        Err(error) => receive_failure(error, "pull"),
+        Ok(()) => complete(
+            pending,
+            status.err().map(|_| "SSH shutdown failed after completion"),
+        ),
     }
 }
 

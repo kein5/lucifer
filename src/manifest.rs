@@ -79,6 +79,11 @@ impl<'a> Manifest<'a> {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn canonical(&self) -> &[u8] {
+        self.canonical
+    }
+
     /// Identify the validated encoding independently of paths and attempts.
     pub fn id(&self) -> Digest {
         let mut hasher = blake3::Hasher::new();

@@ -66,6 +66,10 @@ impl<'a> RootedDestination<'a> {
         Ok(())
     }
 
+    pub(super) fn parent(&self) -> &File {
+        &self.parent
+    }
+
     pub fn into_parent(self) -> File {
         self.parent
     }

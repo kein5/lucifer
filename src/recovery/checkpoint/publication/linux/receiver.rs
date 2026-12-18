@@ -77,10 +77,28 @@ pub fn receive_new_over_stdio(
         |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
     )
     .map_err(ReceiveNewError::Create)?;
+    receive_and_commit(
+        receiver,
+        &manifest,
+        request.expected.as_ref(),
+        number,
+        input,
+        output,
+    )
+}
+
+pub(crate) fn receive_and_commit(
+    receiver: super::Coordinator<LinuxStore<DiskJournal<'_>>>,
+    manifest: &Manifest<'_>,
+    expected: Option<&crate::manifest::Digest>,
+    number: u64,
+    input: &mut impl io::Read,
+    output: &mut impl io::Write,
+) -> Result<(), ReceiveNewError> {
     receiver
-        .receive_all(&manifest, &mut *input, &mut *output)
+        .receive_all(manifest, &mut *input, &mut *output)
         .map_err(ReceiveNewError::Receive)?
-        .commit_over_stdio(&manifest, request.expected.as_ref(), number, input, output)
+        .commit_over_stdio(manifest, expected, number, input, output)
         .map_err(ReceiveNewError::Commit)
 }
 
@@ -132,11 +150,23 @@ pub fn recover_staging<'a>(
         &request,
         manifest,
         nonce,
-        |file| DiskJournal::reopen(file, request),
+        |file| {
+            if request.direction == Direction::Pull && !current_journal(&file)? {
+                return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+            }
+            DiskJournal::reopen(file, request)
+        },
     )
 }
 
 const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+fn current_journal(file: &File) -> io::Result<bool> {
+    let modified = file.metadata()?.modified()?;
+    Ok(std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age < RECEIPT_RETENTION))
+}
 
 /// Confirm an unexpired receipt under the destination lock without reopening the source.
 /// Supply the authenticated binding and a fresh nonce. For a pull interrupted
@@ -148,17 +178,24 @@ pub fn confirm_receipt(
     manifest: &Manifest<'_>,
     nonce: u128,
 ) -> Result<Completion, FinishError> {
+    check_publication(&destination, request, manifest, nonce)?.ok_or(FinishError::Reconcile(
+        ReconcileError::Action(Action::Unknown),
+    ))
+}
+
+pub(crate) fn check_publication(
+    destination: &RootedDestination<'_>,
+    request: &Binding<'_>,
+    manifest: &Manifest<'_>,
+    nonce: u128,
+) -> Result<Option<Completion>, FinishError> {
     destination.validate_binding(request)?;
-    let parent = destination.into_parent();
+    let parent = destination.parent().try_clone()?;
     let (lock, destination, entry, bytes) =
         lock_job(&parent, request.final_name, request.job, |file| {
             read_journal(&file)
         })?;
-    let modified = entry.file.metadata()?.modified()?;
-    if !std::time::SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age < RECEIPT_RETENTION)
-    {
+    if !current_journal(&entry.file)? {
         return Err(FinishError::Reconcile(ReconcileError::Action(
             Action::Unknown,
         )));
@@ -173,6 +210,7 @@ pub fn confirm_receipt(
     let digest = *saved.header.manifest.file_digest();
     let binding = saved.header.binding;
     let record = match saved.publication {
+        Publication::Staging => return Ok(None),
         Publication::Receipt => Record::Receipt(saved.header.identity, digest, &binding),
         Publication::Intent if request.direction == Direction::Pull => {
             Record::Intent(saved.header.identity, digest, &binding)
@@ -242,13 +280,13 @@ pub fn confirm_receipt(
     store
         .check_published_files()
         .map_err(FinishError::PublishedUncertain)?;
-    Ok(Completion {
+    Ok(Some(Completion {
         attempt: Attempt {
             job: request.job,
             nonce,
         },
         digest,
-    })
+    }))
 }
 
 fn check_receipt_names(
