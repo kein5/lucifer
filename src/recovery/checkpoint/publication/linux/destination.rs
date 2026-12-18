@@ -1,4 +1,4 @@
-use super::{File, io, stage::destination_name};
+use super::{Binding, File, io, stage::destination_name};
 use crate::linux::{lookup, validate_directory};
 use std::{ffi::CString, os::unix::fs::MetadataExt};
 
@@ -41,6 +41,13 @@ impl<'a> RootedDestination<'a> {
 
     pub fn final_name(&self) -> &'a str {
         self.final_name
+    }
+
+    pub(crate) fn validate_binding(&self, binding: &Binding<'_>) -> io::Result<()> {
+        if binding.parent != self.id || binding.final_name != self.final_name {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
     }
 
     pub fn into_parent(self) -> File {

@@ -3,7 +3,9 @@ mod replay;
 pub use disk::DiskJournal;
 pub use replay::{Publication, ReceiverReplay, replay};
 
-use super::{Attempt, Binding, File, LinuxStore, Manifest, StageIdentity, stage};
+use super::{
+    Attempt, Binding, File, LinuxStore, Manifest, RootedDestination, StageIdentity, stage,
+};
 use crate::recovery::{
     checkpoint::{
         batch::ReceiveError,
@@ -35,10 +37,10 @@ pub enum ReceiveControl {
     Pull { completion: u64 },
 }
 
-/// Supply the authenticated binding, parent and stream after manifest exchange.
+/// Supply the authenticated binding, destination and stream after manifest exchange.
 /// Push waits for STRT before staging. For pull, sync the local start record first.
 pub fn receive_new_over_stdio(
-    parent: File,
+    destination: RootedDestination<'_>,
     request: Binding<'_>,
     canonical: &[u8],
     nonce: u128,
@@ -46,6 +48,9 @@ pub fn receive_new_over_stdio(
     input: &mut impl io::Read,
     output: &mut impl io::Write,
 ) -> Result<(), ReceiveNewError> {
+    destination
+        .validate_binding(&request)
+        .map_err(ReceiveNewError::Start)?;
     let manifest =
         Manifest::parse(canonical, request.expected.as_ref()).map_err(ReceiveNewError::Manifest)?;
     let header = header::encoded_len(&request, canonical.len()).map_err(ReceiveNewError::Create)?;
@@ -67,7 +72,7 @@ pub fn receive_new_over_stdio(
     const RECEIPT: usize = 4 + 32;
     let metadata = header + STAGE_BYTES + checkpoints + INTENT + RECEIPT;
     let receiver = LinuxStore::create(
-        parent,
+        destination.into_parent(),
         &request,
         &manifest,
         nonce,
@@ -149,13 +154,16 @@ mod tests {
         let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&canonical, None).unwrap();
         let source = vec![b'x'; header::MAX_HEADER];
+        let target = RootedDestination::open(&File::open(&dir)?, "final")?;
+        let parent = *target.parent_id();
         let request = Binding {
+            parent: &parent,
             source: &source,
             ..fixture_binding(&manifest)
         };
         let mut output = Vec::new();
         let result = receive_new_over_stdio(
-            File::open(&dir)?,
+            target,
             request,
             &canonical,
             91,
@@ -194,7 +202,7 @@ mod tests {
         let source = RootedSource::plan(&parent, "source", None).unwrap();
         let inbox = dir.join("inbox");
         fs::DirBuilder::new().mode(0o700).create(&inbox)?;
-        let target = super::super::RootedDestination::open(&parent, "inbox/copy")?;
+        let target = RootedDestination::open(&parent, "inbox/copy")?;
         let parent_id = *target.parent_id();
         let final_name = target.final_name();
         let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
@@ -243,20 +251,13 @@ mod tests {
             };
             if let Some(pending) = pull {
                 let outcome = pending
-                    .pull_over_stdio(
-                        request,
-                        attempt,
-                        target.into_parent(),
-                        &canonical,
-                        &mut &peer,
-                        &mut &peer,
-                    )
+                    .pull_over_stdio(request, attempt, target, &canonical, &mut &peer, &mut &peer)
                     .unwrap();
                 outcome.transfer.unwrap();
                 assert!(outcome.pending.has_started());
             } else {
                 receive_new_over_stdio(
-                    target.into_parent(),
+                    target,
                     request,
                     &canonical,
                     attempt.nonce,
@@ -470,7 +471,14 @@ mod tests {
     fn receive_push_requires_current_permission_before_staging() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lucifer-push-start-{}", std::process::id()));
         let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
-        let request = fixture_binding(&Manifest::parse(&canonical, None).unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let root = File::open(&dir)?;
+        let target = || RootedDestination::open(&root, "final");
+        let parent = *target()?.parent_id();
+        let request = Binding {
+            parent: &parent,
+            ..fixture_binding(&Manifest::parse(&canonical, None).unwrap())
+        };
         let start = |nonce, manifest_id| {
             let mut frame = Vec::new();
             let attempt = Attempt {
@@ -485,11 +493,29 @@ mod tests {
             ..request
         };
         let current = start(91, request.manifest_id);
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let push = ReceiveControl::Push {
             start: 1,
             completion: 2,
         };
+        let mut input = current.as_slice();
+        let mut output = Vec::new();
+        let result = receive_new_over_stdio(
+            target()?,
+            Binding {
+                final_name: "other",
+                ..request
+            },
+            &canonical,
+            91,
+            push,
+            &mut input,
+            &mut output,
+        );
+        assert!(
+            matches!(result, Err(ReceiveNewError::Start(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(input, current);
+        assert!(output.is_empty() && fs::read_dir(&dir)?.next().is_none());
         for (case, request, control, input) in [
             ("missing", request, push, Vec::new()),
             ("stale", request, push, start(90, request.manifest_id)),
@@ -522,7 +548,7 @@ mod tests {
         ] {
             let mut output = Vec::new();
             let result = receive_new_over_stdio(
-                File::open(&dir)?,
+                target()?,
                 request,
                 &canonical,
                 91,

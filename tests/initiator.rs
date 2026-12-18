@@ -485,7 +485,8 @@ fn interrupted_push_requires_a_query_before_another_start() {
 #[test]
 fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     use lucifer_xfer::recovery::{
-        checkpoint::publication::linux::receiver::ReceiveNewError, reconcile::Direction,
+        checkpoint::publication::linux::{RootedDestination, receiver::ReceiveNewError},
+        reconcile::Direction,
     };
     let path = std::env::temp_dir().join(format!("xfer-pull-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -493,6 +494,12 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     let open = || PendingJob::open(&dir, b"pull\0server:source\0result");
     let attempt = open().unwrap().new_attempt().unwrap();
     let (push, canonical) = plan(attempt.job);
+    let target = || RootedDestination::open(&dir, "result").unwrap();
+    let parent = *target().parent_id();
+    let push = lucifer_xfer::recovery::reconcile::Binding {
+        parent: &parent,
+        ..push
+    };
     let mut output = Vec::new();
     let mut unrelated = attempt;
     unrelated.job ^= 1;
@@ -502,11 +509,18 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     };
     let mut wrong_job = binding;
     wrong_job.job ^= 1;
-    for (request, id) in [(push, attempt), (binding, unrelated), (wrong_job, attempt)] {
+    let mut wrong_parent = binding;
+    wrong_parent.parent = &[0; 16];
+    for (request, id) in [
+        (push, attempt),
+        (binding, unrelated),
+        (wrong_job, attempt),
+        (wrong_parent, attempt),
+    ] {
         let result = open().unwrap().pull_over_stdio(
             request,
             id,
-            dir.try_clone().unwrap(),
+            target(),
             &canonical,
             &mut std::io::empty(),
             &mut output,
@@ -515,6 +529,7 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
         assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         drop(result);
     }
+    assert!(open().unwrap().plan().unwrap().is_none());
     let pending = open().unwrap();
     let index = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
     let displaced = path.join("displaced");
@@ -522,7 +537,7 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     let result = pending.pull_over_stdio(
         binding,
         attempt,
-        dir.try_clone().unwrap(),
+        target(),
         &canonical,
         &mut std::io::empty(),
         &mut output,
@@ -542,7 +557,7 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
         .pull_over_stdio(
             binding,
             attempt,
-            dir.try_clone().unwrap(),
+            target(),
             &canonical,
             &mut std::io::empty(),
             &mut output,
@@ -563,7 +578,7 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
     let result = retry.pull_over_stdio(
         binding,
         next,
-        dir.try_clone().unwrap(),
+        target(),
         &canonical,
         &mut std::io::empty(),
         &mut output,
