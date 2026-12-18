@@ -247,17 +247,7 @@ impl<J: Journal> LinuxStore<J> {
             }
         }
         let partial = stage::partial_name(journal.stage_name())?;
-        let stage = reopen_private(&parent, &destination, libc::O_RDONLY)?;
-        let mut store = Self {
-            parent,
-            stage,
-            partial,
-            destination,
-            journal,
-            entry,
-            lock,
-        };
-        store.check_published_files()?;
+        let mut store = Self::open_published(parent, partial, destination, journal, entry, lock)?;
         let published = StageIdentity::from(&store.stage.metadata()?);
         let recorded = store.journal.stage_identity()?;
         let saved = store.journal.binding();
@@ -347,6 +337,30 @@ impl<J: Journal> LinuxStore<J> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.check_locked_journal()
+    }
+}
+
+impl<J> LinuxStore<J> {
+    fn open_published(
+        parent: File,
+        partial: CString,
+        destination: CString,
+        journal: J,
+        entry: JournalEntry,
+        lock: namespace::DestinationLock,
+    ) -> io::Result<Self> {
+        let stage = reopen_private(&parent, &destination, libc::O_RDONLY)?;
+        let store = Self {
+            parent,
+            stage,
+            partial,
+            destination,
+            journal,
+            entry,
+            lock,
+        };
+        store.check_published_files()?;
+        Ok(store)
     }
 
     fn check_published_files(&self) -> io::Result<()> {
