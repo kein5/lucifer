@@ -450,6 +450,23 @@ mod tests {
         os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     };
 
+    pub(super) struct LocalDir(pub(super) std::path::PathBuf);
+
+    impl LocalDir {
+        pub(super) fn create(label: &str) -> io::Result<Self> {
+            let path =
+                std::path::PathBuf::from(format!("./lucifer-{label}-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for LocalDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Log {
         replace_on_intent: Option<std::path::PathBuf>,

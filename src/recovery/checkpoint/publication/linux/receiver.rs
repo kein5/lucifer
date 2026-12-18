@@ -142,7 +142,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Log, create_fixture, fixture_binding};
+    use super::super::tests::{LocalDir, Log, create_fixture, fixture_binding};
     use super::*;
     use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
@@ -195,11 +195,10 @@ mod tests {
         use crate::sender::linux::rooted::RootedSource;
         use std::os::unix::net::UnixStream;
 
-        let dir =
-            std::path::Path::new(".").join(format!("lucifer-disk-stdio-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let local = LocalDir::create("disk-stdio")?;
+        let dir = &local.0;
         fs::write(dir.join("source"), b"payload")?;
-        let parent = File::open(&dir)?;
+        let parent = File::open(dir)?;
         let source = RootedSource::plan(&parent, "source", None).unwrap();
         let inbox = dir.join("inbox");
         fs::DirBuilder::new().mode(0o700).create(&inbox)?;
@@ -280,7 +279,6 @@ mod tests {
         let identity = StageIdentity::from(&destination.metadata()?);
         let bytes = fs::read(inbox.join(format!(".lucifer/job-{:032x}", request.job)))?;
         let published = fs::read(&destination)?;
-        fs::remove_dir_all(dir)?;
         assert_eq!(published, b"payload");
         let saved = decode(&bytes)?;
         assert!(saved.binding == request && saved.identity == identity);

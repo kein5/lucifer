@@ -116,9 +116,9 @@ mod tests {
     fn local_pull_keeps_native_parent_bytes_and_a_utf8_leaf() -> io::Result<()> {
         use std::ffi::OsStr;
 
-        let dir = PathBuf::from(format!("./lucifer-local-{}", std::process::id()));
+        let local = super::super::tests::LocalDir::create("local")?;
+        let dir = &local.0;
         let parent = dir.join(OsStr::from_bytes(b"inbox-\xff"));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
         fs::DirBuilder::new().mode(0o700).create(&parent)?;
         let path = parent.join("ファイル");
         let target = RootedDestination::open_local(&path)?;
@@ -134,7 +134,7 @@ mod tests {
         );
         symlink(parent.file_name().unwrap(), dir.join("link"))?;
         assert!(RootedDestination::open_local(&dir.join("link/file")).is_err());
-        fs::remove_dir_all(dir)
+        Ok(())
     }
 
     #[test]
