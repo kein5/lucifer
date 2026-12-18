@@ -6,6 +6,7 @@
 //! completion, the sender must query the receiver.
 
 use super::{Digest, SourceConfirmation, batch::Attempt};
+#[cfg(any(target_os = "linux", test))]
 use crate::manifest::Manifest;
 use std::io::{self, Read, Write};
 
@@ -104,6 +105,7 @@ pub enum QueryResult {
     Staging,
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn write_staging(
     output: &mut impl Write,
     attempt: Attempt,
@@ -113,6 +115,7 @@ pub(crate) fn write_staging(
     send(output, attempt, number, b"STAG", manifest.id())
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn read_result(
     input: &mut impl Read,
     attempt: Attempt,
