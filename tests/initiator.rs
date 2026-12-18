@@ -606,7 +606,7 @@ fn started_cli_request_cannot_report_unpublished() {
             .unwrap()
             .job()
     };
-    let run = |args: [&str; 3]| {
+    let run = |args: [&str; 3], expected: &str| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
             .args(args)
             .env("HOME", &home)
@@ -619,19 +619,31 @@ fn started_cli_request_cannot_report_unpublished() {
             .unwrap();
         assert_eq!(output.status.code(), Some(4));
         assert!(output.stdout.is_empty());
-        assert!(output.stderr.starts_with(b"xfer: unknown:"));
+        assert_eq!(
+            output.stderr,
+            format!("xfer: unknown: {expected}\n").as_bytes()
+        );
     };
     start(Direction::Pull, "result", "capture", "source");
-    run(["pull", "capture:source", "result"]);
+    run(
+        ["pull", "capture:source", "result"],
+        "prior pull requires a local result query",
+    );
     let capture = home.join("request");
     assert!(!capture.exists());
 
     start(Direction::Push, "source", "incompatible", "result");
-    run(["push", "source", "incompatible:result"]);
+    run(
+        ["push", "source", "incompatible:result"],
+        "push result query failed",
+    );
 
     let job = start(Direction::Push, "source", "capture", "result");
     let query = || {
-        run(["push", "source", "capture:result"]);
+        run(
+            ["push", "source", "capture:result"],
+            "agent does not support result queries",
+        );
         let bytes = fs::read(&capture).unwrap();
         fs::remove_file(&capture).unwrap();
         let request = bytes
