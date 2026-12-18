@@ -62,6 +62,15 @@ same mount as the account directory. Anyone with access to that SSH
 account acts as the same initiator. Use a separate account for each
 trust boundary. The bundled CLI still requests only `0x01`.
 
+For a new push, the initiator appends a 32-byte BLAKE3 digest to the
+32-byte source ID in `SRCE`. Both peers use derive-key context
+`lucifer xfer push principals v1`. The input starts with the job ID and
+attempt nonce as big-endian 128-bit integers. Each principal ID follows
+its big-endian 64-bit byte length, initiator first. The agent checks the
+digest against its own configuration before it sends `PRNT`. A mismatch
+or an older, shorter `SRCE` stops the push before the manifest. SSH and
+the account policy still determine access.
+
 If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
 A started `pull` needs a local check and skips SSH. In both cases, the CLI

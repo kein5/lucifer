@@ -1,9 +1,19 @@
 //! After accepting a new push on authenticated SSH, finish request 1 before manifest 2.
-//! SRCE carries a BLAKE3 identifier for the local source. PRNT returns the authorized
-//! parent identity. Neither frame grants permission to start.
+//! SRCE carries 64 bytes: a BLAKE3 identifier for the local source, then a BLAKE3
+//! derive-key digest (context `lucifer xfer push principals v1`) of the BE u128 job
+//! and nonce followed by each principal as a BE u64 length and its bytes, initiator first.
+//! The agent answers PRNT with the authorized parent identity only when that digest
+//! matches its own principals. Neither frame grants permission to start.
 
 use crate::recovery::checkpoint::{batch::Attempt, publication::linux::RootedDestination};
 use std::io::{self, Read, Write};
+
+/// Both authenticated principals of one push, as each side resolved them.
+#[derive(Clone, Copy)]
+pub struct Principals<'a> {
+    pub initiator: &'a [u8],
+    pub agent: &'a [u8],
+}
 
 pub struct PushBinding {
     pub source: [u8; 32],
@@ -13,6 +23,7 @@ pub struct PushBinding {
 /// Supply the validated canonical local path. Use both returned fields in the saved plan.
 pub fn initiate(
     attempt: Attempt,
+    principals: Principals<'_>,
     source: &[u8],
     input: &mut impl Read,
     output: &mut impl Write,
@@ -21,21 +32,40 @@ pub fn initiate(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let source = blake3::derive_key("lucifer xfer push source v1", source);
-    send(output, attempt, b"SRCE", &source)?;
+    let frame = [source, principals.digest(attempt)];
+    send(output, attempt, b"SRCE", frame.as_flattened())?;
     let parent = receive(input, attempt, b"PRNT")?;
     Ok(PushBinding { source, parent })
 }
 
 /// Keep the same destination for publication. The returned source is opaque to the agent.
+/// A source bound to other principals fails with `InvalidData` before PRNT.
 pub fn accept(
     attempt: Attempt,
+    principals: Principals<'_>,
     destination: &RootedDestination<'_>,
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> io::Result<[u8; 32]> {
-    let source = receive(input, attempt, b"SRCE")?;
+    let frame: [u8; 64] = receive(input, attempt, b"SRCE")?;
+    let (source, digest) = frame.split_first_chunk().unwrap();
+    if digest != principals.digest(attempt) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     send(output, attempt, b"PRNT", destination.parent_id())?;
-    Ok(source)
+    Ok(*source)
+}
+
+impl Principals<'_> {
+    fn digest(&self, attempt: Attempt) -> [u8; 32] {
+        let mut material = attempt.job.to_be_bytes().to_vec();
+        material.extend(attempt.nonce.to_be_bytes());
+        for principal in [self.initiator, self.agent] {
+            material.extend((principal.len() as u64).to_be_bytes());
+            material.extend(principal);
+        }
+        blake3::derive_key("lucifer xfer push principals v1", &material)
+    }
 }
 
 fn header(attempt: Attempt, tag: &[u8; 4], size: usize) -> [u8; 48] {
@@ -88,10 +118,20 @@ mod tests {
         reply.extend(1u64.to_be_bytes());
         reply.extend(b"PRNT");
         reply.extend([0; 16]);
+        let principals = Principals {
+            initiator: b"client",
+            agent: b"server",
+        };
         let mut output = Vec::new();
-        let result = initiate(attempt, b"/client/source", &mut &reply[..], &mut output);
+        let result = initiate(
+            attempt,
+            principals,
+            b"/client/source",
+            &mut &reply[..],
+            &mut output,
+        );
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
-        assert_eq!(output.len(), 80);
+        assert_eq!(output.len(), 112);
         assert_eq!(&output[44..48], b"SRCE");
         assert!(!output.windows(14).any(|w| w == b"/client/source"));
     }

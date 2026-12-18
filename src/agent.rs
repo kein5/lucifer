@@ -1,6 +1,6 @@
 use crate::linux::{lookup, reopen_private, validate_directory};
 use crate::manifest::{Digest, Manifest, wire};
-use crate::push_binding;
+use crate::push_binding::{self, Principals};
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
@@ -65,7 +65,8 @@ pub enum PushError {
 
 impl AuthenticatedPush<'_> {
     /// Use the authorized destination and attempt for a new push after resolving any prior job.
-    /// This answers the initiator's source with the destination parent before manifest 2.
+    /// This answers the initiator's source with the destination parent before manifest 2
+    /// only when the source is bound to these principals.
     pub fn receive_over_stdio(
         self,
         destination: RootedDestination<'_>,
@@ -73,7 +74,11 @@ impl AuthenticatedPush<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<(), PushError> {
-        let source = push_binding::accept(attempt, &destination, input, output)
+        let principals = Principals {
+            initiator: self.initiator,
+            agent: self.agent,
+        };
+        let source = push_binding::accept(attempt, principals, &destination, input, output)
             .map_err(PushError::Binding)?;
         let canonical =
             wire::read(input, attempt, 2, self.expected.as_ref()).map_err(PushError::Manifest)?;
