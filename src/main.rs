@@ -4,7 +4,7 @@ mod control;
 use lucifer_xfer::recovery::checkpoint::publication::is_staging_name;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
-    initiator::{PendingJob, open_index_directory},
+    initiator::{PendingJob, open_index_directory, valid_local_path},
     recovery::{checkpoint::batch::Attempt, reconcile::Direction},
 };
 use std::{env, ffi::OsStr, io::Write, process::ExitCode};
@@ -35,6 +35,9 @@ fn main() -> ExitCode {
                     } else {
                         (Direction::Pull, &destination)
                     };
+                    if !valid_local_path(direction, path.as_ref()) {
+                        return usage();
+                    }
                     let pending = match open_copy(direction, path.as_ref(), alias, name) {
                         Ok(job) => job,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -57,6 +60,10 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    usage()
+}
+
+fn usage() -> ExitCode {
     diagnostic(
         2,
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL",
@@ -74,13 +81,6 @@ fn drive_path(bytes: &[u8]) -> bool {
 
 fn local(value: &OsStr) -> bool {
     let bytes = value.as_encoded_bytes();
-    #[cfg(target_os = "linux")]
-    if matches!(
-        bytes.rsplit(|&b| b == b'/').next(),
-        Some(b"" | b"." | b"..")
-    ) {
-        return false;
-    }
     !bytes.is_empty()
         && !bytes.starts_with(b"-")
         && (!bytes.contains(&b':') || bytes.starts_with(b"./") || drive_path(bytes))
