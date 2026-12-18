@@ -1,8 +1,12 @@
 use super::{Binding, File, io, stage::destination_name};
 use crate::linux::{lookup, validate_directory};
-use std::{ffi::CString, os::unix::fs::MetadataExt};
+use std::{
+    ffi::CString,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::Path,
+};
 
-/// The private parent of a root-relative final name, held through commit.
+/// The private parent of a final name, held through commit.
 pub struct RootedDestination<'a> {
     parent: File,
     id: [u8; 16],
@@ -17,6 +21,33 @@ impl<'a> RootedDestination<'a> {
             destination_name(part)?;
         }
         let (directory, final_name) = name.rsplit_once('/').unwrap_or((".", name));
+        Self::resolve(root, directory.as_bytes(), final_name)
+    }
+
+    /// Resolve a local pull beneath the working directory or filesystem root.
+    /// Mount crossings are forbidden. Only the final name must be UTF-8.
+    pub fn open_local(path: &'a Path) -> io::Result<Self> {
+        use crate::recovery::checkpoint::publication::is_staging_name;
+
+        let bytes = path.as_os_str().as_bytes();
+        let (anchor, relative) = match bytes.strip_prefix(b"/") {
+            Some(rest) => ("/", rest),
+            None => (".", bytes),
+        };
+        let mut parts = relative.rsplitn(2, |&b| b == b'/');
+        let final_name =
+            std::str::from_utf8(parts.next().unwrap()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        destination_name(final_name)?;
+        let directory = parts.next().unwrap_or(b".");
+        for part in directory.split(|&b| b == b'/') {
+            if matches!(part, b"" | b"..") || is_staging_name(&String::from_utf8_lossy(part)) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        Self::resolve(&File::open(anchor)?, directory, final_name)
+    }
+
+    fn resolve(root: &File, directory: &[u8], final_name: &'a str) -> io::Result<Self> {
         let parent = lookup(
             root,
             &CString::new(directory)?,
@@ -79,6 +110,48 @@ mod tests {
 
     fn id(meta: &fs::Metadata) -> Vec<u8> {
         [meta.dev().to_be_bytes(), meta.ino().to_be_bytes()].concat()
+    }
+
+    #[test]
+    fn local_pull_keeps_native_parent_bytes_and_a_utf8_leaf() -> io::Result<()> {
+        use std::ffi::OsStr;
+
+        let dir = PathBuf::from(format!("./lucifer-local-{}", std::process::id()));
+        let parent = dir.join(OsStr::from_bytes(b"inbox-\xff"));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::DirBuilder::new().mode(0o700).create(&parent)?;
+        let path = parent.join("ファイル");
+        let target = RootedDestination::open_local(&path)?;
+        assert_eq!(target.parent_id()[..], id(&fs::metadata(&parent)?));
+        assert_eq!(target.final_name(), "ファイル");
+        assert!(RootedDestination::open_local(&dir.join(OsStr::from_bytes(b"bad-\xff"))).is_err());
+        let reserved = dir.join(OsStr::from_bytes(b".lucifer-partial-\xff/file"));
+        assert_eq!(
+            RootedDestination::open_local(&reserved)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        symlink(parent.file_name().unwrap(), dir.join("link"))?;
+        assert!(RootedDestination::open_local(&dir.join("link/file")).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn local_pull_rejects_traversal_internal_names_and_directory_operands() {
+        for name in [
+            "file/",
+            "file/.",
+            "file/..",
+            "a/../file",
+            ".lucifer/file",
+            "/.lucifer-partial-x",
+        ] {
+            let error = RootedDestination::open_local(name.as_ref())
+                .err()
+                .map(|e| e.kind());
+            assert_eq!(error, Some(io::ErrorKind::InvalidInput), "{name}");
+        }
     }
 
     #[test]
