@@ -150,7 +150,13 @@ pub fn confirm_receipt(
         }
     };
     let partial = stage::partial_name(saved.header.name)?;
-    check_receipt_names(&parent, &partial, &destination, saved.header.identity)?;
+    check_receipt_names(
+        &parent,
+        &partial,
+        &destination,
+        saved.header.identity,
+        saved.publication,
+    )?;
     let mut store =
         LinuxStore::open_published(parent, partial, destination, saved.header, entry, lock)?;
     let published = StageIdentity::from(&store.stage.metadata()?);
@@ -172,6 +178,13 @@ pub fn confirm_receipt(
             store
                 .check_published_files()
                 .map_err(FinishError::PublishedUncertain)?;
+            if saved.valid_end < bytes.len() {
+                let journal = &store.entry.file;
+                journal
+                    .set_len(saved.valid_end as u64)
+                    .and_then(|()| journal.sync_all())
+                    .map_err(FinishError::PublishedUncertain)?;
+            }
             let mut hash = blake3::Hasher::new();
             let checksum = hash
                 .update(&bytes[..saved.valid_end])
@@ -209,7 +222,16 @@ fn check_receipt_names(
     partial: &std::ffi::CStr,
     destination: &std::ffi::CStr,
     identity: StageIdentity,
+    publication: Publication,
 ) -> Result<(), FinishError> {
+    let named = super::lookup(parent, destination, libc::O_PATH | libc::O_NOFOLLOW);
+    if publication == Publication::Intent
+        && matches!(&named, Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(FinishError::Reconcile(ReconcileError::Action(
+            Action::Unknown,
+        )));
+    }
     let conflict = FinishError::Reconcile(ReconcileError::Action(Action::Conflict));
     if let Err(e) = super::require_absent(parent, partial) {
         return Err(if e.kind() == io::ErrorKind::AlreadyExists {
@@ -218,7 +240,7 @@ fn check_receipt_names(
             e.into()
         });
     }
-    let named = match super::lookup(parent, destination, libc::O_PATH | libc::O_NOFOLLOW) {
+    let named = match named {
         Ok(file) => file.metadata()?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(FinishError::Reconcile(ReconcileError::Action(
@@ -486,7 +508,7 @@ mod tests {
         let partial = dir.join("inbox").join(decode(bytes)?.name);
         fs::write(&partial, b"stage")?;
         conflict(&plan.binding);
-        fs::remove_file(partial)?;
+        fs::remove_file(&partial)?;
         fs::write(&destination, b"payloae")?;
         assert!(matches!(
             query(&plan.binding),
@@ -532,6 +554,13 @@ mod tests {
                 assert_eq!(fs::read(&journal)?, torn);
                 continue;
             }
+            fs::rename(&destination, &partial)?;
+            assert!(matches!(
+                query(&plan.binding),
+                Err(Reconcile(ReconcileError::Action(Action::Unknown)))
+            ));
+            assert_eq!(fs::read(&journal)?, torn);
+            fs::rename(&partial, &destination)?;
             fs::write(&destination, b"payloae")?;
             assert!(matches!(
                 query(&plan.binding),
