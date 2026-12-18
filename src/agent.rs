@@ -161,3 +161,6 @@ mod tests {
         fs::remove_dir_all(dir)
     }
 }
+
+mod account;
+pub use account::open_account_directory;
