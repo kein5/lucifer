@@ -1,72 +1,87 @@
 # Linux receiver transfer model
 
-Decision set 410, question 3 covers one bound job in the current receiver.
-The model starts after authentication and manifest exchange. It uses the
-checkpoint rules in P-02, recovery in P-03 and the commit
-table in [the design](design.md). Fast mode from decision set 404 has no
-implementation and is outside this model.
+This model covers one authenticated job after the sender and receiver
+exchange the manifest. It follows the [transfer design](design.md) for
+checkpoints, recovery and publication. A disconnect ends the current
+attempt. The job keeps its identity, destination and manifest across
+attempts. Each new attempt uses a fresh nonce.
+
+The model covers interruptions between receiver operations. It excludes
+power loss, failures inside a system call and the proposed fast mode.
+
+## Reference model
+
+For a file of `size` bytes, let `C = 4,194,304` bytes and
+`N = ceil(size / C)`. The valid indices form the set `I = {i | 0 <= i < N}`.
+Chunk `i` covers the half-open byte range
+`[i * C, min((i + 1) * C, size))`. An empty file has no chunks.
+
+| Variable | Meaning | Initial value |
+| --- | --- | --- |
+| D | Indices recorded by the last correction and subsequent checkpoints | Empty set |
+| B | Indices in D whose staged ranges are short or fail their digest check | Empty set |
+| G | Journal generation | 0 |
+
+B describes damage to the staged bytes. The receiver discovers it by
+rereading the file. While stopped, D contains candidates for reuse.
+After a successful correction, the missing set is exactly `I minus D`.
+For example, if D contains 0 and 2 and chunk 0 is damaged, recovery keeps
+2 and requests 0 and 1. It requests 1 even if an unrecorded write left
+the correct bytes there.
 
 ## States and transitions
 
-Split the source into consecutive 4 MiB slices. The last slice can be
-short. An empty source has no slices. D is the set of recorded indices,
-B the subset whose staged bytes we damaged. Generation starts at zero.
-
 | State | Event | Result |
 | --- | --- | --- |
-| New | Start with the final name absent | The receiver locks the destination, creates a private stage and journal, and enters receiving with D empty. |
-| Receiving | Request a missing slice and deliver its exact bytes | The write is pending. D and generation stay unchanged. |
-| Pending | Finish the batch | Sync data, append and sync the checkpoint, then acknowledge. Add the index to D, advance generation once and return to receiving. |
-| Receiving or pending | Disconnect by dropping the batch and coordinator | The job stops. Only D counts, even if an unrecorded write matches the source. |
-| Stopped | Damage a recorded slice | Add its index to B. The journal still records D. |
-| Stopped | Resume the same job with a fresh nonce | Reread D. Sync a correction for D minus B, advance generation once even for an empty set, and enter receiving. Request exactly the complement of the corrected set. |
-| Receiving with every slice recorded | Commit with current source confirmation | The receiver checks size and whole-file digest, syncs intent, renames without replacement, syncs the parent and saves a synced receipt. |
-| Published | Lose the reply and query the receipt | Verify identity and digest and report completion. The final inode stays the same. |
+| New | Start with the final name absent | Lock the destination, create a private stage and journal, and enter receiving. |
+| Receiving | Receive a requested missing chunk of the correct length and digest | Write at its assigned offset. The write is pending. D and G stay unchanged. |
+| Pending | Finish a batch of distinct pending chunks | Sync the data, append and sync the checkpoint, add the batch to D and increment G once. Acknowledge the batch and return to receiving. |
+| Receiving or pending | Disconnect | Enter stopped. Drop pending assignments. Unrecorded writes change neither D nor G. |
+| Stopped | A recorded chunk becomes damaged | Add its index to B. Leave D and G unchanged. |
+| Stopped | Resume the same job under lock with a fresh nonce | Recheck identities and reread every range in D. Sync a correction replacing D with D minus B. Clear B and increment G once, even for an empty correction. Recheck the locked files and destination absence before returning to receiving. |
+| Receiving with D equal to I | Commit with current source confirmation | The receiver checks the exact size, whole-file digest and any independent expected digest. It syncs intent, renames without replacement, syncs the parent directory and syncs a receipt. The job is published. |
+| Published | Query after a lost reply | Check the bound, unexpired receipt and the final file's identity and digest. Report completion without another rename. |
 
 ## Rejected transitions
 
 | Attempt | Required result |
 | --- | --- |
-| Start over an existing destination | Reject before creating a stage. |
-| Request a recorded index or use an old attempt | Reject the duplicate or stale request. |
-| Commit with missing slices and valid confirmation | Report incomplete. Keep receiving. |
-| Commit without confirmation or with a stale attempt | Report unconfirmed. Keep receiving. |
-| Damage a byte after the last checkpoint and commit | Fail readback before intent. Drop the inactive attempt and revalidate on restart. |
-| Another file appears just before commit | Report conflict at rename. Preserve the other file, stage and intent. |
-| Resume a receipt as staging | Reject the attempt. Leave the published file intact. |
+| Start over an existing destination | Enter conflict before creating a stage or job journal. |
+| Request an out-of-range, recorded, pending or outstanding index, or use a stale attempt | Reject the request without assigning work. |
+| Commit with missing chunks and valid confirmation | Report incomplete and keep receiving. |
+| Commit without confirmation for the current job, nonce and manifest | Report unconfirmed and keep receiving. |
+| Commit after a recorded chunk changes following the last checkpoint | Fail readback before intent. Stop the attempt. Keep D and G unchanged and revalidate the damaged range on restart. |
+| Another file appears just before rename | Enter conflict. Preserve the other file, the original stage and the synced intent. Do not write a receipt. |
+| Resume a published job as staging | Reject the attempt. Leave the published file intact. |
 
-The design allows rechecking a matching stage after durable intent.
+Conflict ends the modeled job. The design allows rechecking a matching
+stage after durable intent when the final name is absent.
 [DiskJournal::reopen](../src/recovery/checkpoint/publication/linux/receiver/disk.rs)
-accepts staging only. [Linux result queries](../src/recovery/checkpoint/publication/linux/receiver.rs)
-return unknown for push intent and can finish a pull after rename.
-This model stops at a rename conflict. It assumes no automatic intent retry.
+accepts only staging records. With intent but no receipt,
+[Linux result queries](../src/recovery/checkpoint/publication/linux/receiver.rs)
+report an unknown outcome for a push. For a pull they can finish syncing
+after rename. The model assumes no automatic retry of a failed rename.
 
 ## Invariants
 
 | Rule | Observable consequence |
 | --- | --- |
 | Preserve existing destinations | Neither start nor commit replaces another file. Its inode and bytes survive. |
-| Keep partial work private | Until rename, every interruption leaves the final name absent unless another owner created it. |
-| Resume only verified ranges | Skip exactly the recorded slices that still match at their original offsets. Keep later good slices across holes. Never infer progress from file length. |
-| Only the receiver publishes | A sender reply or confirmation alone cannot create the final name. Only receiver commit after complete verification can move the stage there. |
-| Keep durable progress consistent | The replayed generation and indices agree with checkpoints and corrections. A pending write earns no acknowledgment. |
-| Preserve completed results | The final bytes equal the source. The receipt refers to the renamed stage and a retry cannot publish again. |
+| Keep partial work private | Before rename, the stage retains its inode and the final name stays absent unless another owner creates it. |
+| Resume only verified ranges | Skip exactly the recorded chunks that still match at their original offsets. Keep good chunks beyond holes. Count every byte actually reread, including bytes from short or damaged ranges. File length alone proves no progress. |
+| Only the receiver publishes | Sender confirmation alone cannot create the final name. Only receiver commit after complete verification can move the stage there. |
+| Keep durable progress consistent | Replaying a complete journal consumes all its bytes and yields G and exactly D, without duplicates. An unsynced checkpoint or correction authorizes no progress. |
+| Bind acknowledgments to writes | Each acknowledgment identifies the synced generation and the original attempt, request numbers and chunk indices in completion order. Pending writes earn no acknowledgment. |
+| Preserve completed results | The final inode matches the original stage, the stage name is gone and the final bytes equal the source. A receipt query cannot publish again. |
 
-The test drives the [batch API](../src/recovery/checkpoint/batch.rs) and
-[receiver commit](../src/recovery/checkpoint/publication.rs) on disk. It
-models process interruption at API boundaries. It does not simulate power
-loss, SSH scheduling, concurrent writers or crashes inside a syscall.
+## Why the model stays in this document
 
-## Run the property
+In decision set 410, the proptest state machine caught 11 of 12 injected
+faults. The existing tests caught all 12. Decision set 411 retained this
+specification and dropped the executable model and its 13 development
+dependencies because the trial found no additional faults.
 
-On Linux, `cargo test --locked --test transfer_state` runs four fixed traces
-and 24 generated cases. For a longer run, use
-`nice -n 10 env PROPTEST_CASES=512 cargo test --release --locked --test transfer_state`.
-Set `PROPTEST_RNG_SEED=410` to repeat the trial's random choices.
-
-Each case chooses an occupied or free destination and 1 to 12 steps.
-A fault drops a pending write, damages a stopped job's recorded slice or
-damages a complete stage before readback. After the choices run out, the
-test resumes any stopped job, fills all holes and attempts publication
-with or without a competing file. The generator covers 0 through 4095 bytes,
-4 MiB and its two neighbors, and 8 MiB plus one byte.
+The planned Kani trial will cover three to five pure functions. The
+[chunk layout](../src/layout.rs) and the offset calculation in
+[recovery](../src/recovery.rs) are candidates. The range formula above
+defines the expected count, bounds and final chunk length.
