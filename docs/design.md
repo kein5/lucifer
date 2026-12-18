@@ -4,6 +4,8 @@
 behavior. The repository currently contains a development scaffold. Section 8
 records the decisions that supersede the XFER proposal and Phase 0 hold.
 
+See the [Windows 0.2.0 design](windows-020.md) and [fast mode proposal](fast-mode.md) for follow-up work.
+
 The [single-file API inventory at `7012ba4`](multifile.md) lists the
 per-file limits relevant to batch transfers.
 
