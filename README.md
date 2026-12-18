@@ -102,12 +102,15 @@ If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
 The CLI reports an unknown outcome and exits with code `4`, even if SSH fails.
 
-A started `pull` checks the local receipt without contacting the agent.
+A started `pull` checks the local journal without contacting the agent.
 The configured IDs and destination must match the saved plan. The CLI
 checks the final file's identity and rereads it to verify its digest.
+If the rename succeeded but the receipt is missing or incomplete, the CLI
+requires a valid publication intent and no remaining staging file. After
+verification, it syncs the parent directory and finishes the receipt.
 On success it prints the original job ID and digest and exits with code `0`.
-The receipt expires seven days after the journal's last modification.
-A missing, expired or future-dated receipt leaves the outcome unknown.
+A missing or future-dated journal leaves the outcome unknown, as does a
+journal last modified seven or more days ago.
 If the check fails, the CLI exits with code `4` and leaves the files in
 place. Removing a conflicting destination does not restart the transfer.
 
