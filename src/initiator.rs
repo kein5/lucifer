@@ -713,6 +713,9 @@ pub struct StartedPush<'a> {
 }
 
 impl StartedPush<'_> {
+    pub fn attempt(&self) -> Attempt {
+        self.attempt
+    }
     /// Supply fresh SSH streams. Request 1 negotiates push (0x05) with a result
     /// query, then SRCE repeats the saved source and PRNT must return the saved
     /// parent. Manifest 2 resends the saved manifest and result 3 answers.

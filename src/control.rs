@@ -18,6 +18,7 @@ use crate::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
 use crate::sender::linux::rooted::StdioError;
 use std::io::{self, ErrorKind, Read, Write};
 
+pub mod progress;
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
@@ -193,18 +194,27 @@ pub fn serve(input: impl Read, output: impl Write) -> Result<(), AgentError> {
 
 pub(crate) fn serve_from(
     mut input: impl Read,
-    mut output: impl Write,
+    output: impl Write,
     account: impl FnOnce() -> io::Result<std::fs::File>,
 ) -> Result<(), AgentError> {
     let hello = read_frame(&mut input)?;
-    let feature = match hello.as_slice() {
+    serve_hello(input, output, account, &hello)
+}
+
+fn serve_hello(
+    mut input: impl Read,
+    mut output: impl Write,
+    account: impl FnOnce() -> io::Result<std::fs::File>,
+    hello: &[u8],
+) -> Result<(), AgentError> {
+    let feature = match hello {
         h if h == IMPORT => IMPORT,
         h if h == PULL_HELLO => PULL_HELLO,
         h if h == PUSH_HELLO => PUSH_HELLO,
         _ => HELLO,
     };
     write_frame(&mut output, feature)?;
-    check_hello(&hello, feature)?;
+    check_hello(hello, feature)?;
     if feature == IMPORT {
         use crate::agent::{Access, setup};
         let config = setup::inspect(&account()?)?;
@@ -220,6 +230,16 @@ pub(crate) fn serve_from(
     }
     let request = read_frame(&mut input)?;
     let request = CopyRequest::decode(&request).ok_or_else(|| invalid("malformed request"))?;
+    serve_request(input, output, account, feature, request)
+}
+
+fn serve_request(
+    mut input: impl Read,
+    mut output: impl Write,
+    account: impl FnOnce() -> io::Result<std::fs::File>,
+    feature: &[u8; 6],
+    request: CopyRequest<'_>,
+) -> Result<(), AgentError> {
     let direction = match (feature, request.operation) {
         (PULL_HELLO, Operation::Pull) => Direction::Pull,
         (PUSH_HELLO, Operation::Push | Operation::QueryPush) => Direction::Push,
@@ -421,6 +441,35 @@ mod tests {
         };
         write_frame(&mut input, &request.encode()).unwrap();
         input
+    }
+
+    #[test]
+    fn setup_exports_only_valid_configuration_and_diagnostics_bind_the_attempt() -> io::Result<()> {
+        let dir = private_dir_in_cwd("import")?;
+        let account = private_root(&dir, b"data")?;
+        let mut input = Vec::new();
+        write_frame(&mut input, IMPORT)?;
+        let mut output = Vec::new();
+        assert!(serve_from(input.as_slice(), &mut output, || account.try_clone()).is_err());
+        assert_eq!(output, input);
+        crate::linux::create_private(&account, c"principals")?
+            .write_all(&[[1; 16], [2; 16]].concat())?;
+        output.clear();
+        serve_from(input.as_slice(), &mut output, || account.try_clone()).unwrap();
+        let config = fetch(&mut output.as_slice(), &mut io::sink())?;
+        assert_eq!(config.access, crate::agent::Access::Read);
+        assert_eq!(config.ids.agent, [2; 16]);
+        for (status, message) in REFUSALS {
+            let e = pull_from(PULL_HELLO, &reply(ATTEMPT, status)).unwrap_err();
+            assert_eq!(refusal(&e), Some(message));
+            let stale = Attempt {
+                nonce: 99,
+                ..ATTEMPT
+            };
+            let e = pull_from(PULL_HELLO, &reply(stale, status)).unwrap_err();
+            assert_eq!(refusal(&e), None);
+        }
+        Ok(())
     }
 
     fn pull_from(hello: &[u8], status: &[u8]) -> io::Result<Vec<u8>> {

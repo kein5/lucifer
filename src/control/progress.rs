@@ -1,0 +1,237 @@
+//! Optional SSH record layer. After exact feature agreement the ordinary
+//! control exchange runs inside it. Only the agent's output is multiplexed.
+//! A nonzero u32 BE length prefixes data. Zero introduces the 40-byte
+//! request identity and cumulative u64 BE work count, never a heartbeat.
+use super::*;
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
+
+const PULL_RECORDS: &[u8; 6] = b"XFER\x01\x13";
+const PUSH_RECORDS: &[u8; 6] = b"XFER\x01\x15";
+const LIMIT: usize = 4 * 1024 * 1024;
+
+pub fn start(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    operation: Operation,
+) -> io::Result<()> {
+    let feature = if operation == Operation::Pull {
+        PULL_RECORDS
+    } else {
+        PUSH_RECORDS
+    };
+    write_frame(output, feature)?;
+    check_hello(&read_frame(input)?, feature)
+}
+
+struct Records<W>(W);
+impl<W: Write> Write for Records<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(LIMIT);
+        if n != 0 {
+            self.0.write_all(&(n as u32).to_be_bytes())?;
+            self.0.write_all(&data[..n])?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+struct Meter {
+    attempt: Attempt,
+    total: u64,
+    last: Option<Instant>,
+}
+
+// One synchronous CLI agent serves exactly one request on this thread.
+// Never install a meter for library streams or legacy clients.
+thread_local! {static METER:RefCell<Option<Meter>>=const {RefCell::new(None)};}
+
+pub(crate) fn worked(bytes: u64) -> io::Result<()> {
+    METER.with_borrow_mut(|slot| {
+        let Some(meter) = slot else { return Ok(()) };
+        meter.total += bytes;
+        if bytes != 0
+            && meter
+                .last
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        {
+            let mut frame = identity(meter.attempt);
+            frame.extend(meter.total.to_be_bytes());
+            let mut out = io::stdout().lock();
+            out.write_all(&[0; 4])?;
+            out.write_all(&frame)?;
+            out.flush()?;
+            meter.last = Some(Instant::now());
+        }
+        Ok(())
+    })
+}
+
+pub fn serve_cli() -> Result<(), AgentError> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let hello = read_frame(&mut input)?;
+    let inner = match hello.as_slice() {
+        h if h == PULL_RECORDS => PULL_HELLO,
+        h if h == PUSH_RECORDS => PUSH_HELLO,
+        _ => return serve_hello(input, output, open_account_directory, &hello),
+    };
+    write_frame(&mut output, &hello)?;
+    let mut records = Records(output);
+    let greeting = read_frame(&mut input)?;
+    check_hello(&greeting, inner)?;
+    write_frame(&mut records, inner)?;
+    let body = read_frame(&mut input)?;
+    let request = CopyRequest::decode(&body).ok_or_else(|| invalid("malformed request"))?;
+    METER.set(Some(Meter {
+        attempt: request.attempt,
+        total: 0,
+        last: None,
+    }));
+    let result = serve_request(input, records, open_account_directory, inner, request);
+    METER.set(None);
+    result
+}
+
+pub struct Decoder {
+    id: Vec<u8>,
+    work: u64,
+    remaining: usize,
+}
+
+impl Decoder {
+    pub fn new(attempt: Attempt) -> Self {
+        Self {
+            id: identity(attempt),
+            work: 0,
+            remaining: 0,
+        }
+    }
+    pub fn at_boundary(&self) -> bool {
+        self.remaining == 0
+    }
+    pub fn read(
+        &mut self,
+        input: &mut impl Read,
+        buf: &mut [u8],
+        mut advance: impl FnMut(),
+    ) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut size = [0; 4];
+            input.read_exact(&mut size)?;
+            self.remaining = u32::from_be_bytes(size) as usize;
+            if self.remaining > LIMIT {
+                return Err(invalid("oversized SSH record"));
+            }
+            if self.remaining == 0 {
+                let mut id = [0; IDENTITY];
+                let mut count = [0; 8];
+                input.read_exact(&mut id)?;
+                input.read_exact(&mut count)?;
+                let total = u64::from_be_bytes(count);
+                if id[..] != self.id || total <= self.work || total > 2 * crate::layout::MAX_SIZE {
+                    return Err(invalid("invalid work progress"));
+                }
+                self.work = total;
+                advance();
+            }
+        }
+        let limit = self.remaining.min(buf.len());
+        let n = input.read(&mut buf[..limit])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ATTEMPT: Attempt = Attempt {
+        job: 123,
+        nonce: 45,
+    };
+
+    fn notification(attempt: Attempt, count: u64) -> Vec<u8> {
+        let mut frame = vec![0; 4];
+        frame.extend(identity(attempt));
+        frame.extend(count.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn progress_requires_matching_attempt_and_increasing_bounded_work() {
+        for mut bad in [
+            notification(
+                Attempt {
+                    nonce: 44,
+                    ..ATTEMPT
+                },
+                9,
+            ),
+            notification(
+                Attempt {
+                    job: 122,
+                    ..ATTEMPT
+                },
+                9,
+            ),
+            notification(ATTEMPT, 8),
+            notification(ATTEMPT, 7),
+            notification(ATTEMPT, 2 * crate::layout::MAX_SIZE + 1),
+            (LIMIT as u32 + 1).to_be_bytes().to_vec(),
+        ] {
+            let mut bytes = notification(ATTEMPT, 8);
+            bytes.append(&mut bad);
+            let mut count = 0;
+            let error = Decoder::new(ATTEMPT)
+                .read(&mut bytes.as_slice(), &mut [0], || count += 1)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn data_is_transparent_even_when_split_around_work_records() -> io::Result<()> {
+        let mut wire = Vec::new();
+        Records(&mut wire).write_all(b"abc")?;
+        wire.extend(notification(ATTEMPT, 1));
+        wire.extend(notification(ATTEMPT, 2));
+        Records(&mut wire).write_all(&[0; 4])?;
+        let mut decoder = Decoder::new(ATTEMPT);
+        let mut input = wire.as_slice();
+        let mut count = 0;
+        for byte in b"abc\0\0\0\0" {
+            let mut b = [0];
+            assert_eq!(decoder.read(&mut input, &mut b, || count += 1)?, 1);
+            assert_eq!(b[0], *byte);
+        }
+        assert!(decoder.at_boundary() && input.is_empty());
+        assert_eq!(count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn no_silent_downgrade_or_cross_direction_agreement() {
+        for feature in [HELLO, PUSH_HELLO, PULL_RECORDS] {
+            let mut reply = Vec::new();
+            write_frame(&mut reply, feature).unwrap();
+            let mut sent = Vec::new();
+            assert_eq!(
+                start(&mut reply.as_slice(), &mut sent, Operation::Push)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+            assert_eq!(read_frame(&mut sent.as_slice()).unwrap(), PUSH_RECORDS);
+        }
+    }
+}

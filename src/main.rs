@@ -12,15 +12,20 @@ use lucifer_xfer::{
     },
 };
 #[cfg(target_os = "linux")]
-use std::process::{Child, ChildStdin, ChildStdout};
+mod session;
 use std::{env, ffi::OsStr, io::Write, process::ExitCode};
+#[cfg(target_os = "linux")]
+use {
+    session::{Input, Output, finish},
+    std::process::Child,
+};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     match (args.next(), args.next(), args.next(), args.next()) {
         #[cfg(target_os = "linux")]
         (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
-            return match control::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+            return match control::progress::serve_cli() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => agent_failure(error),
             };
@@ -122,9 +127,9 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     }
     fn import(alias: &str) -> std::io::Result<()> {
         let home = env::var_os("HOME").ok_or(std::io::ErrorKind::NotFound)?;
-        let mut child = ssh(alias)?;
-        let mut input = child.stdout.take().unwrap();
-        let result = control::fetch(&mut input, &mut child.stdin.take().unwrap());
+        let (child, mut input, mut output) = session::open(alias, None)?;
+        let result = control::fetch(&mut input, &mut output);
+        drop(output);
         let status = finish(child, input, result.is_ok());
         let config = result.map_err(|e| {
             std::io::Error::other(format!(
@@ -363,39 +368,10 @@ fn ssh(alias: &str) -> std::io::Result<std::process::Child> {
 
 #[cfg(target_os = "linux")]
 fn connect(alias: &str, operation: Operation, name: &str, attempt: Attempt) -> std::io::Result<()> {
-    let mut child = ssh(alias)?;
-    let mut input = child.stdout.take().unwrap();
-    let output = child.stdin.take().unwrap();
+    let (child, mut input, output) = session::open(alias, None)?;
     let reply = control::initiate(&mut input, output, attempt, operation, name);
     let status = finish(child, input, reply.is_ok());
     reply.and(status)
-}
-
-#[cfg(target_os = "linux")]
-fn finish(
-    mut child: std::process::Child,
-    mut input: std::process::ChildStdout,
-    success: bool,
-) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Read};
-    let exchange = if success {
-        match input.read_exact(&mut [0]) {
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
-            Err(error) => Err(error),
-            Ok(()) => Err(ErrorKind::InvalidData.into()),
-        }
-    } else {
-        Ok(())
-    };
-    if !success || exchange.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    exchange?;
-    if !status.success() {
-        return Err(Error::other("SSH agent failed"));
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -416,13 +392,13 @@ fn push(
         Ok(source) => source,
         Err(error) => return source_failure(error, "push"),
     };
-    let mut child = match ssh(alias) {
-        Ok(child) => child,
-        Err(error) => return failure(error),
-    };
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
-    let mut input = child.stdout.take().unwrap();
-    let mut output = child.stdin.take().unwrap();
+    let (child, mut input, mut output) =
+        match session::open(alias, Some((Operation::Push, attempt))) {
+            Ok(streams) => streams,
+            Err(e) => return preparation_failure(e.kind(), true, "push"),
+        };
+
     let result = AuthenticatedPush {
         initiator: &pair.initiator,
         agent: &pair.agent,
@@ -465,7 +441,7 @@ fn push_result(
     pending: &PendingJob,
     transfer: Result<(), lucifer_xfer::sender::linux::rooted::StdioError>,
     mut child: Child,
-    input: ChildStdout,
+    input: Input,
 ) -> ExitCode {
     use lucifer_xfer::sender::{
         Error::Transport,
@@ -527,12 +503,12 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     let Ok(query) = request.started(pending) else {
         return unknown(4, "push result query failed");
     };
-    let mut child = match ssh(alias) {
-        Ok(child) => child,
-        Err(_) => return unknown(4, "push result query failed"),
-    };
-    let mut input = child.stdout.take().unwrap();
-    let mut output = child.stdin.take().unwrap();
+    let (mut child, mut input, mut output) =
+        match session::open(alias, Some((Operation::QueryPush, query.attempt()))) {
+            Ok(streams) => streams,
+            Err(_) => return unknown(4, "push completion unconfirmed"),
+        };
+
     let mut recovering = true;
     let result = query.resume_over_stdio(&mut input, &mut output, || {
         recovering = false;
@@ -555,11 +531,11 @@ fn open_pull(
     alias: &str,
     name: &str,
     attempt: Attempt,
-) -> Result<(Child, ChildStdout, ChildStdin), ExitCode> {
-    let mut child = ssh(alias).map_err(failure)?;
+) -> Result<(Child, Input, Output), ExitCode> {
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
-    let mut input = child.stdout.take().unwrap();
-    let mut output = child.stdin.take().unwrap();
+    let (child, mut input, mut output) =
+        session::open(alias, Some((Operation::Pull, attempt))).map_err(failure)?;
+
     if let Err(error) = control::initiate_pull(&mut input, &mut output, attempt, name) {
         drop(output);
         let _ = finish(child, input, false);

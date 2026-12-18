@@ -526,7 +526,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
             .stderr
             .ends_with(b"xfer: unpublished: push preparation failed\n")
     );
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x15");
     fs::remove_file(&hello).unwrap();
     let missing = run(["pull", "configured:file", "missing/destination"]);
     assert_eq!(missing.status.code(), Some(9));
@@ -539,7 +539,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     );
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x03");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x13");
     assert!(!home.0.join("destination").exists());
     fs::remove_file(&hello).unwrap();
     fs::write(pair, b"invalid").unwrap();

@@ -38,6 +38,8 @@ pub fn plan(
         file.update(&buffer);
         chunks.push(*blake3::hash(&buffer).as_bytes());
         remaining -= len;
+        #[cfg(target_os = "linux")]
+        crate::control::progress::worked(len).map_err(Error::Io)?;
     }
 
     // A successful read of the planned prefix alone cannot detect growth.
