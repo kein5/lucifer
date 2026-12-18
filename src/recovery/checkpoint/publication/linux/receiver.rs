@@ -286,6 +286,37 @@ mod tests {
     }
 
     #[test]
+    fn push_rejects_a_different_digest_before_waiting_for_start() -> io::Result<()> {
+        use crate::agent::{AuthenticatedPush, PushError};
+        use crate::manifest::{Error, wire};
+
+        let local = LocalDir::create("push-expectation")?;
+        let destination = RootedDestination::open(&File::open(&local.0)?, "copy")?;
+        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let attempt = Attempt { job: 7, nonce: 9 };
+        let mut input = Vec::new();
+        wire::write(&mut input, attempt, 2, &manifest)?;
+        let mut output = Vec::new();
+        let result = AuthenticatedPush {
+            initiator: b"client",
+            agent: b"server",
+            source: b"source",
+            expected: Some([0; 32]),
+        }
+        .receive_over_stdio(destination, attempt, &mut input.as_slice(), &mut output);
+        assert!(matches!(
+            result,
+            Err(PushError::Manifest(wire::ReadError::Manifest(
+                Error::ExpectationMismatch
+            )))
+        ));
+        assert!(output.is_empty());
+        assert!(fs::read_dir(&local.0)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt() -> io::Result<()> {
         check_stdio_completion(Direction::Push)?;
         check_stdio_completion(Direction::Pull)
@@ -411,67 +442,61 @@ mod tests {
             let timeout = Some(std::time::Duration::from_secs(10));
             sender.set_read_timeout(timeout)?;
             peer.set_read_timeout(timeout)?;
-            let (attempt, pull) = match direction {
+            let pending = PendingJob::open(
+                &parent,
+                match direction {
+                    Direction::Push => b"push",
+                    Direction::Pull => b"pull",
+                },
+            )?;
+            let attempt = pending.new_attempt()?;
+            let expected = Some(*blake3::hash(b"payload").as_bytes());
+            let manifest = Manifest::parse(source.canonical(), expected.as_ref()).unwrap();
+            let layout = manifest.layout();
+            let request = Binding {
+                job: attempt.job,
+                direction,
+                expected,
+                parent: &parent_id,
+                final_name,
+                ..fixture_binding(&manifest)
+            };
+            match direction {
                 Direction::Push => {
-                    let pending = PendingJob::open(&parent, b"push")?;
-                    let attempt = pending.new_attempt()?;
-                    let request = Binding {
-                        job: attempt.job,
-                        parent: &parent_id,
-                        final_name,
-                        ..fixture_binding(&Manifest::parse(source.canonical(), None).unwrap())
-                    };
                     scope.spawn(move || {
                         let outcome = pending
                             .push_over_stdio(&request, attempt, source, &mut &sender, &mut &sender)
                             .unwrap();
                         outcome.transfer.unwrap();
                     });
-                    (attempt, None)
+                    crate::agent::AuthenticatedPush {
+                        initiator: b"client",
+                        agent: b"server",
+                        source: b"source",
+                        expected,
+                    }
+                    .receive_over_stdio(target, attempt, &mut &peer, &mut &peer)
+                    .unwrap();
                 }
                 Direction::Pull => {
-                    let pending = PendingJob::open(&parent, b"pull")?;
-                    let attempt = pending.new_attempt()?;
                     scope.spawn(move || {
                         let mut output = io::BufWriter::new(&sender);
                         source
                             .serve_pull_over_stdio(attempt, 2, 3, &mut &sender, &mut output)
                             .unwrap();
                     });
-                    (attempt, Some(pending))
+                    let canonical =
+                        crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap();
+                    let outcome = pending
+                        .pull_over_stdio(
+                            request, attempt, target, &canonical, &mut &peer, &mut &peer,
+                        )
+                        .unwrap();
+                    outcome.transfer.unwrap();
+                    assert!(outcome.pending.has_started());
                 }
-            };
-            let canonical = crate::manifest::wire::read(&mut &peer, attempt, 2, None).unwrap();
-            let manifest = Manifest::parse(&canonical, None).unwrap();
-            let request = Binding {
-                job: attempt.job,
-                direction,
-                parent: &parent_id,
-                final_name,
-                ..fixture_binding(&manifest)
-            };
-            if let Some(pending) = pull {
-                let outcome = pending
-                    .pull_over_stdio(request, attempt, target, &canonical, &mut &peer, &mut &peer)
-                    .unwrap();
-                outcome.transfer.unwrap();
-                assert!(outcome.pending.has_started());
-            } else {
-                receive_new_over_stdio(
-                    target,
-                    request,
-                    &canonical,
-                    attempt.nonce,
-                    ReceiveControl::Push {
-                        start: 3,
-                        completion: 4,
-                    },
-                    &mut &peer,
-                    &mut &peer,
-                )
-                .unwrap();
             }
-            Ok((request, manifest.layout()))
+            Ok((request, layout))
         })?;
         let identity = StageIdentity::from(&destination.metadata()?);
         let bytes = fs::read(inbox.join(format!(".lucifer/job-{:032x}", request.job)))?;
