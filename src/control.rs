@@ -8,7 +8,10 @@
 //! pull with status 0 and serves manifest 2 and completion 3 on the same streams.
 //! Feature 0x05 accepts a new push after account authorization and principal lookup.
 //! With the same checks it accepts a result query (operation 3) for a started push.
-//! Other operations and base-only requests get status 8. Failed preparation closes the stream.
+//! Other operations and base-only requests get status 8. An absent account,
+//! unsafe root or missing destination parent has a bound refusal before close.
+//! Import (0x09) returns an access byte followed by the two 16-byte IDs.
+//! Configured CLI sessions wrap this exchange in the [progress] record layer.
 
 use crate::agent::{
     AgentRoot, AuthenticatedPush, PrepareError, Prepared, PushError, PushPrincipals,

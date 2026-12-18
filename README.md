@@ -27,14 +27,74 @@ name appears only after the receiver has verified the whole file.
 
 **0.1.0 scope (unreleased).** Both machines must run Linux. The CLI uses
 SSH stdio for one file at a time. Windows transfers, QUIC, directory copies
-and multiple files are outside this release. A silent SSH peer can still
-block the command indefinitely ([#540](https://github.com/kein5/lucifer/issues/540)).
+and multiple files are outside this release.
 
-**Before the first transfer.** The remote account owner must provision
-`.xfer-agent` manually. The initiating user must configure the SSH alias
-and its ID pair as described below. There is no setup command. Verify the
-host key in advance and arrange noninteractive SSH authentication. The CLI
-disables SSH LocalCommand and does not create missing destination parents.
+**Distribution scope.** The GNU binary is limited to the verified environment
+on both ends, x86-64 CachyOS, Linux 6.18.67 LTS, glibc 2.44 and OpenSSH 10.6p2.
+Older systems are unsupported. The binary references `GLIBC_2.39` through
+weak symbols. That reference alone does not establish a minimum version.
+Systems missing required versions such as `GLIBC_2.34` cannot run this build.
+
+## First setup
+
+Install matching binaries on both machines. Use an existing SSH login and
+key. Verify the host key before connecting and check that noninteractive
+SSH can find `xfer`. No registration or persistent server is needed.
+
+1. **On the remote machine**, the account owner runs `xfer setup --access create`.
+   Check the effective user, account database home and permission before
+   typing `yes`. This grants everyone using that login permission to upload
+   new files under `.xfer-agent/root`. Choose `read` for downloads only or
+   `read-create` for both. Use `xfer setup --check` to inspect the result.
+2. **On the initiating machine**, run `xfer setup --import lab`. Replace
+   `lab` with the exact SSH alias you verified. Check the alias, remote access
+   and local path, then type `yes` to store the account's ID pair.
+3. Run `xfer push ./file lab:file`. For a download, use a login with read
+   permission and run `xfer pull lab:file ./copy` in a private directory.
+
+Press Enter to cancel either confirmation. Empty input, EOF and any answer
+other than `yes` grant nothing. Transfers never initialize access. Repeating
+setup with matching settings leaves them intact. A different policy or
+local pair stops setup. Check the SSH alias and account before proceeding.
+Never replace IDs to recover a pending job.
+
+If setup stops, check for `.xfer-agent.setup` beside the account directory
+or a `principals-….setup` file under `$HOME/.xfer`. Once no setup is running,
+inspect and move aside only the incomplete temporary entry, keeping it
+private. Check the active configuration before repeating the original
+command. Setup never repairs permissions or replaces an active directory.
+For a manually provisioned account, preserve the original files and IDs.
+
+## Paths and permissions
+
+The owner must create destination parents in advance. For example,
+`lab:incoming/file` needs a private `incoming` under the remote root.
+The account directory, transfer root and destination parent must belong
+to the effective user and have rwx bits `0700`. A shared `0755` directory
+fails even for a read-only root. Keep intermediate directories under your
+control too. Use real paths throughout the transfer tree. Symlinks and
+mount crossings are refused so a path cannot redirect the operation outside
+the chosen tree. For a local file on another mount, change to that mount
+and use a relative path. Absolute paths start at `/`.
+Use UTF-8 for all remote names and the last component of a local pull
+destination. Rename an incompatible remote file before transferring it.
+SSH `LocalCommand` hooks never run, even silent ones. Run any preparation
+separately so hook output cannot enter the binary protocol.
+
+## When SSH stops responding
+
+The initiator allows 30 seconds for the SSH greeting, then 30 seconds for
+a response or measurable work. Once work starts, 120 seconds without
+transfer progress ends the wait. The final EOF and SSH exit share five
+seconds. These limits apply to communication, not total file size or
+elapsed time. A timeout reports its stage and returns 4 for transfers.
+If you see a completed job and digest, keep that evidence even if SSH
+shutdown fails. Otherwise preserve the files and retry the exact command.
+Local confirmation of a pull requires a journal modified less than seven
+days ago. A future timestamp or exactly seven days is outside the window.
+Check the system clock and keep the journal intact.
+
+## Transfer details
 
 **Current build.** On Linux, `push` and `pull` save a pending job in
 `$HOME/.xfer` before they start `xfer agent --stdio` over SSH. Use an absolute
@@ -56,6 +116,13 @@ reply or if the agent uses an incompatible protocol. SSH exchange failures
 return `4`.
 A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
 
+Configured CLI transfers first require an exact progress feature echo
+(`0x13` for pull or `0x15` for push and queries). Upgrade both ends if an
+older agent refuses this exchange. The agent wraps its subsequent output
+in length-prefixed records, including work counts bound to the job, nonce
+and request number. The following feature bytes describe the inner exchange.
+Import uses a separate `0x09` greeting over the same SSH transport.
+
 On Linux, a peer that negotiates feature byte `0x03` can pull a file through
 `xfer agent --stdio`.
 Anyone who can run the agent as your SSH account can request files under
@@ -75,13 +142,13 @@ same mount as the account directory. Anyone with access to that SSH
 account acts as the same initiator. Use a separate account for each
 trust boundary.
 
-To enable new Linux CLI pushes and pulls, store the two IDs in
+The import command stores the two IDs in
 `$HOME/.xfer/principals-<hash>` with the same format and file restrictions.
 For pushes, the IDs must match the agent's pair. A read-only agent does
-not need a `.xfer-agent/principals` file.
-Use the lowercase BLAKE3 hex digest of the exact SSH alias without a
-newline. For example, run `printf %s lab | b3sum | cut -d" " -f1` for `lab:file`. Only
-configure aliases whose SSH account and host key you trust. An invalid
+not need a `.xfer-agent/principals` file to serve pulls. Setup creates
+one even for read-only accounts because import requires the pair.
+The hash is the lowercase BLAKE3 hex digest of the exact alias without a
+newline. Only configure aliases whose SSH account and host key you trust. An invalid
 pair stops a new transfer before SSH with code `9`.
 
 For a configured alias, `xfer pull lab:file ./local.txt` requests `0x03`.
