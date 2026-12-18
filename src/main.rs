@@ -18,7 +18,7 @@ fn main() -> ExitCode {
         (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
             return match control::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(error) => failure(error),
+                Err(error) => agent_failure(error),
             };
         }
         (Some(command), Some(source), Some(destination), None) => {
@@ -137,6 +137,39 @@ fn reserved_device(part: &str) -> bool {
             prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
         }
         _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn agent_failure(error: control::AgentError) -> ExitCode {
+    use control::AgentError::{Exchange, Prepare, Transfer};
+    use lucifer_xfer::{
+        agent::PrepareError,
+        plan,
+        sender::{
+            self,
+            linux::{Error, rooted::StdioError},
+        },
+    };
+    let source = match error {
+        Exchange(error) => return failure(error),
+        Prepare(PrepareError::Denied) => return diagnostic(3, "pull denied"),
+        Prepare(PrepareError::Io(_)) => return diagnostic(9, "cannot open agent configuration"),
+        Transfer(StdioError::OutcomeUnknown(_)) => {
+            return unknown(4, "pull completion unconfirmed");
+        }
+        Prepare(PrepareError::Sender(error)) | Transfer(StdioError::Source(error)) => error,
+    };
+    match source {
+        Error::Changed
+        | Error::Plan(plan::Error::SourceChanged)
+        | Error::Send(sender::Error::SourceChanged) => diagnostic(10, "pull source changed"),
+        Error::Unsupported => diagnostic(8, "unsupported pull source"),
+        Error::Io(_) | Error::Plan(plan::Error::Io(_)) | Error::Send(sender::Error::Io(_)) => {
+            diagnostic(9, "cannot read pull source")
+        }
+        Error::Plan(_) => diagnostic(5, "invalid pull manifest"),
+        Error::Send(_) => diagnostic(4, "pull exchange failed"),
     }
 }
 
