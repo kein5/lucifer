@@ -725,6 +725,46 @@ fn started_cli_request_cannot_report_unpublished() {
         request[16..32].to_vec()
     };
     assert_ne!(query(), query());
+
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let job = PendingJob::open_copy(
+        &dir,
+        Direction::Push,
+        "source".as_ref(),
+        "configured",
+        "result",
+    )
+    .unwrap();
+    let (binding, canonical) = plan(job.job());
+    let absolute = std::path::absolute("source").unwrap();
+    let source = blake3::derive_key(
+        "lucifer xfer push source v1",
+        absolute.as_os_str().as_bytes(),
+    );
+    let binding = lucifer_xfer::recovery::reconcile::Binding {
+        initiator: &[1; 16],
+        agent: &[2; 16],
+        source: &source,
+        expected: None,
+        ..binding
+    };
+    drop(
+        job.save_plan(&binding, &canonical)
+            .unwrap()
+            .record_start()
+            .unwrap(),
+    );
+    let pair = home.join(format!(".xfer/principals-{}", blake3::hash(b"configured")));
+    fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
+    fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
+    let hello = home.join("hello");
+    let configured = ["push", "source", "configured:result"];
+    run(configured, "push completion unconfirmed");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
+    fs::remove_file(&hello).unwrap();
+    fs::write(&pair, [[1; 16], [3; 16]].concat()).unwrap();
+    run(configured, "push result query failed");
+    assert!(!hello.exists());
     fs::remove_dir_all(home).unwrap();
 }
 

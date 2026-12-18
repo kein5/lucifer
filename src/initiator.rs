@@ -1,6 +1,7 @@
 //! The initiator's private index of pending transfers.
 
 use crate::agent::PushPrincipals;
+use crate::control::{Operation, initiate_push};
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -8,6 +9,7 @@ use crate::recovery::{
     checkpoint::{
         Coordinator,
         batch::Attempt,
+        confirmation::{self, QueryResult},
         publication::{
             Completion,
             linux::{
@@ -606,7 +608,7 @@ pub struct AuthenticatedPush<'a> {
     pub expected: Option<Digest>,
 }
 
-impl AuthenticatedPush<'_> {
+impl<'r> AuthenticatedPush<'r> {
     /// Supply fresh SSH streams, a new attempt and the planned local source.
     /// Negotiates push (0x05) and sends request 1 before SRCE and PRNT.
     /// Manifest 2, start 3 and completion 4 follow on the same streams.
@@ -634,7 +636,7 @@ impl AuthenticatedPush<'_> {
             initiator: self.initiator,
             agent: self.agent,
         };
-        let push = crate::control::initiate_push(input, output, attempt, self.remote)
+        let push = initiate_push(input, output, attempt, Operation::Push, self.remote)
             .and_then(|()| push_binding::initiate(attempt, principals, self.source, input, output));
         let push = match push {
             Ok(push) => push,
@@ -659,6 +661,79 @@ impl AuthenticatedPush<'_> {
             no_replace: true,
         };
         pending.push_over_stdio(&binding, attempt, source, input, output)
+    }
+
+    /// Check a started job's saved plan against this request before connecting.
+    /// Neither this nor the query opens the source.
+    pub fn started<'a>(&self, pending: &'a PendingJob) -> io::Result<StartedPush<'a>>
+    where
+        'r: 'a,
+    {
+        let (true, Some(plan)) = (pending.has_started(), pending.plan()?) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let source = push_binding::source_id(self.source);
+        let request = Binding {
+            job: pending.job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Push,
+            source: &source,
+            parent: plan.binding.parent,
+            final_name: self.remote.rsplit('/').next().unwrap(),
+            manifest_id: plan.manifest.id(),
+            expected: self.expected,
+            no_replace: true,
+        };
+        if plan.binding != request {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        pending.validate_index()?;
+        Ok(StartedPush {
+            attempt: pending.new_attempt()?,
+            source,
+            plan,
+            remote: self.remote,
+        })
+    }
+}
+
+/// A started push whose saved plan matches the configured request, with a fresh attempt.
+pub struct StartedPush<'a> {
+    attempt: Attempt,
+    source: [u8; 32],
+    plan: header::Header<'a>,
+    remote: &'a str,
+}
+
+impl StartedPush<'_> {
+    /// Supply fresh SSH streams. Request 1 negotiates push (0x05) with a result
+    /// query, then SRCE repeats the saved source and PRNT must return the saved
+    /// parent. Manifest 2 resends the saved manifest and result 3 answers.
+    /// Only [`QueryResult::Receipt`] confirms publication. Any error leaves it unknown.
+    pub fn query_over_stdio(
+        self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<QueryResult> {
+        let binding = &self.plan.binding;
+        let principals = Principals {
+            initiator: binding.initiator,
+            agent: binding.agent,
+        };
+        initiate_push(
+            input,
+            output,
+            self.attempt,
+            Operation::QueryPush,
+            self.remote,
+        )?;
+        let parent = push_binding::exchange(self.attempt, principals, self.source, input, output)?;
+        if parent.as_slice() != binding.parent {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        wire::write(output, self.attempt, 2, &self.plan.manifest)?;
+        confirmation::read_result(input, self.attempt, 3, &self.plan.manifest)
     }
 }
 
