@@ -528,7 +528,15 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     );
     assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
     fs::remove_file(&hello).unwrap();
+    let missing = run(["pull", "configured:file", "missing/destination"]);
+    assert_eq!(missing.status.code(), Some(9));
+    assert!(!hello.exists());
     let failed = run(pull);
+    assert!(
+        failed
+            .stderr
+            .ends_with(b"xfer: unpublished: SSH agent exchange failed\n")
+    );
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
     assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x03");
@@ -544,6 +552,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     );
     assert!(!hello.exists());
     let invalid = run(pull);
+    assert!(invalid.stdout.is_empty());
     assert_eq!(invalid.status.code(), Some(9));
     assert_eq!(
         invalid.stderr,

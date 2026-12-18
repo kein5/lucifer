@@ -63,8 +63,10 @@ same mount as the account directory. Anyone with access to that SSH
 account acts as the same initiator. Use a separate account for each
 trust boundary.
 
-To enable new Linux CLI pushes and pulls, put the same 32 bytes
-in `$HOME/.xfer/principals-<hash>` with the same file restrictions.
+To enable new Linux CLI pushes and pulls, store the two IDs in
+`$HOME/.xfer/principals-<hash>` with the same format and file restrictions.
+For pushes, the IDs must match the agent's pair. A read-only agent does
+not need a `.xfer-agent/principals` file.
 Use the lowercase BLAKE3 hex digest of the exact SSH alias without a
 newline. For example, run `printf %s lab | b3sum | cut -d" " -f1` for `lab:file`. Only
 configure aliases whose SSH account and host key you trust. An invalid
@@ -98,7 +100,9 @@ the account policy still determine access.
 
 If the index contains a start record, `push` sends a result query over SSH
 without opening the source. The agent cannot confirm the result yet.
-A started `pull` needs a local check and skips SSH. In both cases, the CLI
+A started `pull` needs a local check and skips SSH. This includes a retry
+after an existing destination blocked publication, even if you removed
+that file. In both cases, the CLI
 reports an unknown outcome and exits with code `4`, even if SSH fails.
 Other platforms still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
