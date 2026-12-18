@@ -15,6 +15,7 @@ use std::io::{self, ErrorKind, Read, Write};
 
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
+const PUSH_HELLO: &[u8; 6] = b"XFER\x01\x05";
 const MAX_FRAME: usize = 65536;
 const IDENTITY: usize = 40;
 pub const MAX_NAME: usize = MAX_FRAME - IDENTITY - 1;
@@ -63,6 +64,38 @@ pub fn initiate_pull(
         name,
     };
     negotiate(input, output, PULL_HELLO, request, ACCEPTED)
+}
+
+pub(crate) fn initiate_push(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    attempt: Attempt,
+    name: &str,
+) -> io::Result<()> {
+    let request = CopyRequest {
+        attempt,
+        operation: Operation::Push,
+        name,
+    };
+    negotiate(input, output, PUSH_HELLO, request, ACCEPTED)
+}
+
+#[cfg(test)]
+pub(crate) fn accept_test_push(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    attempt: Attempt,
+    name: &str,
+) -> io::Result<()> {
+    check_hello(&read_frame(input)?, PUSH_HELLO)?;
+    write_frame(output, PUSH_HELLO)?;
+    let request = CopyRequest {
+        attempt,
+        operation: Operation::Push,
+        name,
+    };
+    assert_eq!(read_frame(input)?, request.encode());
+    write_frame(output, &reply(attempt, ACCEPTED))
 }
 
 fn negotiate(

@@ -520,6 +520,12 @@ mod tests {
                         assert!(outcome.pending.plan().unwrap().unwrap().binding == request);
                         outcome.transfer.unwrap();
                     });
+                    crate::control::accept_test_push(
+                        &mut &peer,
+                        &mut &peer,
+                        attempt,
+                        "inbox/copy",
+                    )?;
                     crate::agent::AuthenticatedPush {
                         initiator: b"client",
                         agent: b"server",

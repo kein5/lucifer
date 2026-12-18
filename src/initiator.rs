@@ -457,8 +457,9 @@ pub struct AuthenticatedPush<'a> {
 }
 
 impl AuthenticatedPush<'_> {
-    /// Supply the attempt from request 1 and the planned local source. The agent must
-    /// answer SRCE with PRNT, then expect manifest 2, start 3 and completion 4.
+    /// Supply fresh SSH streams, a new attempt and the planned local source.
+    /// Negotiates push (0x05) and sends request 1 before SRCE and PRNT.
+    /// Manifest 2, start 3 and completion 4 follow on the same streams.
     /// Query a started job instead.
     pub fn send_over_stdio(
         self,
@@ -470,15 +471,17 @@ impl AuthenticatedPush<'_> {
     ) -> Result<PushOutcome, PreparationError> {
         let pending = pending.check_new_attempt(attempt)?;
         let manifest = match Manifest::parse(source.canonical(), self.expected.as_ref()) {
-            Ok(manifest) => manifest,
-            Err(_) => {
+            Ok(manifest) if !self.source.is_empty() => manifest,
+            _ => {
                 return Err(PreparationError {
                     error: io::ErrorKind::InvalidInput.into(),
                     _index: pending.index,
                 });
             }
         };
-        let push = match push_binding::initiate(attempt, self.source, input, output) {
+        let push = crate::control::initiate_push(input, output, attempt, self.remote)
+            .and_then(|()| push_binding::initiate(attempt, self.source, input, output));
+        let push = match push {
             Ok(push) => push,
             Err(error) => {
                 return Err(PreparationError {
