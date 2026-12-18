@@ -297,6 +297,16 @@ durable ACK. A write or sync failure withholds the affected ACK and requires
 recovery. Even a lost ACK can leave a complete record eligible for revalidation.
 At 50 GiB the bitmap holds 12,800 bits (1,600 bytes).
 
+The Linux SSH stdio receiver uses an earlier checkpoint at eight chunks
+(32 MiB for full chunks). It keeps the one-second deadline and flushes
+the remainder before ending the request stream. A timer can checkpoint
+while a reply is only partly read. It waits for any verification and
+stage write already holding the batch lock. The stream can request one
+reply ahead and carries no durable ACK frames. After interruption the
+receiver revalidates recorded chunks and requests any unrecorded work
+again. The sequential library method `receive_all` still checkpoints each
+reply.
+
 **Restart and repair (P-03).** Keep one append-only journal per job. Bound
 record length and total journal space before allocation or append. Stop with
 a capacity diagnostic at the limit and preserve unresolved evidence. Defer
