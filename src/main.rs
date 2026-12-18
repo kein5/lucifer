@@ -62,13 +62,23 @@ fn main() -> ExitCode {
                     let Ok(attempt) = pending.new_attempt() else {
                         return diagnostic(9, "cannot create a transfer attempt");
                     };
-                    if operation == Operation::Push {
-                        match pending.push_principals(alias) {
-                            Ok(Some(pair)) => {
-                                return push(alias, name, path.as_ref(), pending, attempt, pair);
-                            }
-                            Ok(None) => {}
-                            Err(_) => return diagnostic(9, "cannot read push principals"),
+                    match pending.push_principals(alias) {
+                        Ok(Some(pair)) => {
+                            let copy = match direction {
+                                Direction::Push => push,
+                                Direction::Pull => pull,
+                            };
+                            return copy(alias, name, path.as_ref(), pending, attempt, pair);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            return diagnostic(
+                                9,
+                                match direction {
+                                    Direction::Push => "cannot read push principals",
+                                    Direction::Pull => "cannot read pull principals",
+                                },
+                            );
                         }
                     }
                     if let Err(error) = connect(alias, operation, name, attempt) {
@@ -162,36 +172,40 @@ fn source_failure(source: lucifer_xfer::sender::linux::Error, operation: &str) -
 
 #[cfg(target_os = "linux")]
 fn push_failure(error: lucifer_xfer::agent::PushError) -> ExitCode {
-    use lucifer_xfer::{
-        agent::PushError,
-        manifest::wire::ReadError,
-        recovery::{
-            checkpoint::{
-                batch::{self, ReceiveError},
-                publication::{Error, StdioError, linux::receiver::ReceiveNewError::*},
-            },
-            readback,
-        },
-    };
-    let error = match error {
+    use lucifer_xfer::{agent::PushError, manifest::wire::ReadError};
+    match error {
         PushError::Binding(_) | PushError::Manifest(ReadError::Io(_)) => {
-            return diagnostic(4, "push exchange failed");
+            diagnostic(4, "push exchange failed")
         }
-        PushError::Manifest(_) => return diagnostic(5, "invalid push manifest"),
-        PushError::Receive(error) => error,
+        PushError::Manifest(_) => diagnostic(5, "invalid push manifest"),
+        PushError::Receive(error) => receive_failure(error, "push"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn receive_failure(
+    error: lucifer_xfer::recovery::checkpoint::publication::linux::receiver::ReceiveNewError,
+    operation: &str,
+) -> ExitCode {
+    use lucifer_xfer::recovery::{
+        checkpoint::{
+            batch::{self, ReceiveError},
+            publication::{Error, StdioError, linux::receiver::ReceiveNewError::*},
+        },
+        readback,
     };
     let io = match error {
         Start(_) | Receive(ReceiveError::Transport(_)) | Commit(StdioError::Confirmation(_)) => {
-            return diagnostic(4, "push exchange failed");
+            return diagnostic(4, &format!("{operation} exchange failed"));
         }
         Commit(
             StdioError::Published(_)
             | StdioError::Publication(Error::Unknown(_) | Error::PublishedUncertain(_)),
         ) => {
-            return unknown(4, "push completion unconfirmed");
+            return unknown(4, &format!("{operation} completion unconfirmed"));
         }
         Commit(StdioError::Publication(Error::Conflict(_))) => {
-            return diagnostic(6, "push destination conflict");
+            return diagnostic(6, &format!("{operation} destination conflict"));
         }
         Create(e)
         | Receive(ReceiveError::Checkpoint(e) | ReceiveError::Batch(batch::Error::Io(e)))
@@ -201,17 +215,17 @@ fn push_failure(error: lucifer_xfer::agent::PushError) -> ExitCode {
         Manifest(_)
         | Receive(ReceiveError::Batch(_))
         | Commit(StdioError::Publication(Error::Verification(_))) => {
-            return diagnostic(5, "push verification failed");
+            return diagnostic(5, &format!("{operation} verification failed"));
         }
     };
     match io.kind() {
         std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock => {
-            diagnostic(6, "push destination conflict")
+            diagnostic(6, &format!("{operation} destination conflict"))
         }
         std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
             diagnostic(7, "insufficient space")
         }
-        _ => diagnostic(9, "cannot store push"),
+        _ => diagnostic(9, &format!("cannot store {operation}")),
     }
 }
 
@@ -317,7 +331,6 @@ fn push(
         initiator::AuthenticatedPush,
         sender::linux::rooted::{RootedSource, StdioError},
     };
-    use std::io::ErrorKind;
 
     let Ok(absolute) = std::path::absolute(path) else {
         return diagnostic(9, "cannot resolve push source");
@@ -348,42 +361,116 @@ fn push(
     let status = finish(child, input, completed);
     let outcome = match result {
         Ok(outcome) => outcome,
-        Err(error) => {
-            return match error.kind() {
-                ErrorKind::Unsupported if error.is_exchange() => {
-                    diagnostic(8, "unsupported SSH agent protocol")
-                }
-                _ if error.is_exchange() => diagnostic(4, "push preparation failed"),
-                ErrorKind::AlreadyExists => diagnostic(6, "push conflicts with saved plan"),
-                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
-                    diagnostic(7, "insufficient space")
-                }
-                _ => diagnostic(9, "cannot save push to pending copy index"),
-            };
-        }
+        Err(error) => return preparation_failure(error.kind(), error.is_exchange(), "push"),
     };
     match outcome.transfer {
         Err(StdioError::Source(error)) => source_failure(error, "push"),
         Err(StdioError::OutcomeUnknown(_)) => unknown(4, "push completion unconfirmed"),
-        Ok(()) => {
-            let Ok(Some(plan)) = outcome.pending.plan() else {
-                let _ = writeln!(std::io::stderr(), "xfer: completed: cannot read saved plan");
-                return ExitCode::from(9);
-            };
-            let digest = blake3::Hash::from(*plan.manifest.file_digest());
-            let _ = writeln!(
-                std::io::stderr(),
-                "xfer: completed: job {:032x} blake3:{digest}",
-                attempt.job
-            );
-            if status.is_err() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "xfer: SSH shutdown failed after completion"
-                );
-                return ExitCode::from(4);
-            }
-            ExitCode::SUCCESS
-        }
+        Ok(()) => complete(
+            &outcome.pending,
+            status.err().map(|_| "SSH shutdown failed after completion"),
+        ),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn pull(
+    alias: &str,
+    name: &str,
+    path: &std::path::Path,
+    pending: PendingJob,
+    attempt: Attempt,
+    pair: lucifer_xfer::agent::PushPrincipals,
+) -> ExitCode {
+    use lucifer_xfer::{
+        initiator::{AuthenticatedPull, PullError},
+        manifest::wire::ReadError,
+        recovery::checkpoint::publication::{
+            StdioError,
+            linux::{RootedDestination, receiver::ReceiveNewError},
+        },
+    };
+
+    let Ok(destination) = RootedDestination::open_local(path) else {
+        return diagnostic(9, "cannot open pull destination");
+    };
+    let mut child = match ssh(alias) {
+        Ok(child) => child,
+        Err(error) => return failure(error),
+    };
+    let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
+    let mut input = child.stdout.take().unwrap();
+    let mut output = child.stdin.take().unwrap();
+    if let Err(error) = control::initiate_pull(&mut input, &mut output, attempt, name) {
+        drop(output);
+        let _ = finish(child, input, false);
+        return failure(error);
+    }
+    let result = AuthenticatedPull {
+        initiator: &pair.initiator,
+        agent: &pair.agent,
+        source: name.as_bytes(),
+        expected: None,
+    }
+    .receive_over_stdio(pending, attempt, destination, &mut input, &mut output);
+    drop(output);
+    let completed = result
+        .as_ref()
+        .is_ok_and(|outcome| outcome.transfer.is_ok());
+    let status = finish(child, input, completed);
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(PullError::Preparation(error)) => {
+            return preparation_failure(error.kind(), error.is_exchange(), "pull");
+        }
+        Err(PullError::Manifest(error)) => {
+            return match error.error() {
+                ReadError::Io(_) => diagnostic(4, "pull exchange failed"),
+                _ => diagnostic(5, "invalid pull manifest"),
+            };
+        }
+    };
+    match outcome.transfer {
+        Err(ReceiveNewError::Commit(StdioError::Published(_))) => {
+            complete(&outcome.pending, Some("cannot send pull completion"))
+        }
+        Err(error) => receive_failure(error, "pull"),
+        Ok(()) => complete(
+            &outcome.pending,
+            status.err().map(|_| "SSH shutdown failed after completion"),
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn preparation_failure(kind: std::io::ErrorKind, exchange: bool, operation: &str) -> ExitCode {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::Unsupported if exchange => diagnostic(8, "unsupported SSH agent protocol"),
+        _ if exchange => diagnostic(4, &format!("{operation} preparation failed")),
+        ErrorKind::AlreadyExists => {
+            diagnostic(6, &format!("{operation} conflicts with saved plan"))
+        }
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => diagnostic(7, "insufficient space"),
+        _ => diagnostic(9, &format!("cannot save {operation} to pending copy index")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
+    let Ok(Some(plan)) = pending.plan() else {
+        let _ = writeln!(std::io::stderr(), "xfer: completed: cannot read saved plan");
+        return ExitCode::from(9);
+    };
+    let digest = blake3::Hash::from(*plan.manifest.file_digest());
+    let _ = writeln!(
+        std::io::stderr(),
+        "xfer: completed: job {:032x} blake3:{digest}",
+        pending.job()
+    );
+    if let Some(message) = failure {
+        let _ = writeln!(std::io::stderr(), "xfer: {message}");
+        return ExitCode::from(4);
+    }
+    ExitCode::SUCCESS
 }

@@ -497,7 +497,7 @@ impl Drop for Home {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn configured_push_negotiates_file_transfer_and_rejects_invalid_settings() {
+fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let home = Home::new();
     lucifer_xfer::initiator::open_index_directory(&home.0).unwrap();
@@ -506,16 +506,18 @@ fn configured_push_negotiates_file_transfer_and_rejects_invalid_settings() {
     fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
     fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(home.0.join("source"), b"file").unwrap();
-    let run = || {
+    let push = ["push", "source", "configured:file"];
+    let pull = ["pull", "configured:file", "destination"];
+    let run = |args: [&str; 3]| {
         xfer()
             .current_dir(&home.0)
             .env("HOME", &home.0)
-            .args(["push", "source", "configured:file"])
+            .args(args)
             .output()
             .unwrap()
     };
     let hello = home.0.join("hello");
-    let failed = run();
+    let failed = run(push);
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
     assert!(failed.stderr.starts_with(b"xfer: job "));
@@ -526,13 +528,26 @@ fn configured_push_negotiates_file_transfer_and_rejects_invalid_settings() {
     );
     assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x05");
     fs::remove_file(&hello).unwrap();
+    let failed = run(pull);
+    assert_eq!(failed.status.code(), Some(4));
+    assert!(failed.stdout.is_empty());
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x03");
+    assert!(!home.0.join("destination").exists());
+    fs::remove_file(&hello).unwrap();
     fs::write(pair, b"invalid").unwrap();
-    let invalid = run();
+    let invalid = run(push);
     assert_eq!(invalid.status.code(), Some(9));
     assert!(invalid.stdout.is_empty());
     assert_eq!(
         invalid.stderr,
         b"xfer: unpublished: cannot read push principals\n"
+    );
+    assert!(!hello.exists());
+    let invalid = run(pull);
+    assert_eq!(invalid.status.code(), Some(9));
+    assert_eq!(
+        invalid.stderr,
+        b"xfer: unpublished: cannot read pull principals\n"
     );
     assert!(!hello.exists());
 }
