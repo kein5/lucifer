@@ -6,6 +6,7 @@ use std::{
     ffi::{CString, OsStr},
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
+    path::Path,
 };
 
 #[derive(Debug)]
@@ -16,11 +17,48 @@ pub enum StdioError {
     OutcomeUnknown(io::Error),
 }
 
+enum Anchor<'a> {
+    Borrowed(&'a File),
+    Owned(File),
+}
+
+impl Anchor<'_> {
+    fn file(&self) -> &File {
+        match self {
+            Self::Borrowed(root) => root,
+            Self::Owned(root) => root,
+        }
+    }
+}
+
 /// Retain the authorized root and relative name through final revalidation.
 pub struct RootedSource<'a> {
-    root: &'a File,
+    root: Anchor<'a>,
     path: CString,
     source: Source,
+}
+
+impl RootedSource<'static> {
+    /// Resolve a local push from the working directory or filesystem root.
+    /// The source must stay on the same mount as that directory.
+    pub fn plan_local(path: &Path, expected: Option<&Digest>) -> Result<Self, Error> {
+        use crate::recovery::checkpoint::publication::is_staging_name;
+
+        let bytes = path.as_os_str().as_bytes();
+        let (anchor, name) = match bytes.strip_prefix(b"/") {
+            Some(rest) => ("/", rest),
+            None => (".", bytes),
+        };
+        if name.rsplit(|&b| b == b'/').next() == Some(b".")
+            || name.split(|&b| b == b'/').any(|part| {
+                matches!(part, b"" | b"..") || is_staging_name(&String::from_utf8_lossy(part))
+            })
+        {
+            return Err(Error::Unsupported);
+        }
+        let root = File::open(anchor).map_err(Error::Io)?;
+        Self::resolve(Anchor::Owned(root), name, expected)
+    }
 }
 
 impl<'a> RootedSource<'a> {
@@ -37,6 +75,11 @@ impl<'a> RootedSource<'a> {
         {
             return Err(Error::Unsupported);
         }
+        Self::resolve(Anchor::Borrowed(root), name, expected)
+    }
+
+    fn resolve(anchor: Anchor<'a>, name: &[u8], expected: Option<&Digest>) -> Result<Self, Error> {
+        let root = anchor.file();
         let path = CString::new(name).map_err(|_| Error::Unsupported)?;
         // Inspect the type without activating a device or waiting on a FIFO.
         let probe = lookup(root, &path, libc::O_PATH).map_err(Error::Io)?;
@@ -53,7 +96,11 @@ impl<'a> RootedSource<'a> {
         Stamp::capture(&meta).check(&file.metadata().map_err(Error::Io)?)?;
         let source = Source::plan(file, expected)?;
         source.before.check(&meta)?;
-        Ok(Self { root, path, source })
+        Ok(Self {
+            root: anchor,
+            path,
+            source,
+        })
     }
 
     pub fn canonical(&self) -> &[u8] {
@@ -66,7 +113,7 @@ impl<'a> RootedSource<'a> {
         send: impl FnOnce(&mut Sender<'_, File>) -> Result<(), crate::sender::Error>,
     ) -> Result<SourceConfirmation, Error> {
         self.source.transfer(attempt, send, || {
-            lookup(self.root, &self.path, libc::O_PATH)?.metadata()
+            lookup(self.root.file(), &self.path, libc::O_PATH)?.metadata()
         })
     }
 
@@ -184,6 +231,54 @@ mod tests {
         fs,
         os::unix::{fs::symlink, net::UnixListener},
     };
+
+    #[test]
+    fn local_push_rechecks_the_native_path_from_the_working_directory() -> io::Result<()> {
+        let dir = std::path::PathBuf::from(format!("./lucifer-push-{}", std::process::id()));
+        let path = dir.join("sub").join(OsStr::from_bytes(b"data-\xff"));
+        fs::create_dir(&dir)?;
+        fs::create_dir(dir.join("sub"))?;
+        fs::write(&path, b"abc")?;
+        let expected = blake3::hash(b"abc");
+        let plan = || RootedSource::plan_local(&path, Some(expected.as_bytes())).unwrap();
+        plan()
+            .transfer(Attempt { job: 1, nonce: 1 }, |_| Ok(()))
+            .unwrap();
+        let planned = plan();
+        fs::rename(dir.join("sub"), dir.join("moved"))?;
+        fs::create_dir(dir.join("sub"))?;
+        fs::write(&path, b"abc")?;
+        let result = planned.transfer(Attempt { job: 1, nonce: 2 }, |_| Ok(()));
+        fs::remove_dir_all(dir)?;
+        assert!(matches!(result, Err(Error::Changed)), "{:?}", result.err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_push_rejects_ambiguous_and_internal_paths() {
+        for path in [
+            "",
+            "a/../b",
+            "a//b",
+            "a/.",
+            "a/",
+            "/.lucifer/jobs",
+            "//file",
+        ] {
+            assert!(
+                matches!(
+                    RootedSource::plan_local(Path::new(path), None),
+                    Err(Error::Unsupported)
+                ),
+                "{path}"
+            );
+        }
+        let path = Path::new(OsStr::from_bytes(b"./.lucifer-partial-\xff"));
+        assert!(matches!(
+            RootedSource::plan_local(path, None),
+            Err(Error::Unsupported)
+        ));
+    }
 
     #[test]
     fn reject_traversal_links_and_nonregular_files() {
