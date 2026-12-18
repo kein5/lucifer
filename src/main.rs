@@ -352,25 +352,58 @@ fn push(
     }
     .send_over_stdio(pending, attempt, source, &mut input, &mut output);
     drop(output);
-    let completed = result
-        .as_ref()
-        .is_ok_and(|outcome| outcome.transfer.is_ok());
-    let status = finish(child, input, completed);
-    let outcome = match result {
-        Ok(outcome) => outcome,
-        Err(error) => return preparation_failure(error.kind(), error.is_exchange(), "push"),
-    };
-    push_result(&outcome.pending, outcome.transfer, status)
+    match result {
+        Ok(outcome) => push_result(&outcome.pending, outcome.transfer, child, input, true),
+        Err(error) => {
+            let _ = finish(child, input, false);
+            preparation_failure(error.kind(), error.is_exchange(), "push")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn receiver_exit(child: &mut Child) -> Option<i32> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            return status.code();
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn push_result(
     pending: &PendingJob,
     transfer: Result<(), lucifer_xfer::sender::linux::rooted::StdioError>,
-    status: std::io::Result<()>,
+    mut child: Child,
+    input: ChildStdout,
+    transferring: bool,
 ) -> ExitCode {
-    use lucifer_xfer::sender::linux::rooted::StdioError;
+    use lucifer_xfer::sender::{
+        Error::Transport,
+        linux::{Error::Send, rooted::StdioError},
+    };
 
+    if transferring
+        && matches!(
+            &transfer,
+            Err(StdioError::Source(Send(Transport(error))) | StdioError::OutcomeUnknown(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof
+        )
+    {
+        match receiver_exit(&mut child) {
+            Some(6) => return diagnostic(6, "push destination conflict"),
+            Some(7) => return diagnostic(7, "insufficient space"),
+            _ => {}
+        }
+    }
+    let status = finish(child, input, transfer.is_ok());
     match transfer {
         Err(StdioError::Source(error)) => source_failure(error, "push"),
         Err(StdioError::OutcomeUnknown(_)) => unknown(4, "push completion unconfirmed"),
@@ -417,13 +450,14 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     };
     let mut input = child.stdout.take().unwrap();
     let mut output = child.stdin.take().unwrap();
+    let mut transferring = false;
     let result = query.resume_over_stdio(&mut input, &mut output, || {
+        transferring = true;
         let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", pending.job());
         RootedSource::plan_local(path, None)
     });
     drop(output);
-    let status = finish(child, input, result.is_ok());
-    push_result(pending, result, status)
+    push_result(pending, result, child, input, transferring)
 }
 
 #[cfg(target_os = "linux")]
