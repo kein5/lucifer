@@ -4,7 +4,10 @@ use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_p
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
-        publication::linux::receiver::{ReceiveControl, ReceiveNewError, receive_new_over_stdio},
+        publication::linux::{
+            RootedDestination,
+            receiver::{ReceiveControl, ReceiveNewError, receive_new_over_stdio},
+        },
     },
     journal::header,
     reconcile::{Binding, Direction},
@@ -309,21 +312,27 @@ impl PendingJob {
         Ok(StdioOutcome { pending, transfer })
     }
 
-    /// Supply the authenticated binding and parent after reading manifest 2
+    /// Supply the authenticated binding and destination after reading manifest 2
     /// with the attempt from request 1. The sender must expect completion 3.
     /// Query a started job before requesting another manifest.
     pub fn pull_over_stdio(
         self,
         binding: Binding<'_>,
         attempt: Attempt,
-        parent: File,
+        destination: RootedDestination<'_>,
         canonical: &[u8],
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<StdioOutcome<ReceiveNewError>, PreparationError> {
+        if let Err(error) = destination.validate_binding(&binding) {
+            return Err(PreparationError {
+                error,
+                _index: self.index,
+            });
+        }
         let pending = self.prepare_stdio(Direction::Pull, &binding, attempt, canonical)?;
         let transfer = receive_new_over_stdio(
-            parent,
+            destination,
             binding,
             canonical,
             attempt.nonce,
