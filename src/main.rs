@@ -1,11 +1,7 @@
-#[cfg(target_os = "linux")]
-mod control;
-
-#[cfg(target_os = "linux")]
-use control::Operation;
-use lucifer_xfer::recovery::checkpoint::publication::is_staging_name;
+use lucifer_xfer::valid_name;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
+    control::{self, Operation},
     initiator::{PendingJob, open_index_directory, valid_local_path},
     recovery::{checkpoint::batch::Attempt, reconcile::Direction},
 };
@@ -115,29 +111,6 @@ fn remote(value: &OsStr) -> Option<(&str, &str)> {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && valid_name(name))
     .then_some((alias, name))
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.contains([':', '*', '?', '\0'])
-        && name.split(['/', '\\']).all(|part| {
-            !matches!(part, "" | "." | "..") && !reserved_device(part) && !is_staging_name(part)
-        })
-}
-
-fn reserved_device(part: &str) -> bool {
-    let stem = part.split_once('.').map_or(part, |(stem, _)| stem);
-    let Some((prefix, suffix)) = stem.trim_end_matches(' ').split_at_checked(3) else {
-        return false;
-    };
-    match suffix {
-        "" => ["CON", "PRN", "AUX", "NUL"]
-            .iter()
-            .any(|name| prefix.eq_ignore_ascii_case(name)),
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => {
-            prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
-        }
-        _ => false,
-    }
 }
 
 #[cfg(target_os = "linux")]
