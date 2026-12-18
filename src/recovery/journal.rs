@@ -38,32 +38,42 @@ pub struct Replay {
     pub valid_bytes: usize,
 }
 
-/// Replay one checkpoint stream after validating the job binding separately.
-/// Preserve the original evidence. Only complete records advance valid_bytes.
-pub fn replay(layout: Layout, previous: u64, bytes: &[u8]) -> io::Result<Replay> {
-    let invalid = io::ErrorKind::InvalidData;
-    // Scratch space for duplicate detection only. Replay never exports this bitmap.
-    let mut seen = Bitmap::new(layout.count(), 0, [0; 32]);
-    let mut result = Replay {
-        generation: previous,
-        recorded: Vec::new(),
-        valid_bytes: 0,
-    };
-    for record in bytes.chunks(RECORD) {
-        let generation = result.generation.checked_add(1).ok_or(invalid)?;
+pub(super) struct ReplayState {
+    pub(super) result: Replay,
+    layout: Layout,
+    seen: Bitmap,
+}
+
+impl ReplayState {
+    pub(super) fn new(layout: Layout, previous: u64) -> Self {
+        Self {
+            result: Replay {
+                generation: previous,
+                recorded: Vec::new(),
+                valid_bytes: 0,
+            },
+            layout,
+            seen: Bitmap::new(layout.count(), 0, [0; 32]),
+        }
+    }
+
+    pub(super) fn delta(&mut self, record: &[u8]) -> io::Result<()> {
+        let invalid = io::ErrorKind::InvalidData;
+        let layout = self.layout;
+        let generation = self.result.generation.checked_add(1).ok_or(invalid)?;
         let mut prefix = [0; 12];
         prefix[..4].copy_from_slice(b"LCP1");
         prefix[4..].copy_from_slice(&generation.to_be_bytes());
         let n = record.len().min(prefix.len());
-        if record[..n] != prefix[..n] || result.recorded.len() == layout.count() as usize {
+        if record[..n] != prefix[..n] || self.result.recorded.len() == layout.count() as usize {
             return Err(invalid.into());
         }
         if record.len() < HEADER {
-            break;
+            return Ok(());
         }
         let count = usize::from(record[12]);
         if !(1..=MAX_BATCH).contains(&count)
-            || result.recorded.len() + count > layout.count() as usize
+            || self.result.recorded.len() + count > layout.count() as usize
         {
             return Err(invalid.into());
         }
@@ -72,35 +82,85 @@ pub fn replay(layout: Layout, previous: u64, bytes: &[u8]) -> io::Result<Replay>
         let (indices, partial) = record[HEADER..end.min(record.len())].as_chunks::<4>();
         for (slot, raw) in batch.iter_mut().zip(indices) {
             let index = u32::from_be_bytes(*raw);
-            if index >= layout.count() || seen.has(index) {
+            if index >= layout.count() || self.seen.has(index) {
                 return Err(invalid.into());
             }
-            seen.set(index, true);
+            self.seen.set(index, true);
             *slot = index;
         }
         if record.len() < end {
             // A torn big-endian index must still admit a legal completion.
             if !partial.is_empty()
-                && !seen
+                && !self
+                    .seen
                     .missing()
                     .any(|index| index.to_be_bytes().starts_with(partial))
             {
                 return Err(invalid.into());
             }
-            break;
+            return Ok(());
         }
         let canonical = encode(layout, generation, &batch[..count]).map_err(|_| invalid)?;
         if record != &canonical[..record.len()] {
             return Err(invalid.into());
         }
         if record.len() < RECORD {
-            break;
+            return Ok(());
         }
-        result.recorded.extend_from_slice(&batch[..count]);
-        result.generation = generation;
-        result.valid_bytes += RECORD;
+        self.result.recorded.extend_from_slice(&batch[..count]);
+        self.result.generation = generation;
+        self.result.valid_bytes += RECORD;
+        Ok(())
     }
-    Ok(result)
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn correct(
+        &mut self,
+        rest: &[u8],
+        journal_prefix_hasher: &blake3::Hasher,
+    ) -> io::Result<()> {
+        let invalid = io::ErrorKind::InvalidData;
+        let generation = self.result.generation.checked_add(1).ok_or(invalid)?;
+        let mut expected = [b"LCS1".as_slice(), &generation.to_be_bytes()].concat();
+        let body = expected.len() + self.seen.bits.len();
+        let len = body + blake3::OUT_LEN;
+        let rest = &rest[..rest.len().min(len)];
+        let bits = rest
+            .get(expected.len()..body.min(rest.len()))
+            .unwrap_or_default();
+        expected.extend(
+            bits.iter()
+                .zip(&self.seen.bits)
+                .map(|(bit, seen)| bit & seen),
+        );
+        if expected.len() == body {
+            let checksum = journal_prefix_hasher.clone().update(&expected).finalize();
+            expected.extend(checksum.as_bytes());
+        }
+        if !expected.starts_with(rest) {
+            return Err(invalid.into());
+        }
+        if rest.len() < len {
+            return Ok(());
+        }
+        self.seen.bits.copy_from_slice(bits);
+        self.result.recorded = (0..self.layout.count())
+            .filter(|&index| self.seen.has(index))
+            .collect();
+        self.result.generation = generation;
+        self.result.valid_bytes += len;
+        Ok(())
+    }
+}
+
+/// Replay one checkpoint stream after validating the job binding separately.
+/// Preserve the original evidence. Only complete records advance valid_bytes.
+pub fn replay(layout: Layout, previous: u64, bytes: &[u8]) -> io::Result<Replay> {
+    let mut state = ReplayState::new(layout, previous);
+    for record in bytes.chunks(RECORD) {
+        state.delta(record)?;
+    }
+    Ok(state.result)
 }
 
 #[cfg(test)]
