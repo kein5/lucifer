@@ -109,10 +109,12 @@ does not change: a transfer that does not ask for the fast mode gets the
 full verified behavior, and nothing selects the fast mode implicitly, by
 route, by size, or by fallback.
 
-Which release carries it is not settled yet. A design proposal has to name
-the placement before implementation, because 0.4.0 already holds the speed
-work while real use in 0.2.0 may want it sooner. That proposal also owes
-the substance, with measurements rather than intuition:
+Decision set 407 (2026-12-19) places it in 0.4.0, the release that already
+holds the speed work, rather than in a 0.2.x after real-machine acceptance.
+0.2.0 therefore concentrates on the first Windows acceptance, and 0.3.0
+fixes the shape of multi-file results before the mode's own result meaning
+is frozen. The mode does not depend on the QUIC gate. The design proposal
+(#581) owes the substance, with measurements rather than intuition:
 
 - Exactly which checks the mode skips, among the planning-time hash, the
   per-checkpoint sync, and the full readback before publishing, and how
