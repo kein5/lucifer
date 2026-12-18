@@ -98,28 +98,48 @@ impl<S: StageStore> Coordinator<S> {
     /// Receive missing chunks on a fresh stream. On failure, recover the stage
     /// before retrying. Success still requires source confirmation and readback.
     pub fn receive_all(
+        self,
+        manifest: &Manifest<'_>,
+        input: impl Read,
+        output: impl Write,
+    ) -> Result<Self, ReceiveError> {
+        self.receive_stream(manifest, input, output, false)
+    }
+
+    pub(super) fn receive_stream(
         mut self,
         manifest: &Manifest<'_>,
         mut input: impl Read,
         mut output: impl Write,
+        prefetch: bool,
     ) -> Result<Self, ReceiveError> {
         if self.requests.ended || self.requests.last != 0 {
             return Err(ReceiveError::Batch(Error::WrongAttempt));
         }
         let attempt = self.attempt();
         let mut batch = self.batch(manifest).map_err(ReceiveError::Batch)?;
-        for index in 0..manifest.layout().count() {
-            if batch.receiver.map.has(index) {
-                continue;
-            }
+        let mut indices = 0..manifest.layout().count();
+        let mut next = |batch: &mut Batch<'_, S>| {
+            let Some(index) = indices.find(|&i| !batch.receiver.map.has(i)) else {
+                return Ok(None);
+            };
             let request = batch.request(attempt, index).map_err(ReceiveError::Batch)?;
             chunk::request(&mut output, request).map_err(ReceiveError::Transport)?;
+            Ok::<_, ReceiveError>(Some(request))
+        };
+        let mut current = next(&mut batch)?;
+        while let Some(request) = current {
             let bytes = chunk::read_reply(&mut input, request, manifest.layout())
                 .map_err(ReceiveError::Transport)?;
+            // On SSH, overlap one reply with verification and both syncs. Wait
+            // for the entire current payload before writing to the reverse pipe.
+            // Even a failed lookahead must not discard a complete good reply.
+            let ahead = prefetch.then(|| next(&mut batch));
             batch
                 .receive(request, &bytes)
                 .map_err(ReceiveError::Batch)?;
             batch.flush().map_err(ReceiveError::Checkpoint)?;
+            current = ahead.unwrap_or_else(|| next(&mut batch))?;
         }
         drop(batch);
         chunk::finish(output, attempt, self.requests.last).map_err(ReceiveError::Transport)?;
@@ -450,12 +470,13 @@ mod tests {
             },
         )
         .unwrap();
+        let both = expected.clone();
         chunk::finish(&mut expected, ATTEMPT, 2).unwrap();
         let mut replies = Vec::new();
         let mut sender = crate::sender::Sender::new(&mut source, &manifest, ATTEMPT);
         chunk::serve_all(&expected[..], &mut replies, &mut sender).unwrap();
 
-        for fail_sync in [false, true] {
+        for (prefetch, fail_sync) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut store = Store {
                 fail_sync,
                 data: Cursor::new(data.clone()),
@@ -467,12 +488,22 @@ mod tests {
                 recover(&saved, &saved, &manifest, &mut store.data, &[1], |_| Ok(())).unwrap();
             let receiver = Coordinator::new(store, map, 0, ATTEMPT.nonce);
             let mut output = Vec::new();
-            let result = receiver.receive_all(&manifest, &replies[..], &mut output);
+            let mut input = &replies[..];
+            let result = if prefetch {
+                receiver.receive_stream(&manifest, &mut input, &mut output, true)
+            } else {
+                receiver.receive_all(&manifest, &mut input, &mut output)
+            };
             if fail_sync {
                 assert!(
                     matches!(result, Err(ReceiveError::Checkpoint(e)) if e.kind() == io::ErrorKind::StorageFull)
                 );
-                assert_eq!(output, first_only);
+                assert_eq!(
+                    output,
+                    if prefetch { &both } else { &first_only }.as_slice()
+                );
+                // The second reply (48-byte header and one byte) stays unread.
+                assert_eq!(input.len(), 49);
             } else {
                 let complete = result.unwrap();
                 assert_eq!(output, expected);
@@ -481,6 +512,39 @@ mod tests {
                 assert_eq!(complete.store.data.into_inner(), data);
             }
         }
+    }
+
+    #[test]
+    fn failed_prefetch_still_attempts_to_checkpoint_the_current_reply() {
+        let data = vec![7; CHUNK_SIZE as usize + 1];
+        let encoded = plan(
+            &mut &data[..],
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let request = Request {
+            attempt: ATTEMPT,
+            number: 1,
+            index: 0,
+        };
+        let mut frame = Vec::new();
+        chunk::request(&mut frame, request).unwrap();
+        let mut source = Cursor::new(&data);
+        let mut sender = crate::sender::Sender::new(&mut source, &manifest, ATTEMPT);
+        let mut reply = Vec::new();
+        chunk::serve(&frame[..], &mut reply, &mut sender).unwrap();
+
+        // Only the first request fits. The sync error must still surface.
+        let mut output = vec![0; frame.len()];
+        let mut coordinator = receiver(&manifest);
+        coordinator.store.fail_sync = true;
+        assert!(matches!(
+            coordinator.receive_stream(&manifest, &reply[..], &mut output[..], true),
+            Err(ReceiveError::Checkpoint(e)) if e.kind() == io::ErrorKind::StorageFull
+        ));
+        assert_eq!(output, frame);
     }
 
     #[test]

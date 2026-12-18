@@ -96,7 +96,7 @@ pub(crate) fn receive_and_commit(
     output: &mut impl io::Write,
 ) -> Result<(), ReceiveNewError> {
     receiver
-        .receive_all(manifest, &mut *input, &mut *output)
+        .receive_stream(manifest, &mut *input, &mut *output, true)
         .map_err(ReceiveNewError::Receive)?
         .commit_over_stdio(manifest, expected, number, input, output)
         .map_err(ReceiveNewError::Commit)
