@@ -16,7 +16,11 @@ fn xfer() -> Command {
 }
 
 fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
-    let output = xfer().args(args).output().unwrap();
+    check_command(&mut xfer(), args, code);
+}
+
+fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code: i32) {
+    let output = command.args(args).output().unwrap();
     assert_eq!(output.status.code(), Some(code), "{args:?}");
     assert!(output.stdout.is_empty());
     let message = String::from_utf8(output.stderr).unwrap();
@@ -63,18 +67,24 @@ fn non_utf8_local_paths_still_obey_operand_rules() {
     use std::os::unix::ffi::OsStrExt;
 
     let remote = OsStr::new("lab:remote-secret");
-    for (local, code) in [
-        (OsStr::from_bytes(b"secret-\xff"), 8),
+    let pull_non_utf8_leaf = if cfg!(target_os = "linux") { 2 } else { 8 };
+    for (local, push, pull) in [
+        (OsStr::from_bytes(b"secret-\xff"), 8, pull_non_utf8_leaf),
+        (OsStr::from_bytes(b"dir-\xff/secret"), 8, 8),
         #[cfg(target_os = "linux")]
-        (OsStr::from_bytes(b"secret-\xff/"), 2),
-        (OsStr::from_bytes(b"./lab:secret-\xff"), 8),
-        (OsStr::from_bytes(b"C:/secret-\xff"), 8),
-        (OsStr::from_bytes(b"lab:secret-\xff"), 2),
-        (OsStr::from_bytes(b"lab\xff:secret"), 2),
-        (OsStr::from_bytes(b"-secret-\xff"), 2),
+        (OsStr::from_bytes(b"secret-\xff/"), 2, 2),
+        (
+            OsStr::from_bytes(b"./lab:secret-\xff"),
+            8,
+            pull_non_utf8_leaf,
+        ),
+        (OsStr::from_bytes(b"C:/secret-\xff"), 8, pull_non_utf8_leaf),
+        (OsStr::from_bytes(b"lab:secret-\xff"), 2, 2),
+        (OsStr::from_bytes(b"lab\xff:secret"), 2, 2),
+        (OsStr::from_bytes(b"-secret-\xff"), 2, 2),
     ] {
-        check(&[OsStr::new("push"), local, remote], code);
-        check(&[OsStr::new("pull"), remote, local], code);
+        check(&[OsStr::new("push"), local, remote], push);
+        check(&[OsStr::new("pull"), remote, local], pull);
     }
 }
 
@@ -313,11 +323,26 @@ fn remote_paths_reject_reserved_device_components() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn local_directory_operands_fail_before_ssh() {
-    for local in [".", "..", "dir/", "dir/.", "dir/.."] {
-        check(&["push", local, "missing:secret"], 2);
-        check(&["pull", "missing:secret", local], 2);
+fn invalid_local_operands_fail_before_index_creation() {
+    let home = Home::new();
+    let reject = |args: &[&str]| check_command(xfer().env("HOME", &home.0), args, 2);
+    for local in [
+        ".",
+        "..",
+        "dir/",
+        "dir/.",
+        "dir/..",
+        "dir/../secret",
+        "dir//secret",
+        "//secret",
+        "dir/.LuCiFeR/secret",
+        ".lucifer-partial-secret",
+    ] {
+        reject(&["push", local, "missing:secret"]);
+        reject(&["pull", "missing:secret", local]);
     }
+    assert!(!home.0.join(".xfer").exists());
+    check(&["pull", "lab:file", "/dir/.lucifer.txt"], 8);
     check(&["push", "dir/./file", "missing:secret"], 4);
 }
 

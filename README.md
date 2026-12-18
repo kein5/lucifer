@@ -30,6 +30,12 @@ name appears only after the receiver has verified the whole file.
 `HOME` path to a directory you own. Disable group and
 other write permissions on the directory. Neither the home directory itself
 nor `.xfer` may be a symlink.
+
+Before opening the index, Linux rejects local paths with repeated slashes,
+`..` components, or internal names such as `.lucifer`. The path must end in a
+file name. For `pull`, that name must be UTF-8. Parent directories and `push`
+sources can use non-UTF-8 names. Invalid operands return `2`.
+
 Retries reuse the saved job ID with a fresh attempt nonce. After the greeting,
 the CLI sends both identifiers, the direction and the remote file name.
 The agent replies that transfer is unavailable. No file

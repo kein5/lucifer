@@ -27,6 +27,13 @@ use std::{
     path::{self, Path},
 };
 
+/// Check transfer path components without opening the file or its parent.
+pub fn valid_local_path(direction: Direction, path: &Path) -> bool {
+    crate::linux::local_path(path).is_some()
+        && (direction == Direction::Push
+            || path.file_name().is_some_and(|name| name.to_str().is_some()))
+}
+
 /// Holds the exclusive request lock until drop.
 pub struct PendingJob {
     job: u128,

@@ -42,21 +42,9 @@ impl RootedSource<'static> {
     /// Resolve a local push from the working directory or filesystem root.
     /// The source must stay on the same mount as that directory.
     pub fn plan_local(path: &Path, expected: Option<&Digest>) -> Result<Self, Error> {
-        use crate::recovery::checkpoint::publication::is_staging_name;
         use std::os::unix::fs::OpenOptionsExt;
 
-        let bytes = path.as_os_str().as_bytes();
-        let (anchor, name) = match bytes.strip_prefix(b"/") {
-            Some(rest) => ("/", rest),
-            None => (".", bytes),
-        };
-        if name.rsplit(|&b| b == b'/').next() == Some(b".")
-            || name.split(|&b| b == b'/').any(|part| {
-                matches!(part, b"" | b"..") || is_staging_name(&String::from_utf8_lossy(part))
-            })
-        {
-            return Err(Error::Unsupported);
-        }
+        let (anchor, name) = crate::linux::local_path(path).ok_or(Error::Unsupported)?;
         let root = File::options()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY)

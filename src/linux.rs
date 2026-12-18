@@ -6,6 +6,26 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
 };
 
+pub(crate) fn local_path(path: &std::path::Path) -> Option<(&'static str, &[u8])> {
+    use crate::recovery::checkpoint::publication::is_staging_name;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    let (anchor, name) = match bytes.strip_prefix(b"/") {
+        Some(rest) => ("/", rest),
+        None => (".", bytes),
+    };
+    if name.contains(&0)
+        || name.rsplit(|&b| b == b'/').next() == Some(b".")
+        || name.split(|&b| b == b'/').any(|part| {
+            matches!(part, b"" | b"..") || is_staging_name(&String::from_utf8_lossy(part))
+        })
+    {
+        return None;
+    }
+    Some((anchor, name))
+}
+
 pub(crate) fn lookup(root: &File, path: &CStr, flags: libc::c_int) -> io::Result<File> {
     // SAFETY: open_how contains only unsigned integers. Zero all fields so
     // future kernel extensions remain disabled.

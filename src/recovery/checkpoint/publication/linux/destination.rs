@@ -1,10 +1,6 @@
 use super::{Binding, File, io, stage::destination_name};
 use crate::linux::{lookup, validate_directory};
-use std::{
-    ffi::CString,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::Path,
-};
+use std::{ffi::CString, os::unix::fs::MetadataExt, path::Path};
 
 /// The private parent of a final name, held through commit.
 pub struct RootedDestination<'a> {
@@ -27,23 +23,12 @@ impl<'a> RootedDestination<'a> {
     /// Resolve a local pull beneath the working directory or filesystem root.
     /// Mount crossings are forbidden. Only the final name must be UTF-8.
     pub fn open_local(path: &'a Path) -> io::Result<Self> {
-        use crate::recovery::checkpoint::publication::is_staging_name;
-
-        let bytes = path.as_os_str().as_bytes();
-        let (anchor, relative) = match bytes.strip_prefix(b"/") {
-            Some(rest) => ("/", rest),
-            None => (".", bytes),
-        };
+        let (anchor, relative) =
+            crate::linux::local_path(path).ok_or(io::ErrorKind::InvalidInput)?;
         let mut parts = relative.rsplitn(2, |&b| b == b'/');
         let final_name =
             std::str::from_utf8(parts.next().unwrap()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        destination_name(final_name)?;
         let directory = parts.next().unwrap_or(b".");
-        for part in directory.split(|&b| b == b'/') {
-            if matches!(part, b"" | b"..") || is_staging_name(&String::from_utf8_lossy(part)) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-        }
         Self::resolve(&File::open(anchor)?, directory, final_name)
     }
 
@@ -114,7 +99,7 @@ mod tests {
 
     #[test]
     fn local_pull_keeps_native_parent_bytes_and_a_utf8_leaf() -> io::Result<()> {
-        use std::ffi::OsStr;
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
         let local = super::super::tests::LocalDir::create("local")?;
         let dir = &local.0;
