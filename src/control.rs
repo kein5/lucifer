@@ -1,13 +1,11 @@
 //! SSH stdio negotiation. Every frame is a u32 BE body length (at most 65536) and a body.
 //! Hello is `XFER`, one version byte and one feature byte. The request starts with
-//! a fresh 16-byte job ID and 16-byte attempt nonce, followed by the u64 BE
+//! a persistent 16-byte job ID and fresh 16-byte attempt nonce, followed by the u64 BE
 //! request number, a direction byte and a UTF-8 name. The reply echoes the first 40 bytes
 //! and adds a status byte.
 
-use std::{
-    fs::File,
-    io::{self, ErrorKind, Read, Write},
-};
+use lucifer_xfer::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
+use std::io::{self, ErrorKind, Read, Write};
 
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const MAX_FRAME: usize = 65536;
@@ -18,21 +16,17 @@ const PUSH: u8 = 1;
 const PULL: u8 = 2;
 const UNSUPPORTED: u8 = 8;
 
-pub enum Direction {
-    Push,
-    Pull,
-}
-
 pub fn initiate(
     mut input: impl Read,
     mut output: impl Write,
+    attempt: Attempt,
     direction: Direction,
     name: &str,
 ) -> io::Result<()> {
     write_frame(&mut output, HELLO)?;
     check_hello(&read_frame(&mut input)?)?;
-    let mut request = vec![0; 32];
-    File::open("/dev/urandom")?.read_exact(&mut request)?;
+    let mut request = attempt.job.to_be_bytes().to_vec();
+    request.extend(attempt.nonce.to_be_bytes());
     request.extend(REQUEST_NUMBER.to_be_bytes());
     request.push(match direction {
         Direction::Push => PUSH,
