@@ -8,9 +8,9 @@
 //! pull with status 0 and serves manifest 2 and completion 3 on the same streams.
 //! Other operations and base-only requests get status 8. Failed preparation closes the stream.
 
-use lucifer_xfer::agent::{AgentRoot, PrepareError, Prepared, open_account_directory};
-use lucifer_xfer::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
-use lucifer_xfer::sender::linux::rooted::StdioError;
+use crate::agent::{AgentRoot, PrepareError, Prepared, open_account_directory};
+use crate::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
+use crate::sender::linux::rooted::StdioError;
 use std::io::{self, ErrorKind, Read, Write};
 
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
@@ -32,6 +32,7 @@ pub enum Operation {
     QueryPush,
 }
 
+/// A successful base exchange confirms that the agent returned status 8 (unsupported).
 pub fn initiate(
     mut input: impl Read,
     mut output: impl Write,
@@ -39,15 +40,48 @@ pub fn initiate(
     operation: Operation,
     name: &str,
 ) -> io::Result<()> {
-    write_frame(&mut output, HELLO)?;
-    check_hello(&read_frame(&mut input)?)?;
     let request = CopyRequest {
         attempt,
         operation,
         name,
     };
-    write_frame(&mut output, &request.encode())?;
-    if read_frame(&mut input)? == reply(attempt, UNSUPPORTED) {
+    negotiate(&mut input, &mut output, HELLO, request, UNSUPPORTED)
+}
+
+/// Use an attempt from a pending job that has not started. Bind the same remote
+/// source and attempt when receiving the file.
+/// After this succeeds, pass the same streams to [`crate::initiator::AuthenticatedPull::receive_over_stdio`].
+pub fn initiate_pull(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    attempt: Attempt,
+    name: &str,
+) -> io::Result<()> {
+    let request = CopyRequest {
+        attempt,
+        operation: Operation::Pull,
+        name,
+    };
+    negotiate(input, output, PULL_HELLO, request, ACCEPTED)
+}
+
+fn negotiate(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    hello: &[u8; 6],
+    request: CopyRequest,
+    status: u8,
+) -> io::Result<()> {
+    if request.name.len() > MAX_NAME || !crate::valid_name(request.name) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid remote name",
+        ));
+    }
+    write_frame(output, hello)?;
+    check_hello(&read_frame(input)?, hello)?;
+    write_frame(output, &request.encode())?;
+    if read_frame(input)? == reply(request.attempt, status) {
         Ok(())
     } else {
         Err(invalid("unexpected reply"))
@@ -82,7 +116,7 @@ fn serve_from(
     let pull = hello == PULL_HELLO;
     write_frame(&mut output, if pull { PULL_HELLO } else { HELLO })?;
     if !pull {
-        check_hello(&hello)?;
+        check_hello(&hello, HELLO)?;
     }
     let request = read_frame(&mut input)?;
     let request = CopyRequest::decode(&request).ok_or_else(|| invalid("malformed request"))?;
@@ -162,9 +196,9 @@ fn reply(attempt: Attempt, status: u8) -> Vec<u8> {
     reply
 }
 
-fn check_hello(body: &[u8]) -> io::Result<()> {
+fn check_hello(body: &[u8], expected: &[u8]) -> io::Result<()> {
     match body {
-        _ if body == HELLO => Ok(()),
+        _ if body == expected => Ok(()),
         [b'X', b'F', b'E', b'R', _, _] => Err(io::Error::new(
             ErrorKind::Unsupported,
             "unsupported version or features",
@@ -201,16 +235,10 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lucifer_xfer::{
+    use crate::{
         agent::Access,
-        manifest::{Manifest, wire},
-        recovery::{
-            checkpoint::publication::linux::{
-                RootedDestination,
-                receiver::{ReceiveControl, receive_new_over_stdio},
-            },
-            reconcile::Binding,
-        },
+        initiator::{AuthenticatedPull, PendingJob},
+        recovery::checkpoint::publication::linux::RootedDestination,
     };
     use std::{
         fs::{self, File},
@@ -254,6 +282,72 @@ mod tests {
         input
     }
 
+    fn pull_from(hello: &[u8], status: &[u8]) -> io::Result<Vec<u8>> {
+        let mut agent = Vec::new();
+        write_frame(&mut agent, hello)?;
+        write_frame(&mut agent, status)?;
+        let mut sent = Vec::new();
+        initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").map(|()| sent)
+    }
+
+    #[test]
+    fn invalid_remote_names_fail_before_the_first_byte() {
+        for name in ["../file", &"x".repeat(MAX_NAME + 1)] {
+            let mut sent = Vec::new();
+            let error = initiate_pull(&mut io::empty(), &mut sent, ATTEMPT, name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(sent.is_empty());
+            let error =
+                initiate(io::empty(), &mut sent, ATTEMPT, Operation::Push, name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn pull_initiation_refuses_an_agent_without_exactly_the_pull_feature() {
+        for hello in [HELLO, b"XFER\x01\x07", b"XFER\x02\x03"] {
+            let mut agent = Vec::new();
+            write_frame(&mut agent, hello).unwrap();
+            let mut sent = Vec::new();
+            let error =
+                initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            let mut frames = sent.as_slice();
+            assert_eq!(read_frame(&mut frames).unwrap(), PULL_HELLO);
+            assert!(frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn pull_initiation_accepts_only_status_0_for_request_1_of_its_attempt() -> io::Result<()> {
+        let mut later = reply(ATTEMPT, ACCEPTED);
+        later[32..40].copy_from_slice(&2u64.to_be_bytes());
+        let mut trailing = reply(ATTEMPT, ACCEPTED);
+        trailing.push(0);
+        for wrong in [
+            reply(ATTEMPT, UNSUPPORTED),
+            reply(Attempt { job: 7, nonce: 10 }, ACCEPTED),
+            reply(Attempt { job: 8, nonce: 9 }, ACCEPTED),
+            later,
+            trailing,
+            identity(ATTEMPT),
+        ] {
+            let error = pull_from(PULL_HELLO, &wrong).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+        let sent = pull_from(PULL_HELLO, &reply(ATTEMPT, ACCEPTED))?;
+        let mut frames = sent.as_slice();
+        assert_eq!(read_frame(&mut frames)?, PULL_HELLO);
+        let request = read_frame(&mut frames)?;
+        let request = CopyRequest::decode(&request).unwrap();
+        assert!(request.attempt == ATTEMPT);
+        assert!(request.operation == Operation::Pull);
+        assert_eq!(request.name, "data");
+        assert!(frames.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn pull_feature_serves_an_authorized_pull_on_the_request_streams() -> Result<(), AgentError> {
         let dir = private_dir_in_cwd("pull")?;
@@ -267,42 +361,28 @@ mod tests {
         let timeout = Some(Duration::from_secs(10));
         agent.set_read_timeout(timeout)?;
         peer.set_read_timeout(timeout)?;
+        let index = File::open(&dir.0)?;
+        let pending =
+            PendingJob::open_copy(&index, Direction::Pull, &destination, "server", "data")?;
+        let attempt = pending.new_attempt()?;
         let served = std::thread::spawn(move || serve_from(&agent, &agent, account));
-        write_frame(&mut &peer, PULL_HELLO)?;
-        assert_eq!(read_frame(&mut &peer)?, PULL_HELLO);
-        let pull = CopyRequest {
-            attempt: ATTEMPT,
-            operation: Operation::Pull,
-            name: "data",
-        };
-        write_frame(&mut &peer, &pull.encode())?;
-        assert_eq!(read_frame(&mut &peer)?, reply(ATTEMPT, 0));
-        let canonical = wire::read(&mut &peer, ATTEMPT, 2, None).unwrap();
-        let manifest = Manifest::parse(&canonical, None).unwrap();
-        let target = RootedDestination::open_local(&destination)?;
-        let parent = *target.parent_id();
-        let request = Binding {
-            job: ATTEMPT.job,
+        initiate_pull(&mut &peer, &mut &peer, attempt, "data")?;
+        let outcome = AuthenticatedPull {
             initiator: b"client",
             agent: b"server",
-            direction: Direction::Pull,
             source: b"data",
-            parent: &parent,
-            final_name: target.final_name(),
-            manifest_id: manifest.id(),
             expected: None,
-            no_replace: true,
-        };
-        receive_new_over_stdio(
-            target,
-            request,
-            &canonical,
-            ATTEMPT.nonce,
-            ReceiveControl::Pull { completion: 3 },
+        }
+        .receive_over_stdio(
+            pending,
+            attempt,
+            RootedDestination::open_local(&destination)?,
             &mut &peer,
             &mut &peer,
         )
         .unwrap();
+        outcome.transfer.unwrap();
+        assert!(outcome.pending.has_started());
         served.join().unwrap()?;
         assert_eq!(fs::read(&destination)?, payload);
         Ok(())
@@ -331,7 +411,7 @@ mod tests {
         let dir = private_dir_in_cwd("lost")?;
         let root = private_root(&dir, b"")?;
         let mut input = request(PULL_HELLO, Operation::Pull, "data");
-        lucifer_xfer::chunk::finish(&mut input, ATTEMPT, 0)?;
+        crate::chunk::finish(&mut input, ATTEMPT, 0)?;
         let result = serve_from(input.as_slice(), io::sink(), || {
             AgentRoot::new(File::open(root)?, Access::Read)
         });
