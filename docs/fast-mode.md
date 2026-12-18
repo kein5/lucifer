@@ -1,13 +1,13 @@
 # Explicit fast mode proposal
 
-Decision 404 adds an opt-in mode. Proposed placement is **0.4.0** alongside
-speed work, independent of whether QUIC passes its gate. Keep 0.2.0 focused
-on the first verified [Windows acceptance](windows-020.md) and settle the
-batch result model in 0.3.0. If daily use shows an urgent readback bottleneck,
-the alternative is a 0.2.x single-file release after verified acceptance.
-That brings a second acceptance matrix forward and requires carrying the
-mode through batch design. The owner chooses the release. No implementation
-or speed promise accompanies this proposal.
+Decision 404 adds an opt-in mode, and decision set 407 (2026-12-19) places
+it in **0.4.0** alongside speed work, independent of whether QUIC passes its
+gate. 0.2.0 stays focused on the first verified
+[Windows acceptance](windows-020.md), and 0.3.0 settles the batch result
+model before the mode's own result meaning is frozen. The alternative, a
+0.2.x single-file release after verified acceptance, was not taken: it would
+have brought a second acceptance matrix forward and frozen that meaning
+early. No implementation or speed promise accompanies this proposal.
 
 ## What we could save
 
