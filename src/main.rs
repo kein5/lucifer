@@ -2,6 +2,11 @@
 mod control;
 
 use lucifer_xfer::recovery::checkpoint::publication::is_staging_name;
+#[cfg(target_os = "linux")]
+use lucifer_xfer::{
+    initiator::{PendingJob, open_index_directory},
+    recovery::{checkpoint::batch::Attempt, reconcile::Direction},
+};
 use std::{env, ffi::OsStr, io::Write, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -25,12 +30,25 @@ fn main() -> ExitCode {
                 let _ = (alias, name);
                 #[cfg(target_os = "linux")]
                 {
-                    let direction = if command == "push" {
-                        control::Direction::Push
+                    let (direction, path) = if command == "push" {
+                        (Direction::Push, &source)
                     } else {
-                        control::Direction::Pull
+                        (Direction::Pull, &destination)
                     };
-                    if let Err(error) = connect(alias, direction, name) {
+                    let pending = match open_copy(direction, path.as_ref(), alias, name) {
+                        Ok(job) => job,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            return unknown(6, "copy already in progress");
+                        }
+                        Err(_) => return unknown(9, "cannot open the pending copy index"),
+                    };
+                    if pending.has_started() {
+                        return unknown(4, "prior transfer requires a result query");
+                    }
+                    let Ok(attempt) = pending.new_attempt() else {
+                        return diagnostic(9, "cannot create a transfer attempt");
+                    };
+                    if let Err(error) = connect(alias, direction, name, attempt) {
                         return failure(error);
                     }
                 }
@@ -117,7 +135,25 @@ fn failure(error: std::io::Error) -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn connect(alias: &str, direction: control::Direction, name: &str) -> std::io::Result<()> {
+fn unknown(code: u8, message: &str) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "xfer: unknown: {message}");
+    ExitCode::from(code)
+}
+
+#[cfg(target_os = "linux")]
+fn open_copy(
+    direction: Direction,
+    local: &std::path::Path,
+    alias: &str,
+    name: &str,
+) -> std::io::Result<PendingJob> {
+    let home = env::var_os("HOME").ok_or(std::io::ErrorKind::NotFound)?;
+    let directory = open_index_directory(home.as_ref())?;
+    PendingJob::open_copy(&directory, direction, local, alias, name)
+}
+
+#[cfg(target_os = "linux")]
+fn connect(alias: &str, direction: Direction, name: &str, attempt: Attempt) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Read};
     use std::process::{Command, Stdio};
 
@@ -142,14 +178,12 @@ fn connect(alias: &str, direction: control::Direction, name: &str) -> std::io::R
         .spawn()?;
     let mut input = child.stdout.take().unwrap();
     let output = child.stdin.take().unwrap();
-    let exchange =
-        control::initiate(&mut input, output, direction, name).and_then(|()| {
-            match input.read_exact(&mut [0]) {
-                Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
-                Err(error) => Err(error),
-                Ok(()) => Err(ErrorKind::InvalidData.into()),
-            }
-        });
+    let reply = control::initiate(&mut input, output, attempt, direction, name);
+    let exchange = reply.and_then(|()| match input.read_exact(&mut [0]) {
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => Err(ErrorKind::InvalidData.into()),
+    });
     if exchange.is_err() {
         let _ = child.kill();
     }
