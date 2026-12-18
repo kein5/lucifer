@@ -37,14 +37,17 @@ file name. For `pull`, that name must be UTF-8. Parent directories and `push`
 sources can use non-UTF-8 names. Invalid operands return `2`.
 
 Retries reuse the saved job ID with a fresh attempt nonce. After the greeting,
-the CLI sends both identifiers, the direction and the remote file name.
+the CLI sends both identifiers, the operation and the remote file name.
 The agent replies that transfer is unavailable. No file
 data moves. The caller exits with code `8` after this reply or if the agent uses an
 incompatible protocol. SSH exchange failures return `4`.
 A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
-A previous start record requires a result query. Until queries are available,
-the CLI reports an unknown outcome and exits with code `4`. Other platforms
-still check syntax only.
+
+If the index contains a start record, `push` sends a result query over SSH
+without opening the source. The agent cannot confirm the result yet.
+A started `pull` needs a local check and skips SSH. In both cases, the CLI
+reports an unknown outcome and exits with code `4`, even if SSH fails.
+Other platforms still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
 
 No release is available. The registry packages named `xfer` and `lucifer`

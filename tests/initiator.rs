@@ -596,34 +596,64 @@ fn started_cli_request_cannot_report_unpublished() {
     let home = std::env::temp_dir().join(format!("xfer-cli-started-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
     let dir = open_index_directory(&home).unwrap();
-    let job = PendingJob::open_copy(
-        &dir,
-        Direction::Push,
-        "source".as_ref(),
-        "capture",
-        "result",
-    )
-    .unwrap();
-    let (binding, canonical) = plan(job.job());
-    drop(
+    let start = |direction, local: &str, alias, remote| {
+        let job = PendingJob::open_copy(&dir, direction, local.as_ref(), alias, remote).unwrap();
+        let (mut binding, canonical) = plan(job.job());
+        binding.direction = direction;
         job.save_plan(&binding, &canonical)
             .unwrap()
             .record_start()
-            .unwrap(),
+            .unwrap()
+            .job()
+    };
+    let run = |args: [&str; 3], expected: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+            .args(args)
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+            )
+            .env("XFER", env!("CARGO_BIN_EXE_xfer"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!("xfer: unknown: {expected}\n").as_bytes()
+        );
+    };
+    start(Direction::Pull, "result", "capture", "source");
+    run(
+        ["pull", "capture:source", "result"],
+        "prior pull requires a local result query",
     );
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
-        .args(["push", "source", "capture:result"])
-        .env("HOME", &home)
-        .env(
-            "PATH",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
-        )
-        .env("XFER", env!("CARGO_BIN_EXE_xfer"))
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(4));
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.starts_with(b"xfer: unknown:"));
-    assert!(!home.join("request").exists());
+    let capture = home.join("request");
+    assert!(!capture.exists());
+
+    start(Direction::Push, "source", "incompatible", "result");
+    run(
+        ["push", "source", "incompatible:result"],
+        "push result query failed",
+    );
+
+    let job = start(Direction::Push, "source", "capture", "result");
+    let query = || {
+        run(
+            ["push", "source", "capture:result"],
+            "agent does not support result queries",
+        );
+        let bytes = fs::read(&capture).unwrap();
+        fs::remove_file(&capture).unwrap();
+        let request = bytes
+            .strip_prefix(b"\0\0\0\x06XFER\x01\x01\0\0\0\x2f")
+            .unwrap();
+        assert_eq!(request[..16], job.to_be_bytes());
+        assert_eq!(&request[32..40], &1u64.to_be_bytes());
+        assert_eq!(&request[40..], b"\x03result");
+        request[16..32].to_vec()
+    };
+    assert_ne!(query(), query());
     fs::remove_dir_all(home).unwrap();
 }

@@ -24,24 +24,28 @@ fn agent_replies_only_to_a_valid_bound_request() {
     request.extend([7; 16]);
     request.extend([9; 16]);
     request.extend(1_u64.to_be_bytes());
-    request.extend(b"\x02file.txt");
 
-    let output = agent(&request);
     let mut expected = HELLO.to_vec();
     expected.extend(41_u32.to_be_bytes());
     expected.extend([7; 16]);
     expected.extend([9; 16]);
     expected.extend(1_u64.to_be_bytes());
     expected.push(8);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, expected);
+    for operation in [2, 3] {
+        let mut request = request.clone();
+        request.push(operation);
+        request.extend(b"file.txt");
+        let output = agent(&request);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected);
 
-    for name in [b"../x.txt", b".lucifer"] {
-        request.truncate(request.len() - name.len());
-        request.extend(name);
-        let rejected = agent(&request);
-        assert_eq!(rejected.status.code(), Some(4));
-        assert_eq!(rejected.stdout, HELLO);
+        for name in [b"../x.txt", b".lucifer"] {
+            request.truncate(request.len() - name.len());
+            request.extend(name);
+            let rejected = agent(&request);
+            assert_eq!(rejected.status.code(), Some(4));
+            assert_eq!(rejected.stdout, HELLO);
+        }
     }
 }
 
