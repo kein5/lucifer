@@ -85,10 +85,55 @@ pub fn receive_new_over_stdio(
 }
 
 fn journal_limit(header: usize, layout: crate::layout::Layout) -> u64 {
-    let checkpoints = layout.count() as usize * journal::RECORD;
+    (header + STAGE_BYTES) as u64 + remaining_journal_bytes(layout.count())
+}
+
+fn remaining_journal_bytes(missing: u32) -> u64 {
+    let checkpoints = missing as usize * journal::RECORD;
     const INTENT: usize = 4 + 32 + 32;
     const RECEIPT: usize = 4 + 32;
-    (header + STAGE_BYTES + checkpoints + INTENT + RECEIPT) as u64
+    (checkpoints + INTENT + RECEIPT) as u64
+}
+
+fn correction_bytes(layout: crate::layout::Layout) -> u64 {
+    4 + 8 + u64::from(layout.count().div_ceil(8)) + 32
+}
+
+fn max_journal_bytes() -> u64 {
+    let layout = crate::layout::Layout::new(crate::layout::MAX_SIZE).unwrap();
+    journal_limit(header::MAX_HEADER, layout)
+        + correction_bytes(layout)
+        + u64::from(layout.count()) * journal::RECORD as u64
+}
+
+fn read_journal(file: &File) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let limit = max_journal_bytes();
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+/// Reopen a staging job with an authenticated binding and a fresh nonce.
+/// Published jobs and complete commit intents require separate reconciliation.
+pub fn recover_staging<'a>(
+    destination: RootedDestination<'_>,
+    request: Binding<'a>,
+    manifest: &Manifest<'_>,
+    nonce: u128,
+) -> Result<super::Coordinator<LinuxStore<DiskJournal<'a>>>, super::RecoveryError> {
+    destination.validate_binding(&request)?;
+    LinuxStore::recover(
+        destination.into_parent(),
+        &request,
+        manifest,
+        nonce,
+        |file| DiskJournal::reopen(file, request),
+    )
 }
 
 const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
@@ -103,22 +148,11 @@ pub fn confirm_receipt(
     manifest: &Manifest<'_>,
     nonce: u128,
 ) -> Result<Completion, FinishError> {
-    use std::io::Read;
-
     destination.validate_binding(request)?;
     let parent = destination.into_parent();
-    let limit = journal_limit(
-        header::MAX_HEADER,
-        crate::layout::Layout::new(crate::layout::MAX_SIZE).unwrap(),
-    );
     let (lock, destination, entry, bytes) =
         lock_job(&parent, request.final_name, request.job, |file| {
-            let mut bytes = Vec::new();
-            file.take(limit + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > limit {
-                return Err(io::Error::from(io::ErrorKind::InvalidData));
-            }
-            Ok(bytes)
+            read_journal(&file)
         })?;
     let modified = entry.file.metadata()?.modified()?;
     if !std::time::SystemTime::now()
@@ -314,6 +348,107 @@ mod tests {
     use super::*;
     use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn staging_repair_survives_reopen_and_allows_only_the_missing_chunk() -> io::Result<()> {
+        use crate::{layout::CHUNK_SIZE, recovery::checkpoint::SourceConfirmation};
+        use std::os::unix::fs::FileExt;
+
+        let local = LocalDir::create("staging-repair")?;
+        let root = File::open(&local.0)?;
+        let destination = || RootedDestination::open(&root, "final");
+        let parent = *destination()?.parent_id();
+        let data = vec![7; CHUNK_SIZE as usize + 1];
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let canonical = plan(&mut data.as_slice(), layout, None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = Binding {
+            parent: &parent,
+            ..fixture_binding(&manifest)
+        };
+        let mut receiver = LinuxStore::create(
+            destination()?.into_parent(),
+            &request,
+            &manifest,
+            90,
+            4096,
+            |file, name, stage| DiskJournal::initialize(file, name, stage, request, &canonical),
+        )?;
+        let mut batch = receiver.batch(&manifest).unwrap();
+        for index in [0, 1] {
+            let reply = batch
+                .request(
+                    Attempt {
+                        job: request.job,
+                        nonce: 90,
+                    },
+                    index,
+                )
+                .unwrap();
+            let range = layout.range(index).unwrap();
+            batch
+                .receive(reply, &data[range.start as usize..range.end as usize])
+                .unwrap();
+        }
+        assert_eq!(batch.finish()?.generation(), 1);
+        drop(receiver);
+
+        let path = local.0.join(format!(".lucifer/job-{:032x}", request.job));
+        let stage = local.0.join(replay(&fs::read(&path)?)?.header.name);
+        let file = File::options().write(true).open(&stage)?;
+        file.write_all_at(&[0], CHUNK_SIZE.into())?;
+        File::options()
+            .append(true)
+            .open(&path)?
+            .write_all(b"LCS1")?;
+        let torn = fs::read(&path)?;
+        let other = Binding {
+            agent: b"other",
+            ..request
+        };
+        assert!(matches!(
+            recover_staging(destination()?, other, &manifest, 91),
+            Err(super::super::RecoveryError::Binding(
+                super::super::BindingError::Conflict
+            ))
+        ));
+        assert_eq!(fs::read(&path)?, torn);
+
+        let recovered = recover_staging(destination()?, request, &manifest, 92).unwrap();
+        assert!(recovered.bitmap().missing().eq([1]));
+        drop(recovered);
+        assert_eq!(replay(&fs::read(&path)?)?.checkpoints.recorded, [0]);
+        File::options()
+            .append(true)
+            .open(&path)?
+            .write_all(b"LCP1")?;
+        file.write_all_at(&[7], CHUNK_SIZE.into())?;
+        let mut recovered = recover_staging(destination()?, request, &manifest, 93).unwrap();
+        assert!(recovered.bitmap().missing().eq([1]));
+        let attempt = Attempt {
+            job: request.job,
+            nonce: 93,
+        };
+        let mut batch = recovered.batch(&manifest).unwrap();
+        let reply = batch.request(attempt, 1).unwrap();
+        batch.receive(reply, &[7]).unwrap();
+        assert_eq!(batch.finish()?.generation(), 4);
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        recovered.commit(&manifest, Some(confirmed), None).unwrap();
+        drop(recovered);
+        assert_eq!(fs::read(local.0.join("final"))?, data);
+        assert_eq!(replay(&fs::read(&path)?)?.publication, Publication::Receipt);
+        assert!(
+            matches!(recover_staging(destination()?, request, &manifest, 94),
+            Err(super::super::RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        let receipt = confirm_receipt(destination()?, &request, &manifest, 95).unwrap();
+        assert_eq!(&receipt.digest, manifest.file_digest());
+        Ok(())
+    }
 
     #[test]
     fn oversized_binding_leaves_the_destination_directory_empty() -> io::Result<()> {

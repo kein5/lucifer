@@ -1,4 +1,4 @@
-use super::super::Journal;
+use super::super::{BindingError, Journal, RecoveryError, ReplayJournal, capacity, quota};
 use super::{Binding, File, Manifest, StageIdentity, encode};
 use crate::{
     layout::Layout,
@@ -7,18 +7,21 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    io::{self, Seek, Write},
+    io::{self, Seek, SeekFrom, Write},
+    os::fd::AsRawFd,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    Replay { generation: u64, end: u64 },
+    Revalidating(u64),
     Ready(u64),
     Pending(u64),
     Intent,
     Closed,
 }
 
-/// Write a fresh Linux receiver journal. LCI1 carries the file digest and LCR1
+/// Write a Linux receiver journal. LCI1 carries the file digest and LCR1
 /// has no payload. Each ends with a BLAKE3 checksum of all bytes preceding
 /// that checksum, including the bound header and any earlier checksums.
 pub struct DiskJournal<'a> {
@@ -67,13 +70,44 @@ impl<'a> DiskJournal<'a> {
         })
     }
 
+    pub(super) fn reopen(file: File, request: Binding<'a>) -> Result<Self, RecoveryError> {
+        let bytes = super::read_journal(&file)?;
+        let saved = super::replay(&bytes)?;
+        if saved.header.binding != request {
+            return Err(RecoveryError::Binding(BindingError::Conflict));
+        }
+        if saved.publication != super::Publication::Staging {
+            return Err(RecoveryError::Io(io::ErrorKind::InvalidInput.into()));
+        }
+        let layout = saved.header.manifest.layout();
+        let mut recorded = Bitmap::new(layout.count(), request.job, request.manifest_id);
+        for index in saved.checkpoints.recorded {
+            recorded.set(index, true);
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(&bytes[..saved.valid_end]);
+        Ok(Self {
+            file,
+            binding: request,
+            name: saved.header.name.to_owned(),
+            identity: saved.header.identity,
+            layout,
+            digest: *saved.header.manifest.file_digest(),
+            recorded,
+            phase: Cell::new(Phase::Replay {
+                generation: saved.checkpoints.generation,
+                end: saved.valid_end as u64,
+            }),
+            hash,
+        })
+    }
+
     fn seal(&mut self, tag: &[u8; 4], payload: &[u8]) -> io::Result<()> {
         self.phase.set(Phase::Closed);
         let checksum = self.hash.update(tag).update(payload).finalize();
         self.file.write_all(tag)?;
         self.file.write_all(payload)?;
         self.file.write_all(checksum.as_bytes())?;
-        self.file.sync_all()?;
         self.hash.update(checksum.as_bytes());
         Ok(())
     }
@@ -128,6 +162,7 @@ impl Journal for DiskJournal<'_> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.seal(b"LCI1", &digest)?;
+        self.file.sync_all()?;
         self.phase.set(Phase::Intent);
         Ok(())
     }
@@ -136,7 +171,68 @@ impl Journal for DiskJournal<'_> {
         if self.phase.get() != Phase::Intent {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.seal(b"LCR1", &[])
+        self.seal(b"LCR1", &[])?;
+        self.file.sync_all()
+    }
+}
+
+impl ReplayJournal for DiskJournal<'_> {
+    fn prepare_replay(&mut self) -> io::Result<(u64, Vec<u32>)> {
+        let Phase::Replay { generation, end } = self.phase.replace(Phase::Closed) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if self.file.stream_position()? != end {
+            self.file.set_len(end)?;
+            self.file.sync_all()?;
+            self.file.seek(SeekFrom::Start(end))?;
+        }
+        self.phase.set(Phase::Revalidating(generation));
+        let indices = (0..self.layout.count())
+            .filter(|&i| self.recorded.has(i))
+            .collect();
+        Ok((generation, indices))
+    }
+
+    fn write_correction(
+        &mut self,
+        generation: u64,
+        good: &mut dyn Iterator<Item = u32>,
+    ) -> io::Result<()> {
+        let invalid = io::ErrorKind::InvalidInput;
+        let Phase::Revalidating(previous) = self.phase.replace(Phase::Closed) else {
+            return Err(invalid.into());
+        };
+        if previous.checked_add(1) != Some(generation) {
+            return Err(invalid.into());
+        }
+        let mut verified = Bitmap::new(
+            self.layout.count(),
+            self.binding.job,
+            self.binding.manifest_id,
+        );
+        let mut missing = self.layout.count();
+        let mut bytes = self.layout.size();
+        for index in good {
+            let range = self.layout.range(index).ok_or(invalid)?;
+            if !self.recorded.has(index) || verified.has(index) {
+                return Err(invalid.into());
+            }
+            verified.set(index, true);
+            missing -= 1;
+            bytes -= range.end - range.start;
+        }
+        let extra = super::correction_bytes(self.layout) + super::remaining_journal_bytes(missing);
+        if self.file.stream_position()? + extra > super::max_journal_bytes() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        capacity::check(self.file.as_raw_fd(), Layout::new(bytes).unwrap(), extra)?;
+        quota::query(&self.file, u128::from(bytes + extra), 0).or_else(quota::allow_unavailable)?;
+
+        let payload = [generation.to_be_bytes().as_slice(), &verified.bits].concat();
+        self.seal(b"LCS1", &payload)?;
+        self.recorded = verified;
+        self.phase.set(Phase::Pending(generation));
+        Ok(())
     }
 }
 
@@ -148,6 +244,34 @@ mod tests {
         recovery::checkpoint::publication::{PARTIAL_PREFIX, linux::tests::fixture_binding},
     };
     use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn correction_must_leave_space_for_retransmission_and_publication() -> io::Result<()> {
+        use super::super::{correction_bytes, max_journal_bytes, remaining_journal_bytes};
+        use crate::recovery::checkpoint::publication::linux::tests::LocalDir;
+
+        let dir = LocalDir::create("correction-budget")?;
+        let name = format!("{PARTIAL_PREFIX}{:032x}", 1);
+        let stage = File::create_new(dir.0.join(&name))?;
+        let path = dir.0.join("journal");
+        let layout = Layout::new(1).unwrap();
+        let canonical = plan(&mut &b"x"[..], layout, None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = fixture_binding(&manifest);
+        DiskJournal::initialize(File::create_new(&path)?, &name, &stage, request, &canonical)?;
+        let original = fs::read(&path)?;
+        let file = File::options().read(true).write(true).open(&path)?;
+        let mut journal = DiskJournal::reopen(file, request).unwrap();
+        journal.prepare_replay()?;
+        let last = max_journal_bytes() - correction_bytes(layout) - remaining_journal_bytes(1);
+        journal.file.seek(SeekFrom::Start(last + 1))?;
+        let error = journal
+            .write_correction(1, &mut std::iter::empty())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
 
     #[test]
     fn rejects_out_of_order_or_unbound_records_without_appending() -> io::Result<()> {
