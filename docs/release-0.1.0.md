@@ -44,4 +44,4 @@ completion. Check the job ID, digest and completion message. Preserve both
 files and journals if the result is unclear. Local pull confirmation needs
 a journal less than seven days old by modification time and rejects future
 timestamps. Exit 6 can indicate a conflict, 7 insufficient space and 10 a
-changed source. An unconfigured alias can return 8 even with working SSH.
+changed source. An alias without an imported setup returns 8 and names the `xfer setup --import` command to run, even when SSH itself works.

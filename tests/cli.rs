@@ -25,9 +25,15 @@ fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code
     assert!(output.stdout.is_empty());
     let message = String::from_utf8(output.stderr).unwrap();
     let prefix = match code {
-        2 => "xfer: unpublished: usage:",
-        4 => "xfer: unpublished: SSH",
-        8 => "xfer: unpublished: file transfer is unavailable",
+        2 => "xfer: usage:",
+        4 => "xfer: SSH",
+        8 => {
+            if cfg!(target_os = "linux") {
+                "xfer: no setup for "
+            } else {
+                "xfer: file transfer is unavailable"
+            }
+        }
         _ => panic!("missing diagnostic expectation for exit {code}"),
     };
     assert!(
@@ -371,10 +377,7 @@ fn incompatible_agent_is_distinct_from_an_unsupported_transfer() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(8));
-    assert_eq!(
-        output.stderr,
-        b"xfer: unpublished: unsupported SSH agent protocol\n"
-    );
+    assert_eq!(output.stderr, b"xfer: unsupported SSH agent protocol\n");
     assert!(output.stdout.is_empty());
 }
 
@@ -521,11 +524,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
     assert!(failed.stderr.starts_with(b"xfer: job "));
-    assert!(
-        failed
-            .stderr
-            .ends_with(b"xfer: unpublished: push preparation failed\n")
-    );
+    assert!(failed.stderr.ends_with(b"xfer: push preparation failed\n"));
     assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x15");
     fs::remove_file(&hello).unwrap();
     let missing = run(["pull", "configured:file", "missing/destination"]);
@@ -535,7 +534,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert!(
         failed
             .stderr
-            .ends_with(b"xfer: unpublished: SSH agent exchange failed\n")
+            .ends_with(b"xfer: SSH agent exchange failed\n")
     );
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
@@ -548,7 +547,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert!(invalid.stdout.is_empty());
     assert_eq!(
         invalid.stderr,
-        b"xfer: unpublished: cannot read push principals\n"
+        b"xfer: cannot read push principals; check the imported setup\n"
     );
     assert!(!hello.exists());
     let invalid = run(pull);
@@ -556,7 +555,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert_eq!(invalid.status.code(), Some(9));
     assert_eq!(
         invalid.stderr,
-        b"xfer: unpublished: cannot read pull principals\n"
+        b"xfer: cannot read pull principals; check the imported setup\n"
     );
     assert!(!hello.exists());
 }

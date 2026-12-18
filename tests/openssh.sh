@@ -75,7 +75,7 @@ mkdir "$tmp/bin"
 printf '#!/bin/sh\nexec %s -F %s "$@"\n' "$ssh" "$tmp/ssh_config" >"$tmp/bin/ssh"
 chmod +x "$tmp/peer" "$tmp/bin/ssh"
 
-echo 'xfer: unpublished: file transfer is unavailable in this build' >"$tmp/expected"
+echo 'xfer: no setup for lab; run xfer setup --import lab first' >"$tmp/expected"
 
 prove() {
     rm -f -- "$tmp/peer.status" "$tmp/sshd.log"

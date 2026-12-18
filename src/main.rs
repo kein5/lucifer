@@ -90,8 +90,12 @@ fn main() -> ExitCode {
                             return diagnostic(
                                 9,
                                 match direction {
-                                    Direction::Push => "cannot read push principals",
-                                    Direction::Pull => "cannot read pull principals",
+                                    Direction::Push => {
+                                        "cannot read push principals; check the imported setup"
+                                    }
+                                    Direction::Pull => {
+                                        "cannot read pull principals; check the imported setup"
+                                    }
                                 },
                             );
                         }
@@ -99,7 +103,12 @@ fn main() -> ExitCode {
                     if let Err(error) = connect(alias, operation, name, attempt) {
                         return failure(error);
                     }
+                    return diagnostic(
+                        8,
+                        &format!("no setup for {alias}; run xfer setup --import {alias} first"),
+                    );
                 }
+                #[cfg(not(target_os = "linux"))]
                 return diagnostic(8, "file transfer is unavailable in this build");
             }
         }
@@ -170,7 +179,7 @@ fn usage() -> ExitCode {
 }
 
 fn diagnostic(code: u8, message: &str) -> ExitCode {
-    let _ = writeln!(std::io::stderr(), "xfer: unpublished: {message}");
+    let _ = writeln!(std::io::stderr(), "xfer: {message}");
     ExitCode::from(code)
 }
 
