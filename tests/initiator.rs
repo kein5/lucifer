@@ -424,8 +424,18 @@ fn interrupted_push_requires_a_query_before_another_start() {
         remote: "result",
         expected: None,
     };
-    for (id, expected) in [(unrelated, None), (attempt, Some([0; 32]))] {
-        let request = lucifer_xfer::initiator::AuthenticatedPush { expected, ..push() };
+    let mut mismatch = push();
+    mismatch.expected = Some([0; 32]);
+    let mut empty = push();
+    empty.source = b"";
+    let mut traversal = push();
+    traversal.remote = "../result";
+    for (id, request) in [
+        (unrelated, push()),
+        (attempt, mismatch),
+        (attempt, empty),
+        (attempt, traversal),
+    ] {
         let result = request.send_over_stdio(
             open().unwrap(),
             id,
@@ -439,18 +449,41 @@ fn interrupted_push_requires_a_query_before_another_start() {
         assert!(output.is_empty());
     }
 
-    let result = push().send_over_stdio(
-        open().unwrap(),
-        attempt,
-        source(),
-        &mut std::io::empty(),
-        &mut output,
+    let exchange = |mut input: &[u8], expected| {
+        let mut sent = Vec::new();
+        let result =
+            push().send_over_stdio(open().unwrap(), attempt, source(), &mut input, &mut sent);
+        assert!(matches!(&result, Err(e) if e.kind() == expected));
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        drop(result);
+        assert!(open().unwrap().plan().unwrap().is_none());
+        sent
+    };
+    let hello = b"\0\0\0\x06XFER\x01\x05";
+    assert_eq!(exchange(b"", ErrorKind::UnexpectedEof), hello);
+    assert_eq!(
+        exchange(b"\0\0\0\x06XFER\x01\x03", ErrorKind::Unsupported),
+        hello
     );
-    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::UnexpectedEof));
-    assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
-    drop(result);
-    assert!(open().unwrap().plan().unwrap().is_none());
-    output.clear();
+
+    let mut identity = attempt.job.to_be_bytes().to_vec();
+    identity.extend(attempt.nonce.to_be_bytes());
+    identity.extend(1u64.to_be_bytes());
+    let mut request = hello.to_vec();
+    request.extend(47u32.to_be_bytes());
+    request.extend(&identity);
+    request.extend(b"\x01result");
+    let mut reply = hello.to_vec();
+    reply.extend(41u32.to_be_bytes());
+    reply.extend(&identity);
+    reply.push(8);
+    assert_eq!(exchange(&reply, ErrorKind::InvalidData), request);
+
+    *reply.last_mut().unwrap() = 0;
+    let sent = exchange(&reply, ErrorKind::UnexpectedEof);
+    let binding_frame = sent.strip_prefix(request.as_slice()).unwrap();
+    assert_eq!(&binding_frame[4..44], identity);
+    assert_eq!(&binding_frame[44..48], b"SRCE");
 
     let pull = lucifer_xfer::recovery::reconcile::Binding {
         direction: lucifer_xfer::recovery::reconcile::Direction::Pull,
