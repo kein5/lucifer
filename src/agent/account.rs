@@ -16,7 +16,7 @@ const PASSWD_BUFFER_LIMIT: usize = 1 << 20;
 /// Trust the account database and the ancestors of the home directory.
 /// Ignore `HOME` and refuse symlinks even above a separately mounted home.
 /// The effective user must own both directories. The home must deny group
-/// and other writes. The account directory must have rwx bits 0700.
+/// and other writes. The account directory must have rwx bits 0700 and share the home mount.
 pub fn open_account_directory() -> io::Result<File> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -37,6 +37,9 @@ pub fn open_account_directory() -> io::Result<File> {
                 &mut found,
             )
         };
+        if rc == libc::EINTR {
+            continue;
+        }
         if rc == libc::ERANGE && buffer.len() < PASSWD_BUFFER_LIMIT {
             buffer.resize(buffer.len() * 2, 0);
             continue;
@@ -50,8 +53,8 @@ pub fn open_account_directory() -> io::Result<File> {
         if entry.pw_uid != uid || entry.pw_dir.is_null() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        // SAFETY: on success pw_dir points to a NUL-terminated string in buffer,
-        // which outlives this copy.
+        // SAFETY: on success pw_dir points to a NUL-terminated string
+        // that remains valid through this copy.
         let dir = unsafe { CStr::from_ptr(entry.pw_dir) };
         break PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
     };
