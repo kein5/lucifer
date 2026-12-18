@@ -56,3 +56,17 @@ The test drives the [batch API](../src/recovery/checkpoint/batch.rs) and
 [receiver commit](../src/recovery/checkpoint/publication.rs) on disk. It
 models process interruption at API boundaries. It does not simulate power
 loss, SSH scheduling, concurrent writers or crashes inside a syscall.
+
+## Run the property
+
+On Linux, `cargo test --locked --test transfer_state` runs four fixed traces
+and 24 generated cases. For a longer run, use
+`nice -n 10 env PROPTEST_CASES=512 cargo test --release --locked --test transfer_state`.
+Set `PROPTEST_RNG_SEED=410` to repeat the trial's random choices.
+
+Each case chooses an occupied or free destination and 1 to 12 steps.
+A fault drops a pending write, damages a stopped job's recorded slice or
+damages a complete stage before readback. After the choices run out, the
+test resumes any stopped job, fills all holes and attempts publication
+with or without a competing file. The generator covers 0 through 4095 bytes,
+4 MiB and its two neighbors, and 8 MiB plus one byte.
