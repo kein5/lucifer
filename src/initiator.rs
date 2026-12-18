@@ -1,6 +1,7 @@
 //! The initiator's private index of pending transfers.
 
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
+use crate::manifest::{Digest, Manifest, wire};
 use crate::recovery::{
     checkpoint::{
         batch::Attempt,
@@ -355,8 +356,76 @@ impl PendingJob {
     }
 }
 
+/// Supply both authenticated principals and the requested remote source.
+pub struct AuthenticatedPull<'a> {
+    pub initiator: &'a [u8],
+    pub agent: &'a [u8],
+    pub source: &'a [u8],
+    pub expected: Option<Digest>,
+}
+
+/// Keep this error until the SSH child exits. Drop it before reopening the request.
 #[derive(Debug)]
-struct LockedIndex(File);
+pub enum PullError {
+    /// The job was neither planned nor started by this attempt.
+    Manifest(wire::ReadError, LockedIndex),
+    Preparation(PreparationError),
+}
+
+impl AuthenticatedPull<'_> {
+    /// Supply the attempt from request 1 and the local destination. The sender must
+    /// send manifest 2 and expect completion 3. Query a started job instead.
+    pub fn receive_over_stdio(
+        self,
+        pending: PendingJob,
+        attempt: Attempt,
+        destination: RootedDestination<'_>,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<StdioOutcome<ReceiveNewError>, PullError> {
+        let refused = if attempt.job != pending.job {
+            Some(io::ErrorKind::InvalidInput)
+        } else if pending.has_started() {
+            Some(io::ErrorKind::AlreadyExists)
+        } else {
+            None
+        };
+        if let Some(kind) = refused {
+            return Err(PullError::Preparation(PreparationError {
+                error: kind.into(),
+                _index: pending.index,
+            }));
+        }
+        let read = wire::read(input, attempt, 2, self.expected.as_ref()).and_then(|canonical| {
+            let manifest = Manifest::parse(&canonical, self.expected.as_ref())
+                .map_err(wire::ReadError::Manifest)?;
+            Ok((manifest.id(), canonical))
+        });
+        let (manifest_id, canonical) = match read {
+            Ok(read) => read,
+            Err(error) => return Err(PullError::Manifest(error, pending.index)),
+        };
+        let parent = *destination.parent_id();
+        let binding = Binding {
+            job: attempt.job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Pull,
+            source: self.source,
+            parent: &parent,
+            final_name: destination.final_name(),
+            manifest_id,
+            expected: self.expected,
+            no_replace: true,
+        };
+        pending
+            .pull_over_stdio(binding, attempt, destination, &canonical, input, output)
+            .map_err(PullError::Preparation)
+    }
+}
+
+#[derive(Debug)]
+pub struct LockedIndex(File);
 
 impl LockedIndex {
     fn acquire(file: File) -> io::Result<Self> {
