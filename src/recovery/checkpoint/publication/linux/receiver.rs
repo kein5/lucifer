@@ -142,7 +142,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Log, create_fixture, fixture_binding};
+    use super::super::tests::{LocalDir, Log, create_fixture, fixture_binding};
     use super::*;
     use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
@@ -195,14 +195,18 @@ mod tests {
         use crate::sender::linux::rooted::RootedSource;
         use std::os::unix::net::UnixStream;
 
-        let dir = std::env::temp_dir().join(format!("lucifer-disk-stdio-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let local = LocalDir::create("disk-stdio")?;
+        let dir = &local.0;
         fs::write(dir.join("source"), b"payload")?;
-        let parent = File::open(&dir)?;
+        let parent = File::open(dir)?;
         let source = RootedSource::plan(&parent, "source", None).unwrap();
         let inbox = dir.join("inbox");
         fs::DirBuilder::new().mode(0o700).create(&inbox)?;
-        let target = RootedDestination::open(&parent, "inbox/copy")?;
+        let destination = inbox.join("copy");
+        let target = match direction {
+            Direction::Push => RootedDestination::open(&parent, "inbox/copy")?,
+            Direction::Pull => RootedDestination::open_local(&destination)?,
+        };
         let parent_id = *target.parent_id();
         let final_name = target.final_name();
         let (request, layout) = std::thread::scope(|scope| -> io::Result<_> {
@@ -272,11 +276,9 @@ mod tests {
             }
             Ok((request, manifest.layout()))
         })?;
-        let destination = inbox.join("copy");
         let identity = StageIdentity::from(&destination.metadata()?);
         let bytes = fs::read(inbox.join(format!(".lucifer/job-{:032x}", request.job)))?;
-        let published = fs::read(destination)?;
-        fs::remove_dir_all(dir)?;
+        let published = fs::read(&destination)?;
         assert_eq!(published, b"payload");
         let saved = decode(&bytes)?;
         assert!(saved.binding == request && saved.identity == identity);
