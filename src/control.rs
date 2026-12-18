@@ -48,7 +48,8 @@ pub fn initiate(
     negotiate(&mut input, &mut output, HELLO, request, UNSUPPORTED)
 }
 
-/// Supply a validated remote name for a new pull.
+/// Use an attempt from a pending job that has not started. Bind the same remote
+/// source and attempt when receiving the file.
 /// After this succeeds, pass the same streams to [`crate::initiator::AuthenticatedPull::receive_over_stdio`].
 pub fn initiate_pull(
     input: &mut impl Read,
@@ -71,6 +72,12 @@ fn negotiate(
     request: CopyRequest,
     status: u8,
 ) -> io::Result<()> {
+    if request.name.len() > MAX_NAME || !crate::valid_name(request.name) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid remote name",
+        ));
+    }
     write_frame(output, hello)?;
     check_hello(&read_frame(input)?, hello)?;
     write_frame(output, &request.encode())?;
@@ -284,8 +291,22 @@ mod tests {
     }
 
     #[test]
+    fn invalid_remote_names_fail_before_the_first_byte() {
+        for name in ["../file", &"x".repeat(MAX_NAME + 1)] {
+            let mut sent = Vec::new();
+            let error = initiate_pull(&mut io::empty(), &mut sent, ATTEMPT, name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(sent.is_empty());
+            let error =
+                initiate(io::empty(), &mut sent, ATTEMPT, Operation::Push, name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[test]
     fn pull_initiation_refuses_an_agent_without_exactly_the_pull_feature() {
-        for hello in [HELLO, b"XFER\x01\x07"] {
+        for hello in [HELLO, b"XFER\x01\x07", b"XFER\x02\x03"] {
             let mut agent = Vec::new();
             write_frame(&mut agent, hello).unwrap();
             let mut sent = Vec::new();
@@ -361,6 +382,7 @@ mod tests {
         )
         .unwrap();
         outcome.transfer.unwrap();
+        assert!(outcome.pending.has_started());
         served.join().unwrap()?;
         assert_eq!(fs::read(&destination)?, payload);
         Ok(())
