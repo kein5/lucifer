@@ -353,7 +353,7 @@ fn push(
     .send_over_stdio(pending, attempt, source, &mut input, &mut output);
     drop(output);
     match result {
-        Ok(outcome) => push_result(&outcome.pending, outcome.transfer, child, input, true),
+        Ok(outcome) => push_result(&outcome.pending, outcome.transfer, child, input),
         Err(error) => {
             let _ = finish(child, input, false);
             preparation_failure(error.kind(), error.is_exchange(), "push")
@@ -383,20 +383,17 @@ fn push_result(
     transfer: Result<(), lucifer_xfer::sender::linux::rooted::StdioError>,
     mut child: Child,
     input: ChildStdout,
-    transferring: bool,
 ) -> ExitCode {
     use lucifer_xfer::sender::{
         Error::Transport,
         linux::{Error::Send, rooted::StdioError},
     };
 
-    if transferring
-        && matches!(
-            &transfer,
-            Err(StdioError::Source(Send(Transport(error))) | StdioError::OutcomeUnknown(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof
-        )
-    {
+    if matches!(
+        &transfer,
+        Err(StdioError::Source(Send(Transport(error))))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof
+    ) {
         match receiver_exit(&mut child) {
             Some(6) => return diagnostic(6, "push destination conflict"),
             Some(7) => return diagnostic(7, "insufficient space"),
@@ -450,14 +447,12 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
     };
     let mut input = child.stdout.take().unwrap();
     let mut output = child.stdin.take().unwrap();
-    let mut transferring = false;
     let result = query.resume_over_stdio(&mut input, &mut output, || {
-        transferring = true;
         let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", pending.job());
         RootedSource::plan_local(path, None)
     });
     drop(output);
-    push_result(pending, result, child, input, transferring)
+    push_result(pending, result, child, input)
 }
 
 #[cfg(target_os = "linux")]
