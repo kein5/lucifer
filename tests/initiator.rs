@@ -424,8 +424,18 @@ fn interrupted_push_requires_a_query_before_another_start() {
         remote: "result",
         expected: None,
     };
-    for (id, expected) in [(unrelated, None), (attempt, Some([0; 32]))] {
-        let request = lucifer_xfer::initiator::AuthenticatedPush { expected, ..push() };
+    let mut mismatch = push();
+    mismatch.expected = Some([0; 32]);
+    let mut empty = push();
+    empty.source = b"";
+    let mut traversal = push();
+    traversal.remote = "../result";
+    for (id, request) in [
+        (unrelated, push()),
+        (attempt, mismatch),
+        (attempt, empty),
+        (attempt, traversal),
+    ] {
         let result = request.send_over_stdio(
             open().unwrap(),
             id,
