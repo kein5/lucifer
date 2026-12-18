@@ -111,15 +111,26 @@ access and principal digest. `PRNT` must return the saved parent. The CLI
 then resends the saved manifest. Under the destination lock, the agent
 rereads the final file against an unexpired receipt. It replies `DONE` with
 the file digest. If the journal records staging only, the agent replies
-`STAG` with the manifest ID. Both replies carry the fresh attempt. A query
-never stages, publishes or requests file data.
+`STAG` with the manifest ID. Both replies carry the fresh attempt. Closing the
+request stream here ends the query without transferring data.
 
 After `DONE`, the CLI prints the original job ID and digest and exits with
 code `0`. If SSH then fails, it still reports completion and returns `4`.
-`STAG` reports only the journal state. The CLI returns `4` without checking
-whether the staged file still exists or starting a new transfer.
-Any other reply or failure leaves the outcome unknown with code `4`. This
-includes an expired receipt, a changed final file and a lost SSH exchange.
+An expired receipt, a changed final file or a failed query leaves the
+outcome unknown with code `4`.
+
+After `STAG` 3, the CLI sends `STRT` 4 on the same stream. The agent locks
+the destination again, checks the journal and requires the final name to
+be absent. It rehashes the recorded chunks and syncs the corrected list.
+Only then does it send `STAG` 4 and request missing or damaged chunks.
+Without this second reply the CLI exits with code `4` and leaves the
+source unopened. This also applies to older agents that end the query
+after `STAG` 3.
+
+The CLI opens the source and compares its manifest with the saved one.
+A mismatch stops the push with code `10`. The agent requires `CONF` 5
+and verifies the full file before publication. It sends `DONE` 5 after
+syncing the receipt.
 
 Repeat the same `pull` to check the local journal first. The configured IDs
 and destination must match the saved plan. If the journal proves the file

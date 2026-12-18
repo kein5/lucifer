@@ -455,6 +455,10 @@ mod tests {
                 ))
             ));
         }
+        assert!(matches!(
+            recover_staging(destination()?, request, &manifest, 91),
+            Err(super::super::RecoveryError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
         journal.set_modified(modified)?;
         assert_eq!(fs::read(&path)?, torn);
 

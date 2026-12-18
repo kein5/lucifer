@@ -76,7 +76,7 @@ impl<'a> DiskJournal<'a> {
         if saved.header.binding != request {
             return Err(RecoveryError::Binding(BindingError::Conflict));
         }
-        if request.direction == super::Direction::Pull && !super::current_journal(&file)? {
+        if !super::current_journal(&file)? {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
         if saved.publication != super::Publication::Staging {

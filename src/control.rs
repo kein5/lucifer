@@ -510,6 +510,95 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_push_resumes_with_only_the_missing_tail() -> io::Result<()> {
+        use crate::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
+
+        struct Limited<'a> {
+            peer: &'a UnixStream,
+            remaining: usize,
+        }
+
+        impl Write for Limited<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = self.peer.write(&bytes[..bytes.len().min(self.remaining)])?;
+                self.remaining -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.peer.flush()
+            }
+        }
+
+        let dir = private_dir_in_cwd("resume")?;
+        let account = private_root(&dir, b"")?;
+        fs::write(dir.0.join("access"), "create\n")?;
+        crate::linux::create_private(&account, c"principals")?
+            .write_all(&[[1; 16], [2; 16]].concat())?;
+        let push = || AuthenticatedPush {
+            initiator: &[1; 16],
+            agent: &[2; 16],
+            source: b"/client/source",
+            remote: "result",
+            expected: None,
+        };
+        let chunk = crate::layout::CHUNK_SIZE as usize;
+        let tail = 8192;
+        let mut payload = vec![1; chunk];
+        payload.resize(chunk + tail, 2);
+        fs::write(dir.0.join("source"), &payload)?;
+        let open = || RootedSource::plan(&account, "source", None);
+        let pending = PendingJob::open(&account, b"resume")?;
+        let attempt = pending.new_attempt()?;
+        let (served, sent) = exchange(&account, |peer| {
+            let mut output = Limited {
+                peer,
+                remaining: chunk + 4096,
+            };
+            let sent = push()
+                .send_over_stdio(pending, attempt, open().unwrap(), &mut &*peer, &mut output)
+                .unwrap();
+            assert_eq!(output.remaining, 0);
+            sent.transfer
+        })?;
+        assert!(served.is_err());
+        assert!(sent.is_err());
+        let result = dir.0.join("root/result");
+        assert!(!result.try_exists()?);
+
+        let retry = PendingJob::open(&account, b"resume")?;
+        assert_eq!(retry.job(), attempt.job);
+        fs::write(&result, b"occupied")?;
+        let (served, blocked) = exchange(&account, |peer| {
+            push()
+                .started(&retry)
+                .unwrap()
+                .resume_over_stdio(&mut &*peer, &mut &*peer, || {
+                    panic!("source opened before locked recovery")
+                })
+        })?;
+        assert!(served.is_err());
+        assert!(matches!(blocked, Err(StdioError::OutcomeUnknown(_))));
+        assert_eq!(fs::read(&result)?, b"occupied");
+        fs::remove_file(&result)?;
+
+        let (served, resumed) = exchange(&account, |peer| {
+            let mut output = Limited {
+                peer,
+                remaining: tail + 4096,
+            };
+            push()
+                .started(&retry)
+                .unwrap()
+                .resume_over_stdio(&mut &*peer, &mut output, open)
+        })?;
+        served.unwrap();
+        resumed.unwrap();
+        assert_eq!(fs::read(result)?, payload);
+        Ok(())
+    }
+
+    #[test]
     fn started_push_query_reports_receipt_or_staging_without_the_source() -> io::Result<()> {
         use crate::{
             agent::PushError, initiator::AuthenticatedPush,
