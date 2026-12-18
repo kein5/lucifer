@@ -1,11 +1,8 @@
-//! The remote agent's authorized root for one SSH account.
-
 use crate::linux::validate_directory;
 use crate::recovery::{checkpoint::publication::linux::RootedDestination, reconcile::Direction};
 use crate::sender::linux::{Error as SenderError, rooted::RootedSource};
 use std::{fs::File, io};
 
-/// The directions the account configuration grants beneath the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     /// Serve pulls only.
@@ -15,14 +12,12 @@ pub enum Access {
     ReadCreate,
 }
 
-/// One account's private root and its granted access.
-/// The caller supplies both from trusted account configuration.
+/// Supply the root and access rights from trusted account configuration.
 pub struct AgentRoot {
     root: File,
     access: Access,
 }
 
-/// The rooted handle for the requested direction.
 pub enum Prepared<'a> {
     Pull(RootedSource<'a>),
     Push(RootedDestination<'a>),
@@ -30,21 +25,20 @@ pub enum Prepared<'a> {
 
 #[derive(Debug)]
 pub enum PrepareError {
-    /// Access check or destination lookup failed.
+    Denied,
     Io(io::Error),
-    /// Planning the pull source failed.
     Sender(SenderError),
 }
 
 impl AgentRoot {
-    /// Refuse a root that is not a directory owned by this user with mode 0700.
+    /// Refuse a root that is not a directory owned by this user with rwx permission bits 0700.
     pub fn new(root: File, access: Access) -> io::Result<Self> {
         validate_directory(&root)?;
         Ok(Self { root, access })
     }
 
     /// Resolve any prior job before calling this with a validated remote name.
-    /// Denied directions return `PermissionDenied` before path lookup.
+    /// Denied directions return `PrepareError::Denied` before path lookup.
     pub fn prepare<'a>(
         &'a self,
         direction: Direction,
@@ -62,7 +56,7 @@ impl AgentRoot {
                     .map(Prepared::Push)
                     .map_err(PrepareError::Io)
             }
-            _ => Err(PrepareError::Io(io::ErrorKind::PermissionDenied.into())),
+            _ => Err(PrepareError::Denied),
         }
     }
 }
@@ -76,7 +70,7 @@ mod tests {
         path::PathBuf,
     };
 
-    const DENIED: (&str, Option<io::ErrorKind>) = ("io", Some(io::ErrorKind::PermissionDenied));
+    const DENIED: (&str, Option<io::ErrorKind>) = ("denied", None);
 
     fn private_dir(label: &str) -> io::Result<PathBuf> {
         let dir =
@@ -93,6 +87,7 @@ mod tests {
         match root.prepare(direction, name) {
             Ok(Prepared::Pull(_)) => ("pull", None),
             Ok(Prepared::Push(_)) => ("push", None),
+            Err(PrepareError::Denied) => DENIED,
             Err(PrepareError::Io(e)) => ("io", Some(e.kind())),
             Err(PrepareError::Sender(SenderError::Io(e))) => ("sender", Some(e.kind())),
             Err(PrepareError::Sender(_)) => ("sender", None),
@@ -145,7 +140,7 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
         let result = outcome(&root, Direction::Pull, "data");
         fs::remove_dir_all(dir)?;
-        assert_eq!(result, DENIED);
+        assert_eq!(result, ("io", Some(io::ErrorKind::PermissionDenied)));
         Ok(())
     }
 
