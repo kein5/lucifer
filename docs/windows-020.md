@@ -1,0 +1,205 @@
+# Windows NTFS for 0.2.0
+
+Proposal against eefe613, following [decision set 404](https://github.com/kein5/lucifer/pull/580).
+Keep [the commit and recovery contract](design.md) for one immutable file
+over SSH stdio. Windows promises recovery from process interruption only.
+No power-loss, reboot or storage-controller guarantee. [Fast mode](fast-mode.md)
+is a separate proposal. Every 0.2.0 publication here requires full readback.
+
+## Split at owned handles
+
+Today src/lib.rs gates the agent, initiator, control and push binding on Linux.
+The other CLI build returns 8 for a valid copy. A green Windows build currently
+exercises shared primitives without exercising a Windows transfer.
+
+| Current dependency | Boundary to introduce |
+| --- | --- |
+| src/linux.rs, agent/account.rs and agent/setup.rs | Platform account home, trusted directory, component open/create, private metadata check, random nonzero ID and exclusive installation. Keep policy decoding and principal pairs shared. |
+| sender/linux.rs and sender/linux/rooted.rs | Own the anchor, relative components, file and stamp through confirmation. Share planning, serving and confirmation. Supply platform reopen and stamp comparison. |
+| initiator.rs | Separate absolute request bytes, private index installation, locks and sync from PendingJob transitions. Keep the lock through query or transfer. |
+| recovery/checkpoint/publication/linux/ | Port destination, namespace, stage, capacity and quota. Extract receiver/disk and replay codecs from descriptor and metadata access. Implement CheckpointStore and PublicationStore for the Windows store. Keep RenamePermit private to the coordinator. |
+| main.rs, session.rs, control/progress.rs | Share operation selection, frames, progress validation, deadline clock and exit mapping. Separate process launch, cancellation, pipe I/O and reaping. |
+
+Use cfg-selected concrete types with the same methods. No path-only storage
+interface and no dummy implementation of a missing safety operation. Keep
+Linux openat2, descriptor checks, directory sync and renameat2 unchanged.
+Enable each CLI direction only after its entire recovery path passes.
+
+## Resolve and keep the object
+
+1. Get the primary account SID with GetTokenInformation(TokenUser), refuse
+   impersonation, and resolve the profile with GetUserProfileDirectoryW.
+   Ignore environment overrides for the agent. Use BCryptGenRandom for IDs.
+   Trust the OS volume mapping and stable ancestors as deployment inputs.
+   Allow an absolute drive path or a relative local path under the captured
+   working directory. Validate raw components before joining. Reject drive-relative,
+   rooted-without-drive, UNC, device, extended and redirected paths. Bind to a
+   verified local volume root by GUID, reject substituted subdirectory drives
+   (QueryDosDeviceW), remote devices (FileFsDeviceInformation) and non-NTFS
+   volumes (GetVolumeInformationByHandleW). Refuse unknown results.
+2. Wire names use slash separators. On Windows reject backslash in a wire
+   name, invalid UTF-8 or unpaired local surrogates, empty, dot and parent
+   components, control characters, Win32 forbidden characters including ADS
+   colon, trailing ASCII dot or space, DOS devices including superscript
+   variants, CONIN$ and CONOUT$, and internal names at any depth. Allow
+   explicit local ./ before traversal. Bound components in UTF-16 units.
+   Never silently trim, normalize Unicode or expand a short name.
+3. Walk one component at a time with user-mode NtCreateFile,
+   [RootDirectory and open options](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatefile).
+   Use FILE_OPEN, FILE_OPEN_REPARSE_POINT and FILE_DIRECTORY_FILE or
+   FILE_NON_DIRECTORY_FILE as appropriate. Use OBJ_DONT_REPARSE and
+   OBJ_CASE_INSENSITIVE. Reject reparse status and any reparse attribute
+   (FileAttributeTagInfo), including junctions, mount points and cloud tags.
+   Check disk type, FileStandardInfo type and DeletePending, and same volume
+   on every handle. Keep ancestors open without delete sharing. A full-path
+   CreateFileW check on the leaf would follow intermediate junctions.
+4. Reject case-sensitive directories via FileCaseSensitiveInfo, including
+   failed queries. For existing objects compare the exact UTF-16 long leaf
+   and ID in parent FileIdBothDirectoryInfo enumeration with the requested
+   spelling and opened ID. Ignore ShortName as evidence. Refuse case and
+   8.3 aliases. Probe new names case-insensitively under the parent. Only
+   STATUS_OBJECT_NAME_NOT_FOUND means absence. Any match conflicts, including
+   a dangling link. Reserve internal names using filesystem case comparison
+   as well as lexical checks. Use a single persistent private lock file per
+   Windows parent with LockFileEx exclusive and fail-immediately. This
+   serializes unrelated destinations there but avoids splitting one lock
+   across Unicode aliases under Linux's ASCII-only lock key. Recheck names,
+   IDs and ACLs under lock at every transition and on reopen.
+5. Open the source for read without write or delete sharing. Compare volume,
+   file ID, EOF, LastWriteTime and ChangeTime (FileBasicInfo) before and
+   after planning and against both handle and fresh lookup before CONF.
+   Preserve sender chunk checks. Require an immutable source even with
+   sharing restrictions. A mapped writer remains outside scope.
+
+## Private means one SID
+
+For account, root, index directory, destination parent and private metadata
+directories require the user as owner and a protected DACL with exactly one
+explicit, non-inheriting ACCESS_ALLOWED_ACE for that SID and FILE_ALL_ACCESS.
+Apply the same rule to private files including policy, principal pair, lock,
+index, stage, journal and recovered final. Require one link for these files.
+Illustrative SDDL after substituting the actual SID in both positions:
+`O:<sid>D:P(A;;FA;;;<sid>)`. Build a security descriptor and pass it in
+OBJECT_ATTRIBUTES on FILE_CREATE, then inspect the returned handle. Never
+create broadly and repair later. Install setup entries by exclusive rename.
+
+Use [GetSecurityInfo](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo)
+on the handle with OWNER and DACL information, EqualSid, GetSecurityDescriptorControl,
+GetSecurityDescriptorDacl and GetAce. Reject absent, null, inherited, extra,
+conditional or unrecognized grants, including explicit SYSTEM and Administrators
+access. An effective-access check for the caller alone cannot exclude other
+writers. Request actual required access on open. Check profile ownership and
+reject untrusted ancestor rights to replace children, change ownership or
+rewrite ACLs. Treat OS-controlled ancestors as trusted only under the stated
+deployment assumption. Leave ordinary read sources subject to root policy
+and read access, as on Linux. Never rewrite the user's profile ACL.
+
+Default Windows folders may fail this policy. Provide setup diagnostics naming
+the failing role and recommend a dedicated private directory. If the target
+profile cannot meet the trust conditions, stop deployment for owner review.
+Do not add a privileged-group exception. Check caller-available allocation
+units via NtQueryVolumeInformationFile(FileFsFullSizeInformation) on the held
+volume, with checked arithmetic for logical size plus metadata. Test quotas
+with a constrained account. Fail closed on indeterminate available space.
+Propagate later disk-full and quota errors even after successful preflight.
+
+## Publish, replay and communicate
+
+Create the stage in the final parent with DELETE and read/write rights.
+Keep the original handle, exclude competing writes/deletes and ensure any
+identity probes share the existing access. FlushFileBuffers on stage then
+journal before crediting a batch (eight chunks, one second or end). Repeat
+after repair. Under the same lock, join workers, flush, verify exact size,
+digest and expectation, persist and flush intent. Use NtSetInformationFile
+with [FileRenameInformation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
+on that handle, RootDirectory set to the held parent, one counted UTF-16
+leaf and ReplaceIfExists FALSE. No replace flags, copy fallback or retry
+by absolute path. A collision is conflict. Preserve evidence on sharing
+violations and report unknown for ambiguous outcomes. Verify final identity,
+flush the renamed file, append and flush receipt before DONE. Post-rename
+flush failure means published with uncertain durability.
+
+Replay under lock using the design's recovery table. Rehash recorded ranges
+before reuse, sync corrections, repeat readback for intent plus stage, and
+verify identity and digest before completing intent plus final. Both names,
+missing evidence after start or identity drift never authorize a fresh copy.
+Check saved results before opening the source. Keep unresolved records.
+
+* Use [FileIdInfo](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)
+  volume serial and the [64-bit NTFS file reference](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_objectid_information).
+  Require zero upper half and agreement with FileInternalInformation.
+  Encode serial and reference as two big-endian u64s in PRNT and LST1.
+  Reject any lossy conversion. IDs can be reused, so retain binding, lock
+  and digest checks. Records stay on their originating system.
+* Keep LRQ1 length framing with absolute Windows path bytes encoded as
+  strict UTF-8, stable separators and drive spelling. Hash the same bytes
+  for SRCE. Preserve LJB1, Manifest v1, LCP1, LCI1, LCR1 and existing
+  hello, progress and query exchanges for ordinary transfers.
+* Use a trusted absolute ssh.exe, the existing fixed agent command and SSH
+  restrictions. Give the child only intended handles via a handle list.
+  Use byte-mode pipes, ReadFile/WriteFile and no console or text conversion.
+  Use overlapped parent endpoints on private local named pipes, reject remote
+  clients and verify the endpoint before inheritance. For each timeout cancel
+  with CancelIoEx, drain completion before freeing buffers, close pipes,
+  terminate the owned child job if needed and reap. A blocking anonymous
+  pipe plus a clock check cannot bound a stalled write. Keep 30 s greeting
+  and response, 120 s transfer and 5 s shutdown. Only valid work extends
+  progress. Test NUL, CR/LF, 0x1a and every byte through both SSH shells.
+
+## PR sequence and gates
+
+1. Linux options, separate PRs. For hash, require exactly 64 lowercase hex
+   digits after blake3:. Bind the expectation to saved plans and compare on
+   retry before query. Pull already accepts an expectation locally. Push
+   needs agreement because control.rs currently builds the agent binding
+   with None. Use a distinct required hello carrying an expectation in the
+   subsequent push/query request. Reject old agents before start. Keep the
+   ordinary request unchanged. Reject changed or omitted saved expectations.
+2. For dry-run use a distinct inspect hello and bounded request/reply with
+   direction, name, nonce and source length where known. Authorize before
+   lookup. Report size, access, collision and unknown reuse. Check imported
+   setup read-only. Bypass open_index_directory, PendingJob, prepare's pull
+   planning and every create/lock path. Neither endpoint writes state.
+   Reject combination with hash as usage until semantics are defined.
+   Compare both trees before/after success and refusal. Recheck on execution.
+3. Extract lexical checks, then account and handle primitives. Run shared
+   vectors on both CI systems. On windows-latest build and test native
+   opens, alias and link refusal, ACL mutation, concurrent exclusive create,
+   lock contention and same-directory collision races. Record unavailable
+   privileges, quota, 8.3 or case fixtures as gaps.
+4. Port sender and index, then receiver and replay in separate PRs. Inject
+   each flush failure, kill between intent/rename/receipt, race an existing
+   target and compare its ID and bytes. Test damaged chunks, changed source,
+   stale IDs, truncated evidence and lost DONE in two-process CI.
+5. Port pipes and setup, enable CLI after mixed-peer and timeout fixtures.
+   Run the hardware matrix below before calling Windows supported. No CI
+   outcome substitutes for that matrix.
+
+## Hardware runbook (all pending)
+
+Reserve 90–120 minutes assuming installed OpenSSH and at least 10 MiB/s.
+Budget 15 minutes for setup, 20 for clean copies, 40–60 for fault injection
+and 15–25 for results and cleanup. Extend for a slower link or policy issues.
+
+1. Record build SHA, OS, NTFS volume, quota, shell, OpenSSH versions, route
+   and free space. Verify host keys and noninteractive PATH both ways.
+   Use disposable private roots and accounts, setup --access read-create,
+   setup --check and setup --import on each initiator. Check actual profile
+   and inherited ACL refusals, junctions, aliases, scanner sharing and binary
+   pipes. Keep unrelated data out of the test directories.
+2. Run Linux push and pull, then Windows push and pull. Use fresh names for
+   empty, all-byte, 4 MiB + 1 and 1 GiB random fixtures. Record independent
+   BLAKE3 before copying and compare final bytes and IDs. Try a wrong hash,
+   read-only policy, dry-run and a pre-existing sentinel. Require unchanged
+   sentinel and no dry-run artifacts. Log planning, sync and readback times.
+3. In each cell use 128 MiB + 1 and a test build with phase barriers and
+   requested-index logging. Cut SSH mid-frame and kill each endpoint before
+   and after a batch flush. Check final absence. With processes stopped,
+   corrupt one recorded chunk. Repeat the command and compare requested
+   indices to missing plus damaged chunks. Require the original job and hash.
+4. Stop after intent, after rename and before receipt. Drop DONE separately.
+   Retry with source unavailable after publication. Require push query or
+   local pull reconciliation, same final ID, no second publication. Race
+   sentinel creation at rename. Keep traces, status, timings, byte counts
+   and failures per cell. Remove only resolved test fixtures and restore
+   test settings. Preserve unexplained evidence for diagnosis.
