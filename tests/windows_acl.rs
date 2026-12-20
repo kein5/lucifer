@@ -67,17 +67,35 @@ fn metadata_directory_is_exclusive_private_and_reserved() {
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-metadata-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    set_acl(&dir, PRIVATE);
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let result = fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+    let scratch = Scratch(dir);
+    let dir = &scratch.0;
+    set_acl(dir, "D:P(A;;FA;;;USER)(A;OICIIO;FR;;;OTHER)");
     let parent = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&dir)
+        .share_mode(3)
+        .open(dir)
         .unwrap();
     let create = || create_metadata_directory(parent.as_handle(), &account);
     let reopen = || open_metadata_directory(parent.as_handle(), &account);
     assert_eq!(reopen().unwrap_err().kind(), ErrorKind::NotFound);
+    let alias = dir.join(".LUCIFER");
+    fs::create_dir(&alias).unwrap();
+    set_acl(&alias, PRIVATE);
+    assert_eq!(create().unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(reopen().unwrap_err().kind(), ErrorKind::Unsupported);
+    fs::remove_dir(alias).unwrap();
+
     let metadata = create().unwrap();
-    let fixture = Fixture(dir.join(".lucifer"), "lock");
     require_private_acl(metadata.as_handle(), &account).unwrap();
     create_private_file(metadata.as_handle(), "lock", &account).unwrap();
     assert_eq!(create().unwrap_err().kind(), ErrorKind::AlreadyExists);
@@ -87,15 +105,12 @@ fn metadata_directory_is_exclusive_private_and_reserved() {
             .kind(),
         ErrorKind::InvalidInput
     );
-    drop(metadata);
     let reopened = reopen().unwrap();
+    drop(metadata);
     drop(ParentLock::try_acquire(reopened.as_handle(), &account).unwrap());
     drop(reopened);
-    set_acl(&fixture.0, "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
+    set_acl(&dir.join(".lucifer"), "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
     assert_eq!(reopen().unwrap_err().kind(), ErrorKind::PermissionDenied);
-    drop(fixture);
-    drop(parent);
-    fs::remove_dir(dir).unwrap();
 }
 
 #[test]
