@@ -43,16 +43,21 @@ fn check_current_profile() {
     match ProfileChain::open(&account) {
         Ok(chain) => {
             assert_eq!(
-                chain.ancestors().count() + 2,
+                chain.ancestor_count() + 1,
                 account.profile().components().count()
             );
-            println!("Current profile accepted");
+            println!("Current profile ancestors and private .xfer-agent accepted");
+        }
+        Err(ProfileError::MissingAgentDirectory) => {
+            println!("Current profile ancestors accepted, .xfer-agent absent");
         }
         Err(ProfileError::Acl(location, error))
             if error.kind() == std::io::ErrorKind::PermissionDenied
                 && error.raw_os_error().is_none() =>
         {
-            println!("\n::warning::Current profile rejected by ACL policy at {location:?}");
+            println!(
+                "\n::warning::Current profile rejected by ACL policy at {location:?} ({error})"
+            );
         }
         Err(error) => panic!("Current profile check failed at {error:?}"),
     }

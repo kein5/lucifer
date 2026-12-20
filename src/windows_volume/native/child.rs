@@ -351,6 +351,21 @@ enum Operation<'a> {
 }
 
 fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io::Result<File> {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    try_open(parent, name, operation)?
+        .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND))
+}
+
+pub(super) fn open_agent_directory(parent: BorrowedHandle<'_>) -> io::Result<Option<File>> {
+    try_open(parent, ".xfer-agent", Operation::ProfileDirectory)
+}
+
+fn try_open(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    operation: Operation<'_>,
+) -> io::Result<Option<File>> {
+    const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xc000_0034u32 as i32;
     let stage = matches!(operation, Operation::CreateStage(_));
     let valid_name = match operation {
         Operation::CreateMetadata(_) | Operation::OpenMetadata(..) => name == METADATA_DIRECTORY,
@@ -451,6 +466,9 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
             0,
         )
     };
+    if code == STATUS_OBJECT_NAME_NOT_FOUND {
+        return Ok(None);
+    }
     if code < 0 {
         // SAFETY: RtlNtStatusToDosError only reads its integer argument.
         let error = unsafe { RtlNtStatusToDosError(code) };
@@ -492,7 +510,7 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(child)
+    Ok(Some(child))
 }
 
 fn require_listed(parent: BorrowedHandle<'_>, name: &[u16], child: &File) -> io::Result<()> {
@@ -839,20 +857,89 @@ mod tests {
     }
 
     #[test]
+    fn agent_directory_must_exist_and_be_private_under_its_exact_name() {
+        use super::super::{ProfileError, ProfileLocation, ProfilePath};
+
+        let scratch = Scratch::new("agent-directory");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        let open = || ProfilePath::open_path(path).unwrap().open_agent(&account);
+        assert!(matches!(open(), Err(ProfileError::MissingAgentDirectory)));
+        let leaf = path.join(".xfer-agent");
+        assert!(!leaf.try_exists().unwrap());
+
+        let made = Command::new("cmd")
+            .current_dir(path)
+            .args(["/D", "/C", "mklink", "/J", ".xfer-agent", "dir"])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(matches!(
+            open(),
+            Err(ProfileError::Open(ProfileLocation::AgentDirectory, _))
+        ));
+        fs::remove_dir(&leaf).unwrap();
+
+        let alias = path.join(".XFER-AGENT");
+        fs::create_dir(&alias).unwrap();
+        let set_acl = |path: &Path, extra: &str| {
+            let status = Command::new("pwsh.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                    $ErrorActionPreference = 'Stop'
+                    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                    $acl = Get-Acl -LiteralPath $env:XFER_TEST_PATH
+                    $acl.SetOwner($user)
+                    $acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$user)" + $env:XFER_TEST_EXTRA, 'Access')
+                    Set-Acl -LiteralPath $env:XFER_TEST_PATH -AclObject $acl
+                "#])
+                .env("XFER_TEST_PATH", path)
+                .env("XFER_TEST_EXTRA", extra)
+                .status().unwrap();
+            assert!(status.success());
+        };
+        set_acl(&alias, "");
+        assert!(
+            matches!(open(), Err(ProfileError::Open(ProfileLocation::AgentDirectory, error))
+            if error.kind() == io::ErrorKind::Unsupported)
+        );
+        fs::remove_dir(alias).unwrap();
+        fs::create_dir(&leaf).unwrap();
+        for extra in ["(A;;FA;;;BA)", "(A;;FR;;;BU)"] {
+            set_acl(&leaf, extra);
+            assert!(
+                matches!(open(), Err(ProfileError::Acl(ProfileLocation::AgentDirectory, error))
+                if error.kind() == io::ErrorKind::PermissionDenied)
+            );
+        }
+        set_acl(&leaf, "");
+        let chain = open().unwrap();
+        crate::windows_acl::require_private_acl(chain.agent_directory(), &account).unwrap();
+        for directory in [path, &leaf] {
+            assert_eq!(
+                open_with(directory, DELETE).unwrap_err().raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION)
+            );
+        }
+        drop(chain);
+        open_with(&leaf, DELETE).unwrap();
+    }
+
+    #[test]
     fn profile_chain_locates_missing_directory() {
-        use crate::windows_volume::{ProfileChain, ProfileError, ProfileLocation};
+        use super::super::{ProfileError, ProfileLocation, ProfilePath};
 
         let scratch = Scratch::new("missing-profile");
         let canonical = scratch.0.canonicalize().unwrap();
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let missing = path.join("missing");
         assert!(matches!(
-            ProfileChain::open_path(&missing),
+            ProfilePath::open_path(&missing),
             Err(ProfileError::Open(ProfileLocation::Profile, error))
                 if error.kind() == io::ErrorKind::NotFound
         ));
         assert!(matches!(
-            ProfileChain::open_path(&missing.join("profile")),
+            ProfilePath::open_path(&missing.join("profile")),
             Err(ProfileError::Open(ProfileLocation::Ancestor(depth), error))
                 if depth == missing.components().count() - 2 && error.kind() == io::ErrorKind::NotFound
         ));
@@ -864,7 +951,7 @@ mod tests {
         let leaf = scratch.0.join("dir");
         let canonical = leaf.canonicalize().unwrap();
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
-        let chain = crate::windows_volume::ProfileChain::open_path(path).unwrap();
+        let chain = super::super::ProfilePath::open_path(path).unwrap();
         assert_eq!(chain.ancestors().count(), path.iter().count() - 2);
         let account = Account::current().unwrap();
         for handle in chain.ancestors().chain([chain.profile()]) {

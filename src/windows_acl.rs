@@ -23,6 +23,23 @@ const WIN_LOCAL_SYSTEM_SID: i32 = 22;
 const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
 
 #[repr(C)]
+struct ServiceSid {
+    revision: u8,
+    count: u8,
+    authority: [u8; 6],
+    subauthorities: [u32; 6],
+}
+
+static TRUSTED_INSTALLER: ServiceSid = ServiceSid {
+    revision: 1,
+    count: 6,
+    authority: [0, 0, 0, 0, 0, 5],
+    subauthorities: [
+        80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464,
+    ],
+};
+
+#[repr(C)]
 struct Acl {
     revision: u8,
     reserved: u8,
@@ -87,6 +104,10 @@ pub(crate) struct Descriptor(*mut c_void);
 
 impl Descriptor {
     pub(crate) fn private(account: &Account) -> io::Result<Self> {
+        Self::for_account("O:USERD:P(A;;FA;;;USER)", account)
+    }
+
+    fn for_account(template: &str, account: &Account) -> io::Result<Self> {
         let mut text = ptr::null_mut();
         // SAFETY: Account stores the token SID with DWORD alignment and the
         // output slot remains live for the call.
@@ -98,12 +119,13 @@ impl Descriptor {
         }
         // SAFETY: The converted SID is NUL-terminated ASCII and remains
         // allocated until LocalFree below.
-        let sid = unsafe { CStr::from_ptr(text) }.to_bytes();
-        let sddl = [b"O:", sid, b"D:P(A;;FA;;;", sid, b")\0"].concat();
+        let sddl = unsafe { CStr::from_ptr(text) }
+            .to_str()
+            .map(|sid| template.replace("USER", sid));
         // SAFETY: ConvertSidToStringSidA transferred this allocation to us.
         unsafe { LocalFree(text.cast()) };
-
-        Self::from_sddl(CStr::from_bytes_with_nul(&sddl).map_err(|_| io::ErrorKind::InvalidData)?)
+        let sddl = std::ffi::CString::new(sddl.map_err(|_| io::ErrorKind::InvalidData)?)?;
+        Self::from_sddl(&sddl)
     }
 
     fn from_sddl(sddl: &CStr) -> io::Result<Self> {
@@ -144,20 +166,15 @@ pub fn require_private_acl(handle: BorrowedHandle<'_>, account: &Account) -> io:
     require_acl(handle, account, Policy::Private)
 }
 
-/// Checks the ACL of an already resolved profile directory opened with READ_CONTROL.
-pub fn require_profile_acl(handle: BorrowedHandle<'_>, account: &Account) -> io::Result<()> {
-    require_acl(handle, account, Policy::Profile)
-}
-
-/// Checks a stable volume root or profile ancestor opened with READ_CONTROL.
-/// Only OS-owned ancestors may grant OS identities control beyond the account.
+/// Check a stable directory from the volume root through the profile.
+/// TrustedInstaller qualifies only as an owner. Only LocalSystem and
+/// Administrators can receive extra control on OS-owned ancestors.
 pub fn require_ancestor_acl(handle: BorrowedHandle<'_>, account: &Account) -> io::Result<()> {
     require_acl(handle, account, Policy::Ancestor)
 }
 
 enum Policy {
     Private,
-    Profile,
     Ancestor,
 }
 
@@ -194,7 +211,7 @@ fn check_descriptor(descriptor: &Descriptor, account: &Account, policy: Policy) 
     let mut present = 0;
     let mut defaulted = 0;
     // SAFETY: The returned owner and DACL borrow the live descriptor.
-    // Account stores the token SID with DWORD alignment.
+    // The token SID and the fixed six-subauthority service SID are DWORD-aligned.
     unsafe {
         if GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) == 0 {
             return Err(io::Error::last_os_error());
@@ -206,9 +223,13 @@ fn check_descriptor(descriptor: &Descriptor, account: &Account, policy: Policy) 
             IsWellKnownSid(value, WIN_LOCAL_SYSTEM_SID) != 0
                 || IsWellKnownSid(value, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
         };
-        let os_owned = matches!(policy, Policy::Ancestor) && os_identity(owner);
+        let os_owned = matches!(policy, Policy::Ancestor)
+            && (os_identity(owner) || EqualSid(owner, (&raw const TRUSTED_INSTALLER).cast()) != 0);
         if !os_owned && EqualSid(owner, sid.as_ptr()) == 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted owner",
+            ));
         }
         if GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
             || GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut acl, &mut defaulted) == 0
@@ -244,7 +265,8 @@ fn check_descriptor(descriptor: &Descriptor, account: &Account, policy: Policy) 
             }
             let mask = ace.add(1).cast::<u32>();
             let trustee = std::slice::from_raw_parts(mask.add(1).cast::<u8>(), size - prefix);
-            if trustee[0] != 1
+            if !trustee.as_ptr().cast::<u32>().is_aligned()
+                || trustee[0] != 1
                 || trustee[1] > 15
                 || trustee.len() != 8 + 4 * usize::from(trustee[1])
             {
@@ -259,14 +281,25 @@ fn check_descriptor(descriptor: &Descriptor, account: &Account, policy: Policy) 
                         && (flags & INHERIT_ONLY_ACE != 0
                             || rights & !(FILE_GENERIC_READ_EXECUTE | FILE_ADD_ENTRIES) == 0
                             || trustee == sid
-                            || (os_owned
-                                && trustee.as_ptr().cast::<u32>().is_aligned()
-                                && os_identity(trustee.as_ptr())))
+                            || (os_owned && os_identity(trustee.as_ptr())))
                 }
-                Policy::Profile => rights & !FILE_GENERIC_READ_EXECUTE == 0 || trustee == sid,
             };
             if !allowed {
-                return Err(io::ErrorKind::PermissionDenied.into());
+                let trustee_role =
+                    if EqualSid(trustee.as_ptr(), (&raw const TRUSTED_INSTALLER).cast()) != 0 {
+                        "TrustedInstaller"
+                    } else if os_identity(trustee.as_ptr()) {
+                        "LocalSystem or Administrators"
+                    } else {
+                        "other"
+                    };
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "rejected ACE {index}, trustee {trustee_role}, mask {rights:#x}, flags {:#x}",
+                        (*ace).flags
+                    ),
+                ));
             }
         }
     }
@@ -277,6 +310,96 @@ fn check_descriptor(descriptor: &Descriptor, account: &Account, policy: Policy) 
 mod tests {
     use super::*;
 
+    const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+    fn descriptor(sddl: &str, account: &Account) -> Descriptor {
+        Descriptor::for_account(&sddl.replace("INSTALLER", INSTALLER), account).unwrap()
+    }
+
+    #[test]
+    fn trusted_installer_sid_matches_windows_service_account() {
+        let output = std::process::Command::new("pwsh.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r"[System.Security.Principal.NTAccount]::new('NT SERVICE\TrustedInstaller').Translate([System.Security.Principal.SecurityIdentifier]).Value",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            std::str::from_utf8(&output.stdout).unwrap().trim(),
+            INSTALLER
+        );
+    }
+
+    #[test]
+    fn observed_root_and_profile_acls_pass_as_ancestors_only() {
+        let account = Account::current().unwrap();
+        for sddl in [
+            "O:INSTALLERD:P(A;;FR;;;BU)",
+            "O:INSTALLERD:PAI(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;OICI;FA;;;SY)\
+             (A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;;0x1000a1;;;S-1-15-3-1)",
+            "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;USER)\
+             (A;;0x100020;;;S-1-15-3-1)(A;;0x100020;;;S-1-15-3-2)",
+        ] {
+            let descriptor = descriptor(sddl, &account);
+            check_descriptor(&descriptor, &account, Policy::Ancestor).unwrap();
+            assert_eq!(
+                check_descriptor(&descriptor, &account, Policy::Private)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_installer_ownership_does_not_expand_trustees() {
+        let account = Account::current().unwrap();
+        for sddl in [
+            "O:INSTALLERD:P(A;;0x40;;;BU)",
+            "O:INSTALLERD:P(A;;WD;;;AU)",
+            "O:INSTALLERD:P(A;;WO;;;BU)",
+            "O:INSTALLERD:P(A;;FA;;;INSTALLER)",
+            "O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478465D:P(A;;FR;;;BU)",
+            "O:USERD:P(A;;FA;;;BA)",
+        ] {
+            assert_eq!(
+                check_descriptor(&descriptor(sddl, &account), &account, Policy::Ancestor)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "{sddl}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_acl_requires_account_ownership_even_with_a_private_dacl() {
+        let account = Account::current().unwrap();
+        for sddl in [
+            "O:INSTALLERD:P(A;;FA;;;USER)",
+            "O:SYD:P(A;;FA;;;USER)",
+            "O:USERD:P(A;;FA;;;USER)(A;;FA;;;BA)",
+        ] {
+            assert_eq!(
+                check_descriptor(&descriptor(sddl, &account), &account, Policy::Private)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "{sddl}"
+            );
+        }
+        check_descriptor(
+            &descriptor("O:USERD:P(A;;FA;;;USER)", &account),
+            &account,
+            Policy::Private,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn os_control_is_limited_to_os_owned_ancestors() {
         let account = Account::current().unwrap();
@@ -284,7 +407,7 @@ mod tests {
             let descriptor = Descriptor::from_sddl(sddl).unwrap();
             check_descriptor(&descriptor, &account, Policy::Ancestor).unwrap();
             assert_eq!(
-                check_descriptor(&descriptor, &account, Policy::Profile)
+                check_descriptor(&descriptor, &account, Policy::Private)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::PermissionDenied
