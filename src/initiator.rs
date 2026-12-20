@@ -98,6 +98,21 @@ enum JobState {
 /// Supply an absolute home path with trusted ancestors. Neither the home
 /// directory itself nor `.xfer` may be a symlink.
 pub fn open_index_directory(home: &std::path::Path) -> io::Result<File> {
+    let home = checked_home(home)?;
+    // SAFETY: the home descriptor and the C string stay live across mkdirat.
+    if unsafe { libc::mkdirat(home.as_raw_fd(), c".xfer".as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let directory = lookup(&home, c".xfer", libc::O_DIRECTORY)?;
+    validate_directory(&directory)?;
+    home.sync_all()?;
+    Ok(directory)
+}
+
+fn checked_home(home: &Path) -> io::Result<File> {
     use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 
     if !home.is_absolute() {
@@ -113,17 +128,27 @@ pub fn open_index_directory(home: &std::path::Path) -> io::Result<File> {
     if meta.uid() != owner || meta.mode() & 0o022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    // SAFETY: the home descriptor and the C string stay live across mkdirat.
-    if unsafe { libc::mkdirat(home.as_raw_fd(), c".xfer".as_ptr(), 0o700) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
+    Ok(home)
+}
+
+/// Read the pair imported for `alias` without creating `.xfer` or a job.
+/// A missing `.xfer` or pair is `None`. The home rules match [`open_index_directory`].
+pub fn imported_principals(home: &Path, alias: &str) -> io::Result<Option<PushPrincipals>> {
+    match lookup(&checked_home(home)?, c".xfer", libc::O_DIRECTORY) {
+        Ok(directory) => read_principals(&directory, alias),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let directory = lookup(&home, c".xfer", libc::O_DIRECTORY)?;
-    validate_directory(&directory)?;
-    home.sync_all()?;
-    Ok(directory)
+}
+
+fn read_principals(directory: &File, alias: &str) -> io::Result<Option<PushPrincipals>> {
+    validate_directory(directory)?;
+    let name = CString::new(format!("principals-{}", blake3::hash(alias.as_bytes())))?;
+    match reopen_private(directory, &name, libc::O_RDONLY) {
+        Ok(file) => PushPrincipals::read(file).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn start_record(plan: &[u8]) -> [u8; blake3::OUT_LEN] {
@@ -188,13 +213,7 @@ impl PendingJob {
     }
 
     pub fn push_principals(&self, alias: &str) -> io::Result<Option<PushPrincipals>> {
-        validate_directory(&self.directory)?;
-        let name = CString::new(format!("principals-{}", blake3::hash(alias.as_bytes())))?;
-        match reopen_private(&self.directory, &name, libc::O_RDONLY) {
-            Ok(file) => PushPrincipals::read(file).map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        read_principals(&self.directory, alias)
     }
 
     /// Create one attempt for the SSH request and all its subsequent frames.

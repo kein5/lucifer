@@ -84,6 +84,81 @@ fn index_directory_refuses_symlinked_or_exposed_locations() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let bytes = if meta.is_dir() {
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            Vec::new()
+        } else if meta.is_symlink() {
+            fs::read_link(&path)
+                .unwrap()
+                .into_os_string()
+                .into_encoded_bytes()
+        } else {
+            fs::read(&path).unwrap()
+        };
+        entries.push((path, meta.mode(), bytes));
+    }
+    entries.sort();
+    entries
+}
+
+#[test]
+fn imported_principals_read_an_existing_pair_without_writing() {
+    use lucifer_xfer::initiator::imported_principals;
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+    };
+    let home = std::env::temp_dir().join(format!("xfer-imported-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o755).create(&home).unwrap();
+    let index = home.join(".xfer");
+    let pair = index.join(format!("principals-{}", blake3::hash(b"lab")));
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    let read = |alias: &str| {
+        let before = tree(&home);
+        let result = imported_principals(&home, alias);
+        assert_eq!(tree(&home), before);
+        result
+    };
+    let refused = || read("lab").err().expect("refused");
+    assert!(read("lab").unwrap().is_none());
+    fs::DirBuilder::new().mode(0o700).create(&index).unwrap();
+    assert!(read("lab").unwrap().is_none());
+    fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
+    mode(&pair, 0o600).unwrap();
+    let ids = read("lab").unwrap().unwrap();
+    assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+    assert!(read("Lab").unwrap().is_none());
+
+    fs::write(&pair, [1; 32]).unwrap();
+    assert_eq!(refused().kind(), ErrorKind::InvalidData);
+    fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
+    mode(&pair, 0o644).unwrap();
+    assert_eq!(refused().kind(), ErrorKind::PermissionDenied);
+    mode(&pair, 0o600).unwrap();
+    mode(&index, 0o750).unwrap();
+    assert_eq!(refused().kind(), ErrorKind::PermissionDenied);
+    mode(&index, 0o700).unwrap();
+    mode(&home, 0o775).unwrap();
+    assert_eq!(refused().kind(), ErrorKind::PermissionDenied);
+    mode(&home, 0o755).unwrap();
+    let elsewhere = home.join("elsewhere");
+    fs::rename(&index, &elsewhere).unwrap();
+    symlink(&elsewhere, &index).unwrap();
+    assert_eq!(refused().raw_os_error(), Some(libc::ELOOP));
+    assert_eq!(
+        imported_principals(Path::new("home"), "lab")
+            .err()
+            .map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn damaged_index_cannot_silently_replace_a_pending_job() {
     let path = std::env::temp_dir().join(format!("xfer-damaged-{}", std::process::id()));
