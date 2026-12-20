@@ -32,11 +32,13 @@ const FILE_ID_BOTH_DIRECTORY_RESTART_INFO: i32 = 11;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const LISTING_LEN: usize = 64 * 1024;
 
-/// The object type a component must name.
+/// The object type and sharing policy for a child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildKind {
     Directory,
     File,
+    /// A transfer source opened with read sharing only.
+    Source,
 }
 
 #[repr(C)]
@@ -148,8 +150,10 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Open the single component `name` of `parent` for reading, held without
-/// delete sharing. Refuse reparse points, delete-pending objects, the other
+/// Open one component of `parent` for reading. All kinds share reads and
+/// deny delete sharing. Only [`ChildKind::Source`] denies write sharing
+/// (docs/windows-020.md, Resolve step 5).
+/// Refuse reparse points, delete-pending objects, the wrong
 /// object type, remote or non-disk devices and a different volume.
 /// Require case-insensitive directories on both sides of the open, and a
 /// parent listing of exactly `name` under the opened file ID, so case and
@@ -175,9 +179,18 @@ pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io
         security_descriptor: null(),
         security_quality_of_service: null(),
     };
-    let (access, shape) = match kind {
-        ChildKind::Directory => (FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_DIRECTORY_FILE),
-        ChildKind::File => (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE),
+    let (access, shape, share) = match kind {
+        ChildKind::Directory => (
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE,
+            FILE_DIRECTORY_FILE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ),
+        ChildKind::File => (
+            FILE_READ_DATA,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ),
+        ChildKind::Source => (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE, FILE_SHARE_READ),
     };
     let mut handle: RawHandle = null_mut();
     let mut status = IoStatusBlock {
@@ -194,7 +207,7 @@ pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io
             &mut status,
             null(),
             0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            share,
             FILE_OPEN,
             shape | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
@@ -317,6 +330,7 @@ mod tests {
 
     const DIRECTORY_ACCESS: u32 = 0x0001 | 0x0020 | 0x0080 | 0x0010_0000;
     const DELETE: u32 = 0x0001_0000;
+    const FILE_WRITE_DATA: u32 = 0x0002;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const ERROR_SHARING_VIOLATION: i32 = 32;
 
@@ -410,7 +424,7 @@ mod tests {
         let root = scratch.open();
         assert!(open_with(&scratch.0.join("dir").join("file.txt"), 0x80).is_ok());
         for name in ["", ".", "..", r"dir\file.txt", "dir/file.txt", "dir:x"] {
-            for kind in [ChildKind::Directory, ChildKind::File] {
+            for kind in [ChildKind::Directory, ChildKind::File, ChildKind::Source] {
                 let error = open_child(root.as_handle(), name, kind).unwrap_err();
                 assert_eq!(
                     error.kind(),
@@ -428,6 +442,7 @@ mod tests {
         let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
         for (parent, name, kind, other) in [
             (&root, "dir", ChildKind::Directory, ChildKind::File),
+            (&root, "dir", ChildKind::Directory, ChildKind::Source),
             (&dir, "file.txt", ChildKind::File, ChildKind::Directory),
         ] {
             assert!(open_child(parent.as_handle(), name, kind).is_ok());
@@ -438,6 +453,38 @@ mod tests {
         }
         let error = open_child(root.as_handle(), "missing", ChildKind::File).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn hold_sources_without_write_sharing() {
+        let scratch = Scratch::new("source");
+        let root = scratch.open();
+        let path = scratch.0.join("dir").join("file.txt");
+        let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
+        let file = open_child(dir.as_handle(), "file.txt", ChildKind::File).unwrap();
+        let writer = open_with(&path, FILE_WRITE_DATA).expect("files share writing");
+        drop(file);
+        let error = open_child(dir.as_handle(), "file.txt", ChildKind::Source).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        drop(writer);
+
+        let mut source = open_child(dir.as_handle(), "file.txt", ChildKind::Source).unwrap();
+        let reader = open_child(dir.as_handle(), "file.txt", ChildKind::Source).unwrap();
+        for access in [FILE_WRITE_DATA, DELETE] {
+            let error = open_with(&path, access).unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION),
+                "{access:#x}"
+            );
+        }
+        let mut text = String::new();
+        source.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "contents");
+        assert!(source.write_all(b"x").is_err(), "opened with write access");
+        drop(source);
+        drop(reader);
+        open_with(&path, FILE_WRITE_DATA).unwrap();
     }
 
     #[test]
