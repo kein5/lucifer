@@ -124,6 +124,7 @@ mod native {
     impl VolumeRoot {
         /// Open the volume mounted directly at `drive`, an ASCII letter.
         /// Refuse substituted, remote, non-disk and non-NTFS volumes.
+        /// Require a case-insensitive root directory.
         pub fn open(drive: u8) -> io::Result<Self> {
             let letter = drive_letter(drive).ok_or(io::ErrorKind::InvalidInput)?;
             let mount = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
@@ -160,6 +161,7 @@ mod native {
             {
                 return Err(io::ErrorKind::Unsupported.into());
             }
+            child::require_case_insensitive(root.as_handle())?;
             Ok(Self(root))
         }
     }

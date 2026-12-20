@@ -78,6 +78,12 @@ struct IdInfo {
     _file_id: [u8; 16],
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct CaseSensitiveInfo {
+    flags: u32,
+}
+
 impl HandleInfo for StandardInfo {
     const CLASS: i32 = 1;
 }
@@ -88,6 +94,10 @@ impl HandleInfo for AttributeTagInfo {
 
 impl HandleInfo for IdInfo {
     const CLASS: i32 = 18;
+}
+
+impl HandleInfo for CaseSensitiveInfo {
+    const CLASS: i32 = 23;
 }
 
 #[link(name = "ntdll")]
@@ -120,10 +130,12 @@ unsafe extern "system" {
 /// Open the single component `name` of `parent` for reading, held without
 /// delete sharing. Refuse reparse points, delete-pending objects, the other
 /// object type, remote or non-disk devices and a different volume.
+/// Require case-insensitive directories on both sides of the open.
 pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io::Result<File> {
     if !single_component(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    require_case_insensitive(parent)?;
     let wide: Vec<u16> = name.encode_utf16().collect();
     let bytes = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
     let object_name = UnicodeString {
@@ -191,7 +203,17 @@ pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io
     {
         return Err(io::ErrorKind::Unsupported.into());
     }
+    if kind == ChildKind::Directory {
+        require_case_insensitive(child.as_handle())?;
+    }
     Ok(child)
+}
+
+pub(super) fn require_case_insensitive(dir: BorrowedHandle<'_>) -> io::Result<()> {
+    if query::<CaseSensitiveInfo>(dir)?.flags != 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
 }
 
 fn query<T: HandleInfo>(file: BorrowedHandle<'_>) -> io::Result<T> {
@@ -341,6 +363,43 @@ mod tests {
         fs::remove_file(&file_path).unwrap();
         drop(dir);
         fs::remove_dir(&dir_path).unwrap();
+    }
+
+    #[test]
+    fn refuse_case_sensitive_directories_as_children_and_parents() {
+        let scratch = Scratch::new("case");
+        let path = scratch.0.join("sensitive");
+        fs::create_dir(&path).unwrap();
+        let root = scratch.open();
+        open_child(root.as_handle(), "sensitive", ChildKind::Directory).unwrap();
+
+        let enable = Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&path)
+            .arg("enable")
+            .output()
+            .unwrap();
+        if !enable.status.success() {
+            writeln!(
+                io::stderr().lock(),
+                "gap: cannot enable case sensitivity: {enable:?}"
+            )
+            .unwrap();
+            return;
+        }
+        fs::write(path.join("item"), b"lower").unwrap();
+        fs::write(path.join("ITEM"), b"upper").unwrap();
+        assert_eq!(fs::read(path.join("item")).unwrap(), b"lower");
+        assert_eq!(fs::read(path.join("ITEM")).unwrap(), b"upper");
+
+        let dir = open_with(&path, DIRECTORY_ACCESS).unwrap();
+        for (parent, name, kind) in [
+            (&root, "sensitive", ChildKind::Directory),
+            (&dir, "item", ChildKind::File),
+        ] {
+            let error = open_child(parent.as_handle(), name, kind).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{name}");
+        }
     }
 
     #[test]
