@@ -1,5 +1,5 @@
 //! SSH stdio negotiation. Every frame is a u32 BE body length (at most 65536) and a body.
-//! Hello is `XFER`, one version byte and one feature byte. The request starts with
+//! Hello is `XFER`, one version byte and one feature byte. A copy request starts with
 //! a persistent 16-byte job ID and fresh 16-byte attempt nonce, followed by the u64 BE
 //! request number, an operation byte and a UTF-8 name. The reply echoes the first 40 bytes
 //! and adds a status byte.
@@ -13,7 +13,10 @@
 //! Other operations and base-only requests get status 8. An absent account,
 //! unsafe root or missing destination parent has a bound refusal before close.
 //! Import (0x09) returns an access byte followed by the two 16-byte IDs.
-//! Configured CLI sessions wrap this exchange in the [progress] record layer.
+//! Inspect (0x41) sends a 16-byte nonce, direction, both principal IDs,
+//! push size if applicable and name. Replies echo the nonce and direction,
+//! then carry a status and, on success, the source size as a u64 BE.
+//! Configured CLI transfers wrap the copy exchange in the [progress] record layer.
 
 use crate::agent::{
     AgentRoot, AuthenticatedPush, PrepareError, Prepared, PushError, PushPrincipals,
@@ -24,6 +27,7 @@ use crate::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
 use crate::sender::linux::rooted::StdioError;
 use std::io::{self, ErrorKind, Read, Write};
 
+pub mod inspect;
 pub mod progress;
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
@@ -231,6 +235,7 @@ fn serve_hello(
 ) -> Result<(), AgentError> {
     let feature = match hello {
         h if h == IMPORT => IMPORT,
+        h if h == inspect::HELLO => inspect::HELLO,
         h if h == PULL_HELLO => PULL_HELLO,
         h if h == PUSH_HELLO => PUSH_HELLO,
         h if h == HASH_PUSH_HELLO => HASH_PUSH_HELLO,
@@ -252,6 +257,9 @@ fn serve_hello(
         return Ok(());
     }
     let request = read_frame(&mut input)?;
+    if feature == inspect::HELLO {
+        return Ok(inspect::serve(&request, &mut output, account)?);
+    }
     let request =
         CopyRequest::decode(&request, feature).ok_or_else(|| invalid("malformed request"))?;
     serve_request(input, output, account, feature, request)
@@ -429,6 +437,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    mod inspection;
     use super::*;
     use crate::{
         initiator::{AuthenticatedPull, PendingJob},
