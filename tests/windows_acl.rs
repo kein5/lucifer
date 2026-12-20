@@ -59,6 +59,61 @@ fn set_acl(path: &Path, dacl: &str) {
 }
 
 #[test]
+fn metadata_directory_is_exclusive_private_and_reserved() {
+    use lucifer_xfer::windows_volume::{
+        create_metadata_directory, create_private_file, open_metadata_directory,
+    };
+
+    let account = Account::current().unwrap();
+    let dir = std::env::temp_dir().join(format!("lucifer-metadata-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let result = fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+    let scratch = Scratch(dir);
+    let dir = &scratch.0;
+    set_acl(dir, "D:P(A;;FA;;;USER)(A;OICIIO;FR;;;OTHER)");
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .share_mode(3)
+        .open(dir)
+        .unwrap();
+    let create = || create_metadata_directory(parent.as_handle(), &account);
+    let reopen = || open_metadata_directory(parent.as_handle(), &account);
+    assert_eq!(reopen().unwrap_err().kind(), ErrorKind::NotFound);
+    let alias = dir.join(".LUCIFER");
+    fs::create_dir(&alias).unwrap();
+    set_acl(&alias, PRIVATE);
+    assert_eq!(create().unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(reopen().unwrap_err().kind(), ErrorKind::Unsupported);
+    fs::remove_dir(alias).unwrap();
+
+    let metadata = create().unwrap();
+    require_private_acl(metadata.as_handle(), &account).unwrap();
+    create_private_file(metadata.as_handle(), "lock", &account).unwrap();
+    assert_eq!(create().unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(
+        open_child(parent.as_handle(), ".lucifer", ChildKind::Directory)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let reopened = reopen().unwrap();
+    drop(metadata);
+    drop(ParentLock::try_acquire(reopened.as_handle(), &account).unwrap());
+    drop(reopened);
+    set_acl(&dir.join(".lucifer"), "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
+    assert_eq!(reopen().unwrap_err().kind(), ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn private_acl_rechecks_the_open_file_and_directory_after_changes() {
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-acl-{}", std::process::id()));

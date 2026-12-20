@@ -211,6 +211,26 @@ pub fn create_private_file(
     open(parent, name, Operation::CreatePrivateFile(account))
 }
 
+const METADATA_DIRECTORY: &str = ".lucifer";
+
+/// Create a private `.lucifer` under a trusted parent. A failed handle
+/// check can leave an empty directory behind.
+pub fn create_metadata_directory(
+    parent: BorrowedHandle<'_>,
+    account: &Account,
+) -> io::Result<File> {
+    open(
+        parent,
+        METADATA_DIRECTORY,
+        Operation::CreateMetadata(account),
+    )
+}
+
+/// Open an existing `.lucifer` under a trusted parent and verify its private ACL.
+pub fn open_metadata_directory(parent: BorrowedHandle<'_>, account: &Account) -> io::Result<File> {
+    open(parent, METADATA_DIRECTORY, Operation::OpenMetadata(account))
+}
+
 /// Check that `name` under `parent` is still the held private `file`.
 /// Validate `name` as [`open_child`] does, so reserved names fail as
 /// `InvalidInput`. Reopen it read-only while sharing the held handle's
@@ -307,14 +327,20 @@ enum Operation<'a> {
     Existing(ChildKind, Option<&'a Account>),
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
+    CreateMetadata(&'a Account),
+    OpenMetadata(&'a Account),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
 }
 
 fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io::Result<File> {
     let stage = matches!(operation, Operation::CreateStage(_));
-    let generated = stage || matches!(operation, Operation::RecheckStage(..));
-    if !generated && !single_component(name) {
+    let valid_name = match operation {
+        Operation::CreateMetadata(_) | Operation::OpenMetadata(_) => name == METADATA_DIRECTORY,
+        Operation::CreateStage(_) | Operation::RecheckStage(..) => true,
+        _ => single_component(name),
+    };
+    if !valid_name {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     require_case_insensitive(parent)?;
@@ -327,11 +353,19 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
             Some(Descriptor::private(account)?),
             None,
         ),
+        Operation::CreateMetadata(account) => (
+            ChildKind::Directory,
+            Some(account),
+            Some(Descriptor::private(account)?),
+            None,
+        ),
+        Operation::OpenMetadata(account) => (ChildKind::Directory, Some(account), None, None),
         Operation::RecheckStage(file, account) | Operation::RecheckFinal(file, account) => {
             (ChildKind::File, Some(account), None, Some(file))
         }
     };
     let (disposition, expected, write_access) = match descriptor {
+        Some(_) if kind == ChildKind::Directory => (FILE_CREATE, FILE_CREATED, 0),
         Some(_) => (FILE_CREATE, FILE_CREATED, FILE_WRITE_DATA),
         None => (FILE_OPEN, FILE_OPENED, 0),
     };
