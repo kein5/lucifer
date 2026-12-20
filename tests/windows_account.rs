@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use lucifer_xfer::windows_account::Account;
+use lucifer_xfer::windows_account::{Account, generate_push_principals};
 use std::{env, path::Path, process::Command};
 
 #[test]
@@ -61,4 +61,17 @@ fn check_current_profile() {
         }
         Err(error) => panic!("Current profile check failed at {error:?}"),
     }
+}
+
+#[test]
+fn generated_push_principals_are_distinct_nonzero_and_fresh() {
+    let first = generate_push_principals().unwrap();
+    let second = generate_push_principals().unwrap();
+    for pair in [&first, &second] {
+        assert_ne!(pair.initiator, [0; 16]);
+        assert_ne!(pair.agent, [0; 16]);
+        assert_ne!(pair.initiator, pair.agent);
+    }
+    assert_ne!(first.initiator, second.initiator);
+    assert_ne!(first.agent, second.agent);
 }

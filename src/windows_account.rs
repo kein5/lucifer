@@ -1,3 +1,4 @@
+use crate::account_format::PushPrincipals;
 use std::{
     ffi::OsString,
     io,
@@ -52,6 +53,32 @@ unsafe extern "system" {
 #[link(name = "userenv")]
 unsafe extern "system" {
     fn GetUserProfileDirectoryW(token: RawHandle, path: *mut u16, size: *mut u32) -> i32;
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: RawHandle, buffer: *mut u8, size: u32, flags: u32) -> i32;
+}
+
+/// Generate a pair for first-time setup. Reuse the stored pair on subsequent transfers.
+pub fn generate_push_principals() -> io::Result<PushPrincipals> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let mut raw = [0u8; 32];
+    // SAFETY: The system RNG takes a null algorithm handle and writes into the live buffer.
+    let status = unsafe {
+        BCryptGenRandom(
+            ptr::null_mut(),
+            raw.as_mut_ptr(),
+            raw.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "BCryptGenRandom failed with NTSTATUS {status:#010x}"
+        )));
+    }
+    PushPrincipals::decode(&raw)
 }
 
 pub struct Account {
