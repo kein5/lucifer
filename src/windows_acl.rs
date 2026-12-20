@@ -70,6 +70,7 @@ impl Drop for Descriptor {
     }
 }
 
+/// Requires a file or directory handle opened with READ_CONTROL.
 pub fn require_private_acl(handle: BorrowedHandle<'_>, account: &Account) -> io::Result<()> {
     let mut owner = ptr::null();
     let mut acl = ptr::null();
@@ -90,6 +91,9 @@ pub fn require_private_acl(handle: BorrowedHandle<'_>, account: &Account) -> io:
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
+    if descriptor.is_null() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let descriptor = Descriptor(descriptor);
     let sid = account.sid();
     let mut control = 0;
@@ -107,10 +111,12 @@ pub fn require_private_acl(handle: BorrowedHandle<'_>, account: &Account) -> io:
         {
             return Err(io::Error::last_os_error());
         }
+        let expected_size = size_of::<AceHeader>() + size_of::<u32>() + sid.len();
         if control & SE_DACL_PROTECTED == 0
             || present == 0
             || acl.is_null()
             || (*acl).ace_count != 1
+            || usize::from((*acl).size) < size_of::<Acl>() + expected_size
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -120,14 +126,15 @@ pub fn require_private_acl(handle: BorrowedHandle<'_>, account: &Account) -> io:
             return Err(io::Error::last_os_error());
         }
         // An ACCESS_ALLOWED_ACE contains the header, a DWORD mask and the SID.
-        if (*ace).kind != ACCESS_ALLOWED_ACE_TYPE
+        if ace.is_null()
+            || (*ace).kind != ACCESS_ALLOWED_ACE_TYPE
             || (*ace).flags != 0
-            || usize::from((*ace).size) != size_of::<AceHeader>() + size_of::<u32>() + sid.len()
+            || usize::from((*ace).size) != expected_size
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let mask = ace.add(1).cast::<u32>();
-        if *mask != FILE_ALL_ACCESS
+        if mask.read_unaligned() != FILE_ALL_ACCESS
             || std::slice::from_raw_parts(mask.add(1).cast::<u8>(), sid.len()) != sid
         {
             return Err(io::ErrorKind::PermissionDenied.into());
