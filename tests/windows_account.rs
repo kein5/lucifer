@@ -52,7 +52,7 @@ fn check_current_profile() {
             if error.kind() == std::io::ErrorKind::PermissionDenied
                 && error.raw_os_error().is_none() =>
         {
-            println!("::warning::Current profile rejected by ACL policy at {location:?}");
+            println!("\n::warning::Current profile rejected by ACL policy at {location:?}");
         }
         Err(error) => panic!("Current profile check failed at {error:?}"),
     }
