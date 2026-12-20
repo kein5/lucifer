@@ -8,8 +8,9 @@ is a separate proposal. Every 0.2.0 publication here requires full readback.
 
 ## Split at owned handles
 
-Today src/lib.rs gates the agent, initiator, control and push binding on Linux.
-The other CLI build returns 8 for a valid copy. A green Windows build currently
+The agent, initiator, control and push binding acceptance remain Linux-only.
+Windows can send SRCE and check PRNT through the shared push binding code.
+The Windows CLI returns 8 for a valid copy. A green Windows build currently
 exercises shared primitives without exercising a Windows transfer.
 
 | Current dependency | Boundary to introduce |
