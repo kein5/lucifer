@@ -1051,6 +1051,95 @@ mod tests {
     }
 
     #[test]
+    fn open_or_create_job_keeps_one_id_per_request_and_one_holder() {
+        use super::super::ProfilePath;
+        use crate::job_format::record;
+        use std::{sync::Barrier, thread};
+
+        let scratch = Scratch::new("job-create");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let open = || {
+            ProfilePath::open_path(path)
+                .unwrap()
+                .open_index(&account)
+                .unwrap()
+        };
+        let chains = [open(), open()];
+        let job = |request: &[u8]| {
+            path.join(".xfer")
+                .join(format!("job-{}", blake3::hash(request)))
+        };
+        let busy = |chain: usize| {
+            matches!(chains[chain].open_or_create_job(&account, b"push"),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        };
+        assert!(
+            matches!(chains[0].open_or_create_job(&account, b""), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+
+        let start = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                start.wait();
+                chains[0].open_or_create_job(&account, b"push")
+            });
+            start.wait();
+            let result = chains[1].open_or_create_job(&account, b"push");
+            (other.join().unwrap(), result)
+        });
+        let (winner, (mut created, id), error) = match results {
+            (Ok(created), Err(error)) => (0, created, error),
+            (Err(error), Ok(created)) => (1, created, error),
+            (first, second) => panic!(
+                "expected one creator, got {:?} and {:?}",
+                first.err(),
+                second.err()
+            ),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        created.io().unwrap().write_all(b"plan").unwrap();
+        created.sync_all().unwrap();
+        assert!(busy(0) && busy(1));
+        let (pull, pull_id) = chains[winner]
+            .open_or_create_job(&account, b"pull")
+            .unwrap();
+        assert_ne!(pull_id, id);
+        drop((created, pull));
+        let saved = [record(id.to_be_bytes(), b"push"), b"plan".to_vec()].concat();
+        assert_eq!(fs::read(job(b"push")).unwrap(), saved);
+        assert_eq!(
+            fs::read(job(b"pull")).unwrap(),
+            record(pull_id.to_be_bytes(), b"pull")
+        );
+
+        let (mut reopened, same) = chains[1 - winner]
+            .open_or_create_job(&account, b"push")
+            .unwrap();
+        assert_eq!(same, id);
+        let mut plan = Vec::new();
+        reopened.io().unwrap().read_to_end(&mut plan).unwrap();
+        assert_eq!(plan, b"plan");
+        assert!(busy(winner));
+        drop(reopened);
+
+        let name = format!("job-{}", blake3::hash(b"other"));
+        let mismatched = record([7; 16], b"push");
+        create_private_file(chains[0].index_directory(), &name, &account)
+            .unwrap()
+            .write_all(&mismatched)
+            .unwrap();
+        assert!(
+            matches!(chains[0].open_or_create_job(&account, b"other"), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(job(b"other")).unwrap(), mismatched);
+        assert_eq!(fs::read(job(b"push")).unwrap(), saved);
+    }
+
+    #[test]
     fn agent_and_index_directories_must_exist_and_be_private_independently() {
         use super::super::{ProfileError, ProfileLocation, ProfilePath};
 
