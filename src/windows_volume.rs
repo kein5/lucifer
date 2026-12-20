@@ -5,7 +5,7 @@
 mod listing;
 
 #[cfg(windows)]
-pub use native::{ChildKind, VolumeRoot, open_child, open_private_child};
+pub use native::{ChildKind, ParentLock, VolumeRoot, open_child, open_private_child};
 
 const FILE_DEVICE_DISK: u32 = 0x7;
 const FILE_REMOTE_DEVICE: u32 = 0x10;
@@ -53,6 +53,7 @@ mod native {
     pub use child::{ChildKind, open_child, open_private_child};
 
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
+    use crate::windows_account::Account;
     use std::{
         ffi::{OsString, c_void},
         fs::{File, OpenOptions},
@@ -116,6 +117,30 @@ mod native {
             class: i32,
         ) -> i32;
         fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    /// Holds the exclusive lock for one destination parent.
+    #[must_use = "dropping the guard releases the parent lock"]
+    #[derive(Debug)]
+    pub struct ParentLock {
+        file: File,
+    }
+
+    impl ParentLock {
+        /// Lock the existing private `lock` file without waiting.
+        /// The caller must retain the trusted `.lucifer` directory and its
+        /// ancestors while the guard is held.
+        pub fn try_acquire(metadata: BorrowedHandle<'_>, account: &Account) -> io::Result<Self> {
+            let file = open_private_child(metadata, "lock", ChildKind::File, account)?;
+            file.try_lock()?;
+            Ok(Self { file })
+        }
+    }
+
+    impl Drop for ParentLock {
+        fn drop(&mut self) {
+            let _ = self.file.unlock();
+        }
     }
 
     /// The root directory of a local NTFS volume, opened by volume GUID and

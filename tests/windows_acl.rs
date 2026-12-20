@@ -3,7 +3,7 @@
 use lucifer_xfer::{
     windows_account::Account,
     windows_acl::require_private_acl,
-    windows_volume::{ChildKind, open_child, open_private_child},
+    windows_volume::{ChildKind, ParentLock, open_child, open_private_child},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,14 +16,14 @@ use std::{
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const PRIVATE: &str = "D:P(A;;FA;;;USER)";
 
-struct Fixture(PathBuf);
+struct Fixture(PathBuf, &'static str);
 
 impl Drop for Fixture {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let _ = fs::remove_file(self.0.join("alias"));
         }
-        let file = fs::remove_file(self.0.join("policy"));
+        let file = fs::remove_file(self.0.join(self.1));
         let dir = fs::remove_dir(&self.0);
         if !std::thread::panicking() {
             file.unwrap();
@@ -63,7 +63,7 @@ fn private_acl_rechecks_the_open_file_and_directory_after_changes() {
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-acl-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let fixture = Fixture(dir);
+    let fixture = Fixture(dir, "policy");
     let dir = &fixture.0;
     let path = dir.join("policy");
     let file = File::create_new(&path).unwrap();
@@ -100,7 +100,7 @@ fn private_child_requires_an_owner_only_acl_and_a_single_file_link() {
     let parent = std::env::temp_dir();
     let dir = parent.join(&name);
     fs::create_dir(&dir).unwrap();
-    let fixture = Fixture(dir);
+    let fixture = Fixture(dir, "policy");
     let path = fixture.0.join("policy");
     File::create_new(&path).unwrap();
     let parent = OpenOptions::new()
@@ -130,4 +130,29 @@ fn private_child_requires_an_owner_only_acl_and_a_single_file_link() {
     ordinary.unwrap();
     assert_eq!(private.unwrap_err().kind(), ErrorKind::PermissionDenied);
     policy().unwrap();
+}
+
+#[test]
+fn parent_lock_requires_a_private_acl_and_contends_until_drop() {
+    let account = Account::current().unwrap();
+    let dir = std::env::temp_dir().join(format!("lucifer-lock-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let fixture = Fixture(dir, "lock");
+    let path = fixture.0.join("lock");
+    File::create_new(&path).unwrap();
+    set_acl(&fixture.0, PRIVATE);
+    let metadata = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&fixture.0)
+        .unwrap();
+    let acquire = || ParentLock::try_acquire(metadata.as_handle(), &account);
+
+    set_acl(&path, "D:P(A;;FA;;;USER)(A;;FR;;;SY)");
+    assert_eq!(acquire().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    set_acl(&path, PRIVATE);
+    let held = acquire().unwrap();
+    assert_eq!(acquire().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(held);
+    drop(acquire().unwrap());
 }
