@@ -682,6 +682,70 @@ mod tests {
             .open(path)
     }
 
+    #[test]
+    fn rooted_sender_keeps_the_source_and_ancestors_until_confirmation() {
+        use crate::{
+            manifest::Manifest,
+            recovery::checkpoint::batch::{Attempt, Request},
+            sender::windows::RootedSource,
+        };
+        let scratch = Scratch::new("sender");
+        let root = scratch.open();
+        let source = RootedSource::plan(root.as_handle(), "dir/file.txt", None).unwrap();
+        let manifest = Manifest::parse(source.canonical(), None).unwrap();
+        assert_eq!(manifest.file_digest(), blake3::hash(b"contents").as_bytes());
+        let id = manifest.id();
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let directory = scratch.0.join("dir");
+        let path = directory.join("file.txt");
+        let confirmed = source
+            .transfer(attempt, |sender| {
+                for (name, access) in [(&directory, DELETE), (&path, FILE_WRITE_DATA)] {
+                    assert_eq!(
+                        open_with(name, access).unwrap_err().raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION)
+                    );
+                }
+                assert_eq!(
+                    sender.serve(Request {
+                        attempt,
+                        number: 1,
+                        index: 0
+                    })?,
+                    b"contents"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(confirmed.attempt == attempt);
+        assert_eq!(confirmed.manifest_id, id);
+        open_with(&directory, DELETE).unwrap();
+        open_with(&path, FILE_WRITE_DATA).unwrap();
+    }
+
+    #[test]
+    fn changed_write_time_prevents_sender_confirmation() {
+        use crate::{
+            recovery::checkpoint::batch::Attempt,
+            sender::windows::{Error, RootedSource},
+        };
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        let scratch = Scratch::new("sender-time");
+        let root = scratch.open();
+        let source = RootedSource::plan(root.as_handle(), "dir/file.txt", None).unwrap();
+        let result = source.transfer(Attempt { job: 3, nonce: 4 }, |_| {
+            let attributes =
+                open_with(&scratch.0.join("dir/file.txt"), FILE_WRITE_ATTRIBUTES).unwrap();
+            attributes
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Changed)));
+    }
+
     fn short_leaf(path: &Path) -> String {
         #[link(name = "kernel32")]
         unsafe extern "system" {
