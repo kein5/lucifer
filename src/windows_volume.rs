@@ -68,14 +68,15 @@ mod native {
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
         account_format::PushPrincipals,
+        job_format,
         layout::Layout,
-        windows_account::Account,
+        windows_account::{Account, random_bytes},
         windows_acl::{require_ancestor_acl, require_private_acl},
     };
     use std::{
         ffi::{OsString, c_void},
         fs::{File, OpenOptions},
-        io,
+        io::{self, Write},
         os::windows::{
             ffi::OsStringExt,
             fs::{MetadataExt, OpenOptionsExt},
@@ -270,22 +271,33 @@ mod native {
         }
     }
 
+    fn job_name(request: &[u8]) -> String {
+        format!("job-{}", blake3::hash(request))
+    }
+
     impl IndexChain {
         /// Lock an existing job without waiting. Supply the canonical request
         /// bytes without the attempt nonce. Only a missing job returns None.
+        /// Lock contention and sharing violations return `WouldBlock`.
         pub fn lock_job<'a>(
             &'a self,
             account: &'a Account,
             request: &[u8],
         ) -> io::Result<Option<LockedJob<'a>>> {
+            const ERROR_SHARING_VIOLATION: i32 = 32;
             if request.is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             let directory = self.index_directory();
             require_private_acl(directory, account)?;
-            let name = format!("job-{}", blake3::hash(request));
-            let Some(file) = child::open_job(directory, &name, account)? else {
-                return Ok(None);
+            let name = job_name(request);
+            let file = match child::open_job(directory, &name, account) {
+                Ok(Some(file)) => file,
+                Ok(None) => return Ok(None),
+                Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(error) => return Err(error),
             };
             file.try_lock()?;
             let guard = LockedJob {
@@ -296,6 +308,52 @@ mod native {
             };
             guard.recheck()?;
             Ok(Some(guard))
+        }
+
+        /// Lock the job for `request`, or create it with a fresh random ID,
+        /// and return the synced ID with the cursor after the request record.
+        /// A record for another request is `InvalidData`. A concurrent
+        /// holder or creator is `WouldBlock`. Neither replaces the job.
+        /// A failed install can leave a private stage in the index directory.
+        pub fn open_or_create_job<'a>(
+            &'a self,
+            account: &'a Account,
+            request: &[u8],
+        ) -> io::Result<(LockedJob<'a>, u128)> {
+            if let Some(mut job) = self.lock_job(account, request)? {
+                let id = job_format::read_id(&mut job.io()?, request)?;
+                job.sync_all()?;
+                return Ok((job, u128::from_be_bytes(id)));
+            }
+            let directory = self.index_directory();
+            let id = random_bytes()?;
+            let stage = StageFile::create(directory, u128::from_be_bytes(id), account)?;
+            stage.file().try_lock()?;
+            let verify = || {
+                require_private_acl(directory, account)?;
+                stage.recheck(account)
+            };
+            verify()?;
+            stage.file().write_all(&job_format::record(id, request))?;
+            verify()?;
+            stage.file().sync_all()?;
+            verify()?;
+            let name = job_name(request);
+            let file = stage.rename_noreplace(&name).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    io::ErrorKind::WouldBlock.into()
+                } else {
+                    error
+                }
+            })?;
+            let job = LockedJob {
+                chain: self,
+                account,
+                name,
+                file,
+            };
+            job.sync_all()?;
+            Ok((job, u128::from_be_bytes(id)))
         }
 
         /// Check every ancestor before looking for an existing index directory.
