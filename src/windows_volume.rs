@@ -145,13 +145,20 @@ mod native {
     }
 
     impl ParentLock {
-        /// Lock the existing private `lock` file without waiting.
+        /// Lock the existing private `lock` file without waiting. Under lock,
+        /// recheck its name, ID, ACL and link count and require an empty file.
         /// The caller must retain the trusted `.lucifer` directory and its
         /// ancestors while the guard is held.
         pub fn try_acquire(metadata: BorrowedHandle<'_>, account: &Account) -> io::Result<Self> {
-            let file = open_private_child(metadata, "lock", ChildKind::File, account)?;
+            const NAME: &str = "lock";
+            let file = open_private_child(metadata, NAME, ChildKind::File, account)?;
             file.try_lock()?;
-            Ok(Self { file })
+            let guard = Self { file };
+            recheck_final(metadata, NAME, &guard.file, account)?;
+            if guard.file.metadata()?.len() != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(guard)
         }
     }
 
