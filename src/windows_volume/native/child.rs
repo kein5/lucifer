@@ -28,6 +28,7 @@ const FILE_RENAME_INFORMATION: i32 = 10;
 const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
+const FILE_SHARE_DELETE: u32 = 0x4;
 const FILE_CREATE: u32 = 0x2;
 const FILE_CREATED: usize = 0x2;
 const FILE_OPEN: u32 = 0x1;
@@ -98,10 +99,10 @@ struct AttributeTagInfo {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct IdInfo {
     volume_serial: u64,
-    _file_id: [u8; 16],
+    file_id: [u8; 16],
 }
 
 #[repr(C)]
@@ -210,10 +211,25 @@ pub fn create_private_file(
     open(parent, name, Operation::CreatePrivateFile(account))
 }
 
+/// Check that `name` under `parent` is still the held private `file`.
+/// Validate `name` as [`open_child`] does, so reserved names fail as
+/// `InvalidInput`. Reopen it read-only while sharing the held handle's
+/// access, apply the exact listing, private ACL and single link checks, and
+/// return `InvalidData` unless its live volume and file ID match `file`.
+pub fn recheck_final(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    file: &File,
+    account: &Account,
+) -> io::Result<()> {
+    open(parent, name, Operation::RecheckFinal(file, account)).map(drop)
+}
+
 /// A private stage held open for reading, writing and rename in its original parent.
 #[derive(Debug)]
 pub struct StageFile<'a> {
     parent: BorrowedHandle<'a>,
+    name: String,
     file: File,
 }
 
@@ -223,11 +239,22 @@ impl<'a> StageFile<'a> {
         use crate::recovery::checkpoint::publication::PARTIAL_PREFIX;
         let name = format!("{PARTIAL_PREFIX}{nonce:032x}");
         let file = open(parent, &name, Operation::CreateStage(account))?;
-        Ok(Self { parent, file })
+        Ok(Self { parent, name, file })
     }
 
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Check that the generated name still holds this stage, as
+    /// [`recheck_final`] does for an external name.
+    pub fn recheck(&self, account: &Account) -> io::Result<()> {
+        open(
+            self.parent,
+            &self.name,
+            Operation::RecheckStage(&self.file, account),
+        )
+        .map(drop)
     }
 
     /// Rename within the held parent and return the original file for the final flush.
@@ -275,21 +302,28 @@ enum Operation<'a> {
     Existing(ChildKind, Option<&'a Account>),
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
+    RecheckStage(&'a File, &'a Account),
+    RecheckFinal(&'a File, &'a Account),
 }
 
 fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io::Result<File> {
     let stage = matches!(operation, Operation::CreateStage(_));
-    if !stage && !single_component(name) {
+    let generated = stage || matches!(operation, Operation::RecheckStage(..));
+    if !generated && !single_component(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     require_case_insensitive(parent)?;
-    let (kind, private, descriptor) = match operation {
-        Operation::Existing(kind, account) => (kind, account, None),
+    let (kind, private, descriptor, held) = match operation {
+        Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
             Some(account),
             Some(Descriptor::private(account)?),
+            None,
         ),
+        Operation::RecheckStage(file, account) | Operation::RecheckFinal(file, account) => {
+            (ChildKind::File, Some(account), None, Some(file))
+        }
     };
     let (disposition, expected, write_access) = match descriptor {
         Some(_) => (FILE_CREATE, FILE_CREATED, FILE_WRITE_DATA),
@@ -320,6 +354,11 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
             FILE_READ_DATA | DELETE,
             FILE_NON_DIRECTORY_FILE,
             FILE_SHARE_READ,
+        ),
+        ChildKind::File if held.is_some() => (
+            FILE_READ_DATA,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         ),
         ChildKind::File => (
             FILE_READ_DATA,
@@ -368,12 +407,12 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
     let tag: AttributeTagInfo = query(child.as_handle())?;
     let standard: StandardInfo = query(child.as_handle())?;
     let (device_type, characteristics) = device_information(&child)?;
-    let volume = query::<IdInfo>(child.as_handle())?.volume_serial;
+    let id: IdInfo = query(child.as_handle())?;
     if tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || standard.delete_pending != 0
         || (standard.directory != 0) != (kind == ChildKind::Directory)
         || !local_disk(device_type, characteristics)
-        || volume != query::<IdInfo>(parent)?.volume_serial
+        || id.volume_serial != query::<IdInfo>(parent)?.volume_serial
     {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -387,6 +426,11 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
         require_case_insensitive(child.as_handle())?;
     }
     require_listed(parent, &wide, &child)?;
+    if let Some(held) = held
+        && id != query(held.as_handle())?
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     Ok(child)
 }
 
@@ -459,7 +503,10 @@ fn query<T: HandleInfo>(file: BorrowedHandle<'_>) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::{ChildKind, open_child};
-    use crate::{windows_account::Account, windows_volume::StageFile};
+    use crate::{
+        windows_account::Account,
+        windows_volume::{StageFile, create_private_file, recheck_final},
+    };
     use std::{
         fs::{self, File, OpenOptions},
         io::{self, Read, Write},
@@ -564,6 +611,7 @@ mod tests {
             assert_eq!(fs::read(path).unwrap(), b"verified");
         };
         stage.file().write_all(b"verified").unwrap();
+        stage.recheck(&account).unwrap();
         check_sharing(&partial);
         let stage_id = super::file_index(stage.file()).unwrap();
         let leaf = "完成📁.bin";
@@ -571,6 +619,7 @@ mod tests {
         file.sync_all().unwrap();
         assert!(!partial.try_exists().unwrap());
         let destination = scratch.0.join(leaf);
+        recheck_final(parent.as_handle(), leaf, &file, &account).unwrap();
         check_sharing(&destination);
         assert_eq!(
             super::file_index(&File::open(destination).unwrap()).unwrap(),
@@ -594,8 +643,62 @@ mod tests {
     }
 
     #[test]
+    fn only_recheck_shares_delete_with_the_held_file() {
+        let scratch = Scratch::new("recheck");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        let file = stage.rename_noreplace("final").unwrap();
+        recheck_final(parent.as_handle(), "final", &file, &account).unwrap();
+        for kind in [ChildKind::File, ChildKind::Source] {
+            let error =
+                super::open_private_child(parent.as_handle(), "final", kind, &account).unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION),
+                "{kind:?}"
+            );
+        }
+        file.sync_all().unwrap();
+        drop(file);
+        super::open_private_child(parent.as_handle(), "final", ChildKind::File, &account).unwrap();
+    }
+
+    #[test]
+    fn recheck_final_refuses_another_file_under_the_name() {
+        let scratch = Scratch::new("recheck-other");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        drop(create_private_file(parent.as_handle(), "other", &account).unwrap());
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        let file = stage.rename_noreplace("final").unwrap();
+        for (name, kind) in [
+            ("other", io::ErrorKind::InvalidData),
+            ("FINAL", io::ErrorKind::Unsupported),
+            ("missing", io::ErrorKind::NotFound),
+        ] {
+            let error = recheck_final(parent.as_handle(), name, &file, &account).unwrap_err();
+            assert_eq!(error.kind(), kind, "{name}");
+        }
+        recheck_final(parent.as_handle(), "final", &file, &account).unwrap();
+    }
+
+    #[test]
+    fn recheck_final_refuses_invalid_and_reserved_names() {
+        let scratch = Scratch::new("recheck-names");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        for name in [r"dir\file.txt", ".lucifer", STAGE_NAME] {
+            let error =
+                recheck_final(parent.as_handle(), name, stage.file(), &account).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        stage.recheck(&account).unwrap();
+    }
+
+    #[test]
     fn only_one_creator_gets_a_private_file() {
-        use crate::windows_volume::create_private_file;
         use std::{sync::Barrier, thread};
 
         let scratch = Scratch::new("exclusive");
