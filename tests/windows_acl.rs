@@ -1,6 +1,10 @@
 #![cfg(windows)]
 
-use lucifer_xfer::{windows_account::Account, windows_acl::require_private_acl};
+use lucifer_xfer::{
+    windows_account::Account,
+    windows_acl::require_private_acl,
+    windows_volume::{ChildKind, open_child, open_private_child},
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
@@ -9,10 +13,16 @@ use std::{
     process::Command,
 };
 
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const PRIVATE: &str = "D:P(A;;FA;;;USER)";
+
 struct Fixture(PathBuf);
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = fs::remove_file(self.0.join("alias"));
+        }
         let file = fs::remove_file(self.0.join("policy"));
         let dir = fs::remove_dir(&self.0);
         if !std::thread::panicking() {
@@ -50,8 +60,6 @@ fn set_acl(path: &Path, dacl: &str) {
 
 #[test]
 fn private_acl_rechecks_the_open_file_and_directory_after_changes() {
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const PRIVATE: &str = "D:P(A;;FA;;;USER)";
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-acl-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -83,4 +91,43 @@ fn private_acl_rechecks_the_open_file_and_directory_after_changes() {
             "{changed}"
         );
     }
+}
+
+#[test]
+fn private_child_requires_an_owner_only_acl_and_a_single_file_link() {
+    let account = Account::current().unwrap();
+    let name = format!("lucifer-private-{}", std::process::id());
+    let parent = std::env::temp_dir();
+    let dir = parent.join(&name);
+    fs::create_dir(&dir).unwrap();
+    let fixture = Fixture(dir);
+    let path = fixture.0.join("policy");
+    File::create_new(&path).unwrap();
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent)
+        .unwrap();
+
+    let directory =
+        || open_private_child(parent.as_handle(), &name, ChildKind::Directory, &account);
+    set_acl(&fixture.0, "D:P(A;OICI;FA;;;USER)");
+    assert_eq!(directory().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    set_acl(&fixture.0, PRIVATE);
+    let dir = directory().unwrap();
+    let policy = || open_private_child(dir.as_handle(), "policy", ChildKind::File, &account);
+    set_acl(&path, "D:P(A;;FA;;;USER)(A;;FR;;;SY)");
+    open_child(dir.as_handle(), "policy", ChildKind::File).unwrap();
+    assert_eq!(policy().unwrap_err().kind(), ErrorKind::PermissionDenied);
+
+    set_acl(&path, PRIVATE);
+    policy().unwrap();
+    let alias = fixture.0.join("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    let ordinary = open_child(dir.as_handle(), "policy", ChildKind::File).map(drop);
+    let private = policy().map(drop);
+    fs::remove_file(alias).unwrap();
+    ordinary.unwrap();
+    assert_eq!(private.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    policy().unwrap();
 }

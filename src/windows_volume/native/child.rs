@@ -18,6 +18,9 @@ use std::{
     ptr::{null, null_mut},
 };
 
+use crate::{windows_account::Account, windows_acl::require_private_acl};
+
+const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_OPEN: u32 = 0x1;
 const FILE_OPENED: usize = 0x1;
@@ -66,7 +69,7 @@ trait HandleInfo: Default {
 #[derive(Default)]
 struct StandardInfo {
     _sizes: [i64; 2],
-    _links: u32,
+    links: u32,
     delete_pending: u8,
     directory: u8,
 }
@@ -160,6 +163,26 @@ unsafe extern "system" {
 /// 8.3 aliases fail as `Unsupported`. `parent` needs list access, and its
 /// enumeration restarts, so concurrent calls sharing it may fail.
 pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io::Result<File> {
+    open(parent, name, kind, None)
+}
+
+/// Like [`open_child`], but require the account's private ACL on the child
+/// and exactly one link for a file. The caller must check the parent separately.
+pub fn open_private_child(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    kind: ChildKind,
+    account: &Account,
+) -> io::Result<File> {
+    open(parent, name, kind, Some(account))
+}
+
+fn open(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    kind: ChildKind,
+    private: Option<&Account>,
+) -> io::Result<File> {
     if !single_component(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -193,6 +216,7 @@ pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io
         ChildKind::Source => (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE, FILE_SHARE_READ),
     };
     let mut handle: RawHandle = null_mut();
+    let security_access = if private.is_some() { READ_CONTROL } else { 0 };
     let mut status = IoStatusBlock {
         status: 0,
         information: 0,
@@ -202,7 +226,7 @@ pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io
     let code = unsafe {
         NtCreateFile(
             &mut handle,
-            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE | security_access,
             &attributes,
             &mut status,
             null(),
@@ -239,6 +263,12 @@ pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io
         || volume != query::<IdInfo>(parent)?.volume_serial
     {
         return Err(io::ErrorKind::Unsupported.into());
+    }
+    if let Some(account) = private {
+        require_private_acl(child.as_handle(), account)?;
+        if standard.directory == 0 && standard.links != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
     if kind == ChildKind::Directory {
         require_case_insensitive(child.as_handle())?;
