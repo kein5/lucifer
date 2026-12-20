@@ -410,6 +410,18 @@ pub(super) fn open_index_directory(parent: BorrowedHandle<'_>) -> io::Result<Opt
     try_open(parent, ".xfer", Operation::ProfileDirectory)
 }
 
+pub(super) fn try_open_private_file(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<Option<File>> {
+    try_open(
+        parent,
+        name,
+        Operation::Existing(ChildKind::File, Some(account)),
+    )
+}
+
 fn try_open(
     parent: BorrowedHandle<'_>,
     name: &str,
@@ -1004,6 +1016,29 @@ mod tests {
                 Some(ERROR_SHARING_VIOLATION)
             );
         }
+
+        let name = format!("principals-{}", blake3::hash(b"lab"));
+        let principals = |alias: &str| held.push_principals(&account, alias);
+        let error = || principals("lab").err().map(|error| error.kind());
+        assert!(principals("lab").unwrap().is_none());
+        let pair = [[1; 16], [2; 16]].concat();
+        create_private_file(held.index_directory(), &name, &account)
+            .unwrap()
+            .write_all(&pair)
+            .unwrap();
+        let ids = principals("lab").unwrap().unwrap();
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+        assert!(principals("Lab").unwrap().is_none());
+        let file = index.join(&name);
+        fs::write(&file, [1; 32]).unwrap();
+        assert_eq!(error(), Some(io::ErrorKind::InvalidData));
+        fs::write(&file, &pair).unwrap();
+        set_acl(&file, "(A;;FR;;;BU)");
+        assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        set_acl(&file, "");
+        set_acl(&index, "(A;;FR;;;BU)");
+        assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        set_acl(&index, "");
         drop(held);
         open_with(&index, DELETE).unwrap();
     }
