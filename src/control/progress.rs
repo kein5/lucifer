@@ -10,17 +10,30 @@ use std::{
 
 const PULL_RECORDS: &[u8; 6] = b"XFER\x01\x13";
 const PUSH_RECORDS: &[u8; 6] = b"XFER\x01\x15";
+const HASH_PUSH_RECORDS: &[u8; 6] = b"XFER\x01\x35";
 const LIMIT: usize = 4 * 1024 * 1024;
 
-pub fn start(
-    input: &mut impl Read,
-    output: &mut impl Write,
-    operation: Operation,
-) -> io::Result<()> {
-    let feature = if operation == Operation::Pull {
-        PULL_RECORDS
-    } else {
-        PUSH_RECORDS
+pub enum Transfer {
+    Pull,
+    Push,
+    HashPush,
+}
+
+impl Transfer {
+    pub fn push(expected: Option<Digest>) -> Self {
+        if expected.is_some() {
+            Self::HashPush
+        } else {
+            Self::Push
+        }
+    }
+}
+
+pub fn start(input: &mut impl Read, output: &mut impl Write, transfer: Transfer) -> io::Result<()> {
+    let feature = match transfer {
+        Transfer::Pull => PULL_RECORDS,
+        Transfer::Push => PUSH_RECORDS,
+        Transfer::HashPush => HASH_PUSH_RECORDS,
     };
     write_frame(output, feature)?;
     check_hello(&read_frame(input)?, feature)
@@ -79,6 +92,7 @@ pub fn serve_cli() -> Result<(), AgentError> {
     let inner = match hello.as_slice() {
         h if h == PULL_RECORDS => PULL_HELLO,
         h if h == PUSH_RECORDS => PUSH_HELLO,
+        h if h == HASH_PUSH_RECORDS => HASH_PUSH_HELLO,
         _ => return serve_hello(input, output, open_account_directory, &hello),
     };
     write_frame(&mut output, &hello)?;
@@ -87,7 +101,7 @@ pub fn serve_cli() -> Result<(), AgentError> {
     check_hello(&greeting, inner)?;
     write_frame(&mut records, inner)?;
     let body = read_frame(&mut input)?;
-    let request = CopyRequest::decode(&body).ok_or_else(|| invalid("malformed request"))?;
+    let request = CopyRequest::decode(&body, inner).ok_or_else(|| invalid("malformed request"))?;
     METER.set(Some(Meter {
         attempt: request.attempt,
         total: 0,
@@ -226,7 +240,7 @@ mod tests {
             write_frame(&mut reply, feature).unwrap();
             let mut sent = Vec::new();
             assert_eq!(
-                start(&mut reply.as_slice(), &mut sent, Operation::Push)
+                start(&mut reply.as_slice(), &mut sent, Transfer::Push)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Unsupported

@@ -520,6 +520,26 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
             .unwrap()
     };
     let hello = home.0.join("hello");
+    let wrong = format!("blake3:{}", "0".repeat(64));
+    let rejected = xfer()
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .args(["push", "--hash", &wrong, "source", "configured:file"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(5));
+    assert!(!hello.exists());
+    let hash = format!("blake3:{}", blake3::hash(b"file"));
+    let failed = xfer()
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("OLD_AGENT", "1")
+        .args(["push", "--hash", &hash, "source", "configured:file"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(8));
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x35");
+    fs::remove_file(&hello).unwrap();
     let failed = run(push);
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
@@ -628,4 +648,31 @@ fn reject_unsafe_local_paths_before_attempting_a_copy() {
         check(&["push", path, "lab:out"], 2);
         check(&["pull", "lab:out", path], 2);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hash_requires_a_lowercase_blake3_digest_before_the_operands() {
+    for value in [
+        format!("blake3:{}", "a".repeat(63)),
+        format!("blake3:{}", "a".repeat(65)),
+        format!("blake3:{}", "A".repeat(64)),
+        format!("blake3:{}", "g".repeat(64)),
+        format!("sha256:{}", "a".repeat(64)),
+    ] {
+        check(&["pull", "--hash", &value, "lab:file", "out"], 2);
+    }
+    let hash = format!("blake3:{}", "a".repeat(64));
+    check(&["pull", "--hash", &hash, "lab:file", "out"], 8);
+    check(&["push", "--hash", &hash, "file", "lab:out", "extra"], 2);
+    check(
+        &[
+            "push",
+            "--hash",
+            &hash,
+            "file",
+            &format!("lab:{}", "a".repeat(lucifer_xfer::control::MAX_NAME - 31)),
+        ],
+        2,
+    );
 }

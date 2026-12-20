@@ -1,6 +1,6 @@
 //! Initiator-side deadlines. Nonblocking pipes keep a large write from
 //! blocking past poll readiness. Local disk work is outside the I/O wait.
-use super::{Attempt, Operation, control};
+use super::{Attempt, control};
 use std::{
     cell::Cell,
     io::{self, Read, Write},
@@ -136,7 +136,7 @@ impl Read for Input {
 
 pub fn open(
     alias: &str,
-    request: Option<(Operation, Attempt)>,
+    request: Option<(control::progress::Transfer, Attempt)>,
 ) -> io::Result<(Child, Input, Output)> {
     let clock = Rc::new(Cell::new((Stage::Greeting, Instant::now())));
     begin(&clock, Stage::Greeting);
@@ -144,8 +144,8 @@ pub fn open(
     let result = (|| {
         let mut pipe = Pipe::new(child.stdout.take().unwrap(), &clock)?;
         let mut output = Output(Pipe::new(child.stdin.take().unwrap(), &clock)?);
-        let decoder = if let Some((operation, attempt)) = request {
-            control::progress::start(&mut pipe, &mut output, operation)?;
+        let decoder = if let Some((transfer, attempt)) = request {
+            control::progress::start(&mut pipe, &mut output, transfer)?;
             begin(&clock, Stage::Response);
             Some(control::progress::Decoder::new(attempt))
         } else {

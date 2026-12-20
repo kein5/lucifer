@@ -616,7 +616,7 @@ pub struct AuthenticatedPush<'a> {
 
 impl<'r> AuthenticatedPush<'r> {
     /// Supply fresh SSH streams, a new attempt and the planned local source.
-    /// Negotiates push (0x05) and sends request 1 before SRCE and PRNT.
+    /// Negotiates push (0x05, or 0x25 with an expectation) and sends request 1 before SRCE and PRNT.
     /// Manifest 2, start 3 and completion 4 follow on the same streams.
     /// Query a started job instead.
     pub fn send_over_stdio(
@@ -642,8 +642,15 @@ impl<'r> AuthenticatedPush<'r> {
             initiator: self.initiator,
             agent: self.agent,
         };
-        let push = initiate_push(input, output, attempt, Operation::Push, self.remote)
-            .and_then(|()| push_binding::initiate(attempt, principals, self.source, input, output));
+        let push = initiate_push(
+            input,
+            output,
+            attempt,
+            Operation::Push,
+            self.remote,
+            self.expected,
+        )
+        .and_then(|()| push_binding::initiate(attempt, principals, self.source, input, output));
         let push = match push {
             Ok(push) => push,
             Err(error) => {
@@ -716,7 +723,7 @@ impl StartedPush<'_> {
     pub fn attempt(&self) -> Attempt {
         self.attempt
     }
-    /// Supply fresh SSH streams. Request 1 negotiates push (0x05) with a result
+    /// Supply fresh SSH streams. Request 1 negotiates push with a result
     /// query, then SRCE repeats the saved source and PRNT must return the saved
     /// parent. Manifest 2 resends the saved manifest and result 3 answers.
     /// Only [`QueryResult::Receipt`] confirms publication. Any error leaves it unknown.
@@ -772,6 +779,7 @@ impl StartedPush<'_> {
             self.attempt,
             Operation::QueryPush,
             self.remote,
+            binding.expected,
         )?;
         let parent = push_binding::exchange(self.attempt, principals, self.source, input, output)?;
         if parent.as_slice() != binding.parent {

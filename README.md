@@ -118,7 +118,8 @@ return `4`.
 A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
 
 Configured CLI transfers first require an exact progress feature echo
-(`0x13` for pull or `0x15` for push and queries). Upgrade both ends if an
+(`0x13` for pull, `0x15` for ordinary push and queries, or `0x35` for push
+and queries with `--hash`). Upgrade both ends if an
 older agent refuses this exchange. The agent wraps its subsequent output
 in length-prefixed records, including work counts bound to the job, nonce
 and request number. The following feature bytes describe the inner exchange.
@@ -169,6 +170,12 @@ the job ID before transfer and the verified file digest after confirmation.
 If SSH fails after confirmation, the CLI reports completion and returns
 `4`. A lost confirmation leaves the outcome unknown.
 
+With `--hash`, push and its result query require the agent to echo inner
+feature `0x25` before the CLI sends the request. The request includes the
+32-byte expected digest between the operation and the remote name.
+An older agent causes exit code `8` before transfer. Pull checks the expectation
+locally and keeps the same request format.
+
 For a new push, the initiator appends a 32-byte BLAKE3 digest to the
 32-byte source ID in `SRCE`. Both peers use derive-key context
 `lucifer xfer push principals v1`. The input starts with the job ID and
@@ -179,13 +186,15 @@ or an older, shorter `SRCE` stops the push before the manifest. SSH and
 the account policy still determine access.
 
 If the index contains a start record, `push` sends a result query over SSH
-without opening the source. Without a configured pair, the agent refuses the
-query. The CLI reports an unknown outcome and exits with code `4`, even if
-SSH fails.
+without opening the source. Without a configured pair, the CLI stops a
+query with `--hash` locally. The agent refuses an ordinary query without
+a pair. In either case the CLI reports an unknown outcome and exits with
+code `4`.
 
 For a configured alias, the CLI first checks the saved plan against the
 pair, the source path and the remote name. A mismatch stops the query before
-SSH. The CLI requests `0x05` with operation `3` and a fresh attempt nonce.
+SSH. The CLI requests operation `3` with a fresh attempt nonce. It uses
+`0x05` for ordinary queries and `0x25` for queries with an expected digest.
 It repeats `SRCE` with the saved source ID, and the agent checks the same
 access and principal digest. `PRNT` must return the saved parent. The CLI
 then resends the saved manifest. Under the destination lock, the agent
@@ -197,7 +206,8 @@ request stream here ends the query without transferring data.
 After `DONE`, the CLI prints the original job ID and digest and exits with
 code `0`. If SSH then fails, it still reports completion and returns `4`.
 An expired receipt, a changed final file or a failed query leaves the
-outcome unknown with code `4`.
+outcome unknown with code `4`. If the agent rejects the progress feature
+for a query with `--hash`, the outcome stays unknown with code `8`.
 
 After `STAG` 3, the CLI sends `STRT` 4 on the same stream. The agent locks
 the destination again, checks the journal and requires the final name to
@@ -250,6 +260,13 @@ locally. SSH starts the remote agent for the lifetime of the job.
 xfer push ./model.gguf lab:incoming/model.gguf
 xfer pull lab:exports/image.raw ./image.raw
 ```
+
+In a Linux build from this branch, add `--hash blake3:HEX` immediately after
+`push` or `pull` to check a digest from an independent source. Replace `HEX`
+with exactly 64 lowercase hexadecimal digits. The 0.1.0 release lacks this
+option. A mismatched file digest stops the transfer before publication
+with code `5`. Once a plan is saved, adding, changing, or omitting its
+expected digest stops the retry before SSH with code `6`.
 
 Rerun the same command to check the previous outcome or resume a staged
 transfer. Keep the source, saved records and IDs intact. Exit code `4` alone

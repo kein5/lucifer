@@ -1,8 +1,9 @@
 use lucifer_xfer::valid_name;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
-    control::{self, Operation},
+    control::{self, Operation, progress::Transfer},
     initiator::{PendingJob, open_index_directory, valid_local_path},
+    manifest::Digest,
     recovery::{
         checkpoint::{
             batch::Attempt,
@@ -22,7 +23,22 @@ use {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    match (args.next(), args.next(), args.next(), args.next()) {
+    let command = args.next();
+    let first = args.next();
+    #[cfg(target_os = "linux")]
+    let (first, expected) = if matches!(
+        command.as_deref().and_then(OsStr::to_str),
+        Some("push" | "pull")
+    ) && first.as_deref() == Some(OsStr::new("--hash"))
+    {
+        let Some(digest) = args.next().as_deref().and_then(parse_hash) else {
+            return usage();
+        };
+        (args.next(), Some(digest))
+    } else {
+        (first, None)
+    };
+    match (command, first, args.next(), args.next()) {
         #[cfg(target_os = "linux")]
         (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
             return match control::progress::serve_cli() {
@@ -54,7 +70,11 @@ fn main() -> ExitCode {
                     } else {
                         (Direction::Pull, &destination)
                     };
-                    if !valid_local_path(direction, path.as_ref()) {
+                    if !valid_local_path(direction, path.as_ref())
+                        || (direction == Direction::Push
+                            && expected.is_some()
+                            && name.len() > control::MAX_HASH_NAME)
+                    {
                         return usage();
                     }
                     let pending = match open_copy(direction, path.as_ref(), alias, name) {
@@ -64,14 +84,26 @@ fn main() -> ExitCode {
                         }
                         Err(_) => return unknown(9, "cannot open the pending copy index"),
                     };
+                    match pending.plan() {
+                        Ok(Some(plan)) if plan.binding.expected != expected => {
+                            let message = "--hash conflicts with saved plan";
+                            return if pending.has_started() {
+                                unknown(6, message)
+                            } else {
+                                diagnostic(6, message)
+                            };
+                        }
+                        Err(_) => return unknown(9, "cannot read saved plan"),
+                        _ => {}
+                    }
                     let operation = match (direction, pending.has_started()) {
                         (Direction::Push, false) => Operation::Push,
                         (Direction::Pull, false) => Operation::Pull,
                         (Direction::Push, true) => {
-                            return recover_push(alias, name, path.as_ref(), &pending);
+                            return recover_push(alias, name, path.as_ref(), &pending, expected);
                         }
                         (Direction::Pull, true) => {
-                            return recover_pull(alias, name, path.as_ref(), &pending);
+                            return recover_pull(alias, name, path.as_ref(), &pending, expected);
                         }
                     };
                     let Ok(attempt) = pending.new_attempt() else {
@@ -83,7 +115,15 @@ fn main() -> ExitCode {
                                 Direction::Push => push,
                                 Direction::Pull => pull,
                             };
-                            return copy(alias, name, path.as_ref(), pending, attempt, pair);
+                            return copy(
+                                alias,
+                                name,
+                                path.as_ref(),
+                                pending,
+                                attempt,
+                                pair,
+                                expected,
+                            );
                         }
                         Ok(None) => {}
                         Err(_) => {
@@ -171,10 +211,22 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn parse_hash(value: &OsStr) -> Option<Digest> {
+    let hex = value.to_str()?.strip_prefix("blake3:")?;
+    if hex.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    blake3::Hash::from_hex(hex).ok().map(Into::into)
+}
+
 fn usage() -> ExitCode {
     diagnostic(
         2,
+        #[cfg(not(target_os = "linux"))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
+        #[cfg(target_os = "linux")]
+        "usage: xfer push [--hash blake3:HEX] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
 }
 
@@ -248,6 +300,9 @@ fn source_failure(source: lucifer_xfer::sender::linux::Error, operation: &str) -
         Error::Unsupported => diagnostic(8, &format!("unsupported {operation} source")),
         Error::Io(_) | Error::Plan(plan::Error::Io(_)) | Error::Send(sender::Error::Io(_)) => {
             diagnostic(9, &format!("cannot read {operation} source"))
+        }
+        Error::Plan(plan::Error::ExpectationMismatch) => {
+            diagnostic(5, &format!("{operation} source does not match --hash"))
         }
         Error::Plan(_) => diagnostic(5, &format!("invalid {operation} manifest")),
         Error::Send(_) => diagnostic(4, &format!("{operation} exchange failed")),
@@ -395,19 +450,20 @@ fn push(
     pending: PendingJob,
     attempt: Attempt,
     pair: lucifer_xfer::agent::PushPrincipals,
+    expected: Option<Digest>,
 ) -> ExitCode {
     use lucifer_xfer::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
 
     let Ok(absolute) = std::path::absolute(path) else {
         return diagnostic(9, "cannot resolve push source");
     };
-    let source = match RootedSource::plan_local(path, None) {
+    let source = match RootedSource::plan_local(path, expected.as_ref()) {
         Ok(source) => source,
         Err(error) => return source_failure(error, "push"),
     };
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
     let (child, mut input, mut output) =
-        match session::open(alias, Some((Operation::Push, attempt))) {
+        match session::open(alias, Some((Transfer::push(expected), attempt))) {
             Ok(streams) => streams,
             Err(e) => return preparation_failure(e.kind(), true, "push"),
         };
@@ -417,7 +473,7 @@ fn push(
         agent: &pair.agent,
         source: absolute.as_os_str().as_encoded_bytes(),
         remote: name,
-        expected: None,
+        expected,
     }
     .send_over_stdio(pending, attempt, source, &mut input, &mut output);
     drop(output);
@@ -484,7 +540,13 @@ fn push_result(
 }
 
 #[cfg(target_os = "linux")]
-fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
+fn recover_push(
+    alias: &str,
+    name: &str,
+    path: &std::path::Path,
+    pending: &PendingJob,
+    expected: Option<Digest>,
+) -> ExitCode {
     use lucifer_xfer::{
         initiator::AuthenticatedPush,
         sender::linux::rooted::{RootedSource, StdioError},
@@ -492,6 +554,9 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
 
     let pair = match pending.push_principals(alias) {
         Ok(Some(pair)) => pair,
+        Ok(None) if expected.is_some() => {
+            return unknown(4, "cannot query hashed push without setup");
+        }
         Ok(None) => {
             let query = pending
                 .new_attempt()
@@ -511,14 +576,17 @@ fn recover_push(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
         agent: &pair.agent,
         source: absolute.as_os_str().as_encoded_bytes(),
         remote: name,
-        expected: None,
+        expected,
     };
     let Ok(query) = request.started(pending) else {
         return unknown(4, "push result query failed");
     };
     let (mut child, mut input, mut output) =
-        match session::open(alias, Some((Operation::QueryPush, query.attempt()))) {
+        match session::open(alias, Some((Transfer::push(expected), query.attempt()))) {
             Ok(streams) => streams,
+            Err(error) if expected.is_some() && error.kind() == std::io::ErrorKind::Unsupported => {
+                return unknown(8, "unsupported SSH agent protocol");
+            }
             Err(_) => return unknown(4, "push completion unconfirmed"),
         };
 
@@ -547,7 +615,7 @@ fn open_pull(
 ) -> Result<(Child, Input, Output), ExitCode> {
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
     let (child, mut input, mut output) =
-        session::open(alias, Some((Operation::Pull, attempt))).map_err(failure)?;
+        session::open(alias, Some((Transfer::Pull, attempt))).map_err(failure)?;
 
     if let Err(error) = control::initiate_pull(&mut input, &mut output, attempt, name) {
         drop(output);
@@ -565,6 +633,7 @@ fn pull(
     pending: PendingJob,
     attempt: Attempt,
     pair: lucifer_xfer::agent::PushPrincipals,
+    expected: Option<Digest>,
 ) -> ExitCode {
     use lucifer_xfer::{
         initiator::{AuthenticatedPull, PullError},
@@ -583,7 +652,7 @@ fn pull(
         initiator: &pair.initiator,
         agent: &pair.agent,
         source: name.as_bytes(),
-        expected: None,
+        expected,
     }
     .receive_over_stdio(pending, attempt, destination, &mut input, &mut output);
     drop(output);
@@ -599,6 +668,9 @@ fn pull(
         Err(PullError::Manifest(error)) => {
             return match error.error() {
                 ReadError::Io(_) => diagnostic(4, "pull exchange failed"),
+                ReadError::Manifest(lucifer_xfer::manifest::Error::ExpectationMismatch) => {
+                    diagnostic(5, "pull source does not match --hash")
+                }
                 _ => diagnostic(5, "invalid pull manifest"),
             };
         }
@@ -607,7 +679,13 @@ fn pull(
 }
 
 #[cfg(target_os = "linux")]
-fn recover_pull(alias: &str, name: &str, path: &std::path::Path, pending: &PendingJob) -> ExitCode {
+fn recover_pull(
+    alias: &str,
+    name: &str,
+    path: &std::path::Path,
+    pending: &PendingJob,
+    expected: Option<Digest>,
+) -> ExitCode {
     use lucifer_xfer::{
         initiator::{AuthenticatedPull, ResumePullError, StartedPull},
         manifest::wire::ReadError,
@@ -624,7 +702,7 @@ fn recover_pull(alias: &str, name: &str, path: &std::path::Path, pending: &Pendi
         initiator: &pair.initiator,
         agent: &pair.agent,
         source: name.as_bytes(),
-        expected: None,
+        expected,
     };
     let resume = match request.recover_started(pending, destination) {
         Ok(StartedPull::Completed(_)) => return complete(pending, None),
