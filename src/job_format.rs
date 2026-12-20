@@ -69,11 +69,42 @@ pub enum JobState {
     Started(Vec<u8>),
 }
 
+/// How a retry continues before connecting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// No receiver may have acted. Send a new transfer request.
+    Transfer,
+    /// The receiver may have acted. Query the saved job before any resend.
+    Query,
+}
+
 pub fn start_record(plan: &[u8]) -> [u8; blake3::OUT_LEN] {
     blake3::derive_key("lucifer xfer pending job start v1", plan)
 }
 
 impl JobState {
+    /// Compare the saved binding with the authenticated request before using the plan.
+    pub fn plan(&self) -> io::Result<Option<header::Header<'_>>> {
+        match self {
+            Self::Requested => Ok(None),
+            Self::Planned(plan) | Self::Started(plan) => header::decode(plan).map(Some),
+        }
+    }
+
+    /// Return `AlreadyExists` before connecting if the saved hash differs in presence or value.
+    pub fn retry(&self, expected: Option<crate::manifest::Digest>) -> io::Result<Retry> {
+        if self
+            .plan()?
+            .is_some_and(|plan| plan.binding.expected != expected)
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(match self {
+            Self::Requested | Self::Planned(_) => Retry::Transfer,
+            Self::Started(_) => Retry::Query,
+        })
+    }
+
     pub fn read(index: &mut impl Read, job: u128) -> io::Result<Self> {
         let mut bytes = Vec::new();
         index
