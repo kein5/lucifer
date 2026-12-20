@@ -26,17 +26,21 @@ fn main() -> ExitCode {
     let command = args.next();
     let first = args.next();
     #[cfg(target_os = "linux")]
-    let (first, expected) = if matches!(
-        command.as_deref().and_then(OsStr::to_str),
-        Some("push" | "pull")
-    ) && first.as_deref() == Some(OsStr::new("--hash"))
-    {
-        let Some(digest) = args.next().as_deref().and_then(parse_hash) else {
-            return usage();
-        };
-        (args.next(), Some(digest))
-    } else {
-        (first, None)
+    let (first, mode) = {
+        let copy = matches!(
+            command.as_deref().and_then(OsStr::to_str),
+            Some("push" | "pull")
+        );
+        if copy && first.as_deref() == Some(OsStr::new("--hash")) {
+            let Some(digest) = args.next().as_deref().and_then(parse_hash) else {
+                return usage();
+            };
+            (args.next(), Mode::Copy(Some(digest)))
+        } else if copy && first.as_deref() == Some(OsStr::new("--dry-run")) {
+            (args.next(), Mode::Inspect)
+        } else {
+            (first, Mode::Copy(None))
+        }
     };
     match (command, first, args.next(), args.next()) {
         #[cfg(target_os = "linux")]
@@ -70,13 +74,19 @@ fn main() -> ExitCode {
                     } else {
                         (Direction::Pull, &destination)
                     };
-                    if !valid_local_path(direction, path.as_ref())
-                        || (direction == Direction::Push
-                            && expected.is_some()
-                            && name.len() > control::MAX_HASH_NAME)
-                    {
+                    let limit = match (direction, mode) {
+                        (Direction::Push, Mode::Copy(Some(_))) => control::MAX_HASH_NAME,
+                        (Direction::Push, Mode::Inspect) => control::inspect::MAX_PUSH_NAME,
+                        (Direction::Pull, Mode::Inspect) => control::inspect::MAX_PULL_NAME,
+                        _ => control::MAX_NAME,
+                    };
+                    if !valid_local_path(direction, path.as_ref()) || name.len() > limit {
                         return usage();
                     }
+                    let expected = match mode {
+                        Mode::Copy(expected) => expected,
+                        Mode::Inspect => return inspect(direction, path.as_ref(), alias, name),
+                    };
                     let pending = match open_copy(direction, path.as_ref(), alias, name) {
                         Ok(job) => job,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -158,6 +168,13 @@ fn main() -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum Mode {
+    Copy(Option<Digest>),
+    Inspect,
+}
+
+#[cfg(target_os = "linux")]
 fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     use lucifer_xfer::agent::{Access, setup};
     fn confirm() -> std::io::Result<()> {
@@ -226,7 +243,7 @@ fn usage() -> ExitCode {
         #[cfg(not(target_os = "linux"))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(target_os = "linux")]
-        "usage: xfer push [--hash blake3:HEX] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
+        "usage: xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
 }
 
@@ -260,10 +277,6 @@ fn valid_alias(alias: &str) -> bool {
 
 fn remote(value: &OsStr) -> Option<(&str, &str)> {
     let (alias, name) = value.to_str()?.split_once(':')?;
-    #[cfg(target_os = "linux")]
-    if name.len() > control::MAX_NAME {
-        return None;
-    }
     (!drive_path(value.as_encoded_bytes()) && valid_alias(alias) && valid_name(name))
         .then_some((alias, name))
 }
@@ -407,6 +420,104 @@ fn open_copy(
     let home = env::var_os("HOME").ok_or(std::io::ErrorKind::NotFound)?;
     let directory = open_index_directory(home.as_ref())?;
     PendingJob::open_copy(&directory, direction, local, alias, name)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect(direction: Direction, path: &std::path::Path, alias: &str, name: &str) -> ExitCode {
+    use control::inspect::{self, Remote};
+    use lucifer_xfer::{
+        initiator::imported_principals,
+        recovery::checkpoint::publication::linux::RootedDestination,
+        sender::linux::rooted::RootedSource,
+    };
+
+    let operation = match direction {
+        Direction::Push => "push",
+        Direction::Pull => "pull",
+    };
+    let principals = env::var_os("HOME")
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        .and_then(|home| imported_principals(home.as_ref(), alias));
+    let pair = match principals {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return diagnostic(
+                8,
+                &format!("no setup for {alias}; run xfer setup --import {alias} first"),
+            );
+        }
+        Err(_) => {
+            return diagnostic(
+                9,
+                &format!("cannot read {operation} principals; check the imported setup"),
+            );
+        }
+    };
+    let remote = match direction {
+        Direction::Push => match RootedSource::inspect_local(path) {
+            Ok(layout) => Remote::Push(layout),
+            Err(error) => return source_failure(error, operation),
+        },
+        Direction::Pull => {
+            match RootedDestination::open_local(path).and_then(|target| target.require_absent()) {
+                Ok(()) => Remote::Pull,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return diagnostic(6, "pull destination conflict");
+                }
+                Err(_) => return diagnostic(9, "cannot open pull destination"),
+            }
+        }
+    };
+    let (child, mut input, mut output) = match session::open(alias, None) {
+        Ok(streams) => streams,
+        Err(error) => return failure(error),
+    };
+    let result = inspect::request(&mut input, &mut output, &pair, remote, name);
+    drop(output);
+    let status = finish(child, input, result.is_ok());
+    let layout = match result {
+        Ok(_) if status.is_err() => return diagnostic(4, "SSH shutdown failed after dry-run"),
+        Ok(Ok(layout)) => layout,
+        Ok(Err(refusal)) => return inspect_refusal(refusal, direction, alias),
+        Err(error) => return failure(error),
+    };
+    let _ = writeln!(
+        std::io::stderr(),
+        "xfer: dry-run: size={} access=allowed collision=none reuse=unknown",
+        layout.size()
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_refusal(
+    refusal: control::inspect::Refusal,
+    direction: Direction,
+    alias: &str,
+) -> ExitCode {
+    use control::inspect::Refusal;
+    match (refusal, direction) {
+        (Refusal::Denied, Direction::Push) => diagnostic(3, "push denied"),
+        (Refusal::Denied, Direction::Pull) => diagnostic(3, "pull denied"),
+        (Refusal::Principals, _) => diagnostic(
+            3,
+            &format!("{alias} rejected the imported setup; check the SSH account and saved IDs"),
+        ),
+        (Refusal::Collision, _) => diagnostic(6, "push destination conflict"),
+        (Refusal::Missing, Direction::Push) => diagnostic(
+            9,
+            "remote destination parent missing: create it first with mode 0700",
+        ),
+        (Refusal::Missing, Direction::Pull) => diagnostic(9, "pull source missing"),
+        (Refusal::Io, Direction::Push) => diagnostic(9, "cannot inspect push destination"),
+        (Refusal::Io, Direction::Pull) => diagnostic(9, "cannot read pull source"),
+        (Refusal::Setup, _) => diagnostic(
+            9,
+            "remote setup unreadable: ask the account owner to run xfer setup --check",
+        ),
+        (Refusal::SourceChanged, _) => diagnostic(10, "pull source changed"),
+        (Refusal::UnsupportedSource, _) => diagnostic(8, "unsupported pull source"),
+    }
 }
 
 #[cfg(target_os = "linux")]

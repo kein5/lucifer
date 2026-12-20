@@ -59,7 +59,9 @@ impl<'a> RootedDestination<'a> {
         self.final_name
     }
 
-    pub(crate) fn require_absent(&self) -> io::Result<()> {
+    /// Refuse an existing final name without creating or reserving anything.
+    /// Publication checks again because the name can appear later.
+    pub fn require_absent(&self) -> io::Result<()> {
         super::require_absent(&self.parent, &destination_name(self.final_name)?)
     }
 

@@ -43,16 +43,28 @@ impl RootedSource<'static> {
     /// Resolve a local push from the working directory or filesystem root.
     /// The source must stay on the same mount as that directory.
     pub fn plan_local(path: &Path, expected: Option<&Digest>) -> Result<Self, Error> {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let (anchor, name) = crate::linux::local_path(path).ok_or(Error::Unsupported)?;
-        let root = File::options()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(anchor)
-            .map_err(Error::Io)?;
+        let (root, name) = local_root(path)?;
         Self::resolve(Anchor::Owned(root), name, expected)
     }
+
+    /// Check a local push source like [`Self::plan_local`] without reading it.
+    /// Plan the source again when starting the transfer.
+    pub fn inspect_local(path: &Path) -> Result<Layout, Error> {
+        let (root, name) = local_root(path)?;
+        Self::layout(&root, name)
+    }
+}
+
+fn local_root(path: &Path) -> Result<(File, &[u8]), Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let (anchor, name) = crate::linux::local_path(path).ok_or(Error::Unsupported)?;
+    let root = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(anchor)
+        .map_err(Error::Io)?;
+    Ok((root, name))
 }
 
 impl<'a> RootedSource<'a> {
@@ -70,7 +82,11 @@ impl<'a> RootedSource<'a> {
     }
 
     pub(crate) fn inspect(root: &File, name: &str) -> Result<Layout, Error> {
-        let (_, _, meta) = Self::open(root, Self::remote_name(OsStr::new(name))?)?;
+        Self::layout(root, Self::remote_name(OsStr::new(name))?)
+    }
+
+    fn layout(root: &File, name: &[u8]) -> Result<Layout, Error> {
+        let (_, _, meta) = Self::open(root, name)?;
         Layout::new(meta.len()).ok_or(Error::Unsupported)
     }
 
