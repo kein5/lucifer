@@ -23,6 +23,8 @@ use crate::{
     windows_acl::{Descriptor, require_private_acl},
 };
 
+const DELETE: u32 = 0x0001_0000;
+const FILE_RENAME_INFORMATION: i32 = 10;
 const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
@@ -48,6 +50,14 @@ pub enum ChildKind {
     File,
     /// A transfer source opened with read sharing only.
     Source,
+}
+
+#[repr(C)]
+struct RenameInformation {
+    replace_if_exists: u32,
+    root_directory: RawHandle,
+    name_bytes: u32,
+    name: [u16; 255],
 }
 
 #[repr(C)]
@@ -133,6 +143,13 @@ impl HandleInfo for CaseSensitiveInfo {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtSetInformationFile(
+        handle: RawHandle,
+        status: *mut IoStatusBlock,
+        information: *const RenameInformation,
+        len: u32,
+        class: i32,
+    ) -> i32;
     fn NtCreateFile(
         handle: *mut RawHandle,
         access: u32,
@@ -193,19 +210,82 @@ pub fn create_private_file(
     open(parent, name, Operation::CreatePrivateFile(account))
 }
 
+/// A private stage held open for reading, writing and rename in its original parent.
+#[derive(Debug)]
+pub struct StageFile<'a> {
+    parent: BorrowedHandle<'a>,
+    file: File,
+}
+
+impl<'a> StageFile<'a> {
+    /// Create a new stage under a trusted parent. A failed check can leave an empty stage.
+    pub fn create(parent: BorrowedHandle<'a>, nonce: u128, account: &Account) -> io::Result<Self> {
+        use crate::recovery::checkpoint::publication::PARTIAL_PREFIX;
+        let name = format!("{PARTIAL_PREFIX}{nonce:032x}");
+        let file = open(parent, &name, Operation::CreateStage(account))?;
+        Ok(Self { parent, file })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Rename within the held parent and return the original file for the final flush.
+    /// The caller must verify the stage and persist intent under the parent lock first.
+    pub fn rename_noreplace(self, name: &str) -> io::Result<File> {
+        if !single_component(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        require_case_insensitive(self.parent)?;
+        let mut info = RenameInformation {
+            replace_if_exists: 0,
+            root_directory: self.parent.as_raw_handle(),
+            name_bytes: 0,
+            name: [0; 255],
+        };
+        for (index, unit) in name.encode_utf16().enumerate() {
+            info.name[index] = unit;
+            info.name_bytes += 2;
+        }
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: Both handles and the counted FILE_RENAME_INFORMATION remain
+        // live through the synchronous call. The status block is writable.
+        let code = unsafe {
+            NtSetInformationFile(
+                self.file.as_raw_handle(),
+                &mut status,
+                &info,
+                size_of::<RenameInformation>() as u32,
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        if code != 0 {
+            // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+            let error = unsafe { RtlNtStatusToDosError(code) };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        Ok(self.file)
+    }
+}
+
 enum Operation<'a> {
     Existing(ChildKind, Option<&'a Account>),
     CreatePrivateFile(&'a Account),
+    CreateStage(&'a Account),
 }
 
 fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io::Result<File> {
-    if !single_component(name) {
+    let stage = matches!(operation, Operation::CreateStage(_));
+    if !stage && !single_component(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     require_case_insensitive(parent)?;
     let (kind, private, descriptor) = match operation {
         Operation::Existing(kind, account) => (kind, account, None),
-        Operation::CreatePrivateFile(account) => (
+        Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
             Some(account),
             Some(Descriptor::private(account)?),
@@ -235,6 +315,11 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
             FILE_LIST_DIRECTORY | FILE_TRAVERSE,
             FILE_DIRECTORY_FILE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ),
+        ChildKind::File if stage => (
+            FILE_READ_DATA | DELETE,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_SHARE_READ,
         ),
         ChildKind::File => (
             FILE_READ_DATA,
@@ -374,6 +459,7 @@ fn query<T: HandleInfo>(file: BorrowedHandle<'_>) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::{ChildKind, open_child};
+    use crate::{windows_account::Account, windows_volume::StageFile};
     use std::{
         fs::{self, File, OpenOptions},
         io::{self, Read, Write},
@@ -386,6 +472,7 @@ mod tests {
         process::Command,
     };
 
+    const STAGE_NAME: &str = ".lucifer-partial-000000000000000000000000000000ab";
     const DIRECTORY_ACCESS: u32 = 0x0001 | 0x0020 | 0x0080 | 0x0010_0000;
     const DELETE: u32 = 0x0001_0000;
     const FILE_WRITE_DATA: u32 = 0x0002;
@@ -443,8 +530,72 @@ mod tests {
     }
 
     #[test]
+    fn stage_rename_preserves_both_files_on_collision() {
+        let scratch = Scratch::new("collision");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        stage.file().write_all(b"verified").unwrap();
+        let destination = scratch.0.join("final");
+        fs::write(&destination, b"existing").unwrap();
+        let destination_id = || super::file_index(&File::open(&destination).unwrap()).unwrap();
+        let original = destination_id();
+        let error = stage.rename_noreplace("final").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(destination_id(), original);
+        assert_eq!(fs::read(destination).unwrap(), b"existing");
+        assert_eq!(fs::read(scratch.0.join(STAGE_NAME)).unwrap(), b"verified");
+    }
+
+    #[test]
+    fn stage_keeps_exclusive_write_and_delete_access_across_rename() {
+        use std::io::Seek;
+
+        let scratch = Scratch::new("stage");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        let partial = scratch.0.join(STAGE_NAME);
+        let check_sharing = |path: &Path| {
+            for access in [FILE_WRITE_DATA, DELETE] {
+                let error = open_with(path, access).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+            }
+            assert_eq!(fs::read(path).unwrap(), b"verified");
+        };
+        stage.file().write_all(b"verified").unwrap();
+        check_sharing(&partial);
+        let stage_id = super::file_index(stage.file()).unwrap();
+        let leaf = "完成📁.bin";
+        let mut file = stage.rename_noreplace(leaf).unwrap();
+        file.sync_all().unwrap();
+        assert!(!partial.try_exists().unwrap());
+        let destination = scratch.0.join(leaf);
+        check_sharing(&destination);
+        assert_eq!(
+            super::file_index(&File::open(destination).unwrap()).unwrap(),
+            stage_id
+        );
+        file.rewind().unwrap();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"verified");
+    }
+
+    #[test]
+    fn stage_cannot_move_into_another_directory() {
+        let scratch = Scratch::new("stage-name");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        let error = stage.rename_noreplace(r"dir\final").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(scratch.0.join(STAGE_NAME).try_exists().unwrap());
+    }
+
+    #[test]
     fn only_one_creator_gets_a_private_file() {
-        use crate::{windows_account::Account, windows_volume::create_private_file};
+        use crate::windows_volume::create_private_file;
         use std::{sync::Barrier, thread};
 
         let scratch = Scratch::new("exclusive");
