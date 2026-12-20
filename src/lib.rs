@@ -17,6 +17,8 @@ pub mod plan;
 pub mod push_binding;
 pub mod recovery;
 pub mod sender;
+#[cfg(windows)]
+pub mod windows_account;
 #[cfg(any(windows, test))]
 pub mod windows_path;
 
