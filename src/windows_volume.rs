@@ -543,7 +543,7 @@ mod tests {
         use crate::layout::{Layout, MAX_SIZE};
         use std::{
             fs::{File, OpenOptions},
-            io,
+            io::{self, Write},
             os::windows::{fs::OpenOptionsExt, io::AsHandle},
             path::Path,
             process::Command,
@@ -638,7 +638,7 @@ mod tests {
         #[test]
         fn refuse_absent_and_substituted_drives() {
             let Some(letter) = unused_drive() else {
-                eprintln!("gap: every drive letter is in use");
+                writeln!(io::stderr().lock(), "gap: no unused drive letter in D-Z").unwrap();
                 return;
             };
             assert!(VolumeRoot::open(letter).is_err());
