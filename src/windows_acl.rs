@@ -1,6 +1,6 @@
 use crate::windows_account::Account;
 use std::{
-    ffi::c_void,
+    ffi::{CStr, c_char, c_void},
     io,
     os::windows::io::{AsRawHandle, BorrowedHandle, RawHandle},
     ptr,
@@ -12,6 +12,7 @@ const DACL_SECURITY_INFORMATION: u32 = 4;
 const SE_DACL_PROTECTED: u16 = 0x1000;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+const SDDL_REVISION_1: u32 = 1;
 
 #[repr(C)]
 struct Acl {
@@ -54,6 +55,13 @@ unsafe extern "system" {
         defaulted: *mut i32,
     ) -> i32;
     fn GetAce(acl: *const Acl, index: u32, ace: *mut *const AceHeader) -> i32;
+    fn ConvertSidToStringSidA(sid: *const u8, string: *mut *mut c_char) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
+        string: *const c_char,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -61,11 +69,54 @@ unsafe extern "system" {
     fn LocalFree(allocation: *mut c_void) -> *mut c_void;
 }
 
-struct Descriptor(*mut c_void);
+pub(crate) struct Descriptor(*mut c_void);
+
+impl Descriptor {
+    pub(crate) fn private(account: &Account) -> io::Result<Self> {
+        let mut text = ptr::null_mut();
+        // SAFETY: Account stores the token SID with DWORD alignment and the
+        // output slot remains live for the call.
+        if unsafe { ConvertSidToStringSidA(account.sid().as_ptr(), &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if text.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: The converted SID is NUL-terminated ASCII and remains
+        // allocated until LocalFree below.
+        let sid = unsafe { CStr::from_ptr(text) }.to_bytes();
+        let sddl = [b"O:", sid, b"D:P(A;;FA;;;", sid, b")\0"].concat();
+        // SAFETY: ConvertSidToStringSidA transferred this allocation to us.
+        unsafe { LocalFree(text.cast()) };
+
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: The SDDL is NUL-terminated, the output slot remains live
+        // and the size output is optional.
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                sddl.as_ptr().cast(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if descriptor.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self(descriptor))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const c_void {
+        self.0
+    }
+}
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
-        // SAFETY: GetSecurityInfo transfers one LocalFree allocation to us.
+        // SAFETY: The Windows API transferred one LocalFree allocation to us.
         unsafe { LocalFree(self.0) };
     }
 }
