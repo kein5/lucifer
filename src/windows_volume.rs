@@ -70,7 +70,11 @@ mod native {
         account_format::PushPrincipals,
         job_format::{self, JobState},
         layout::Layout,
-        recovery::{checkpoint::batch::Attempt, reconcile::Binding},
+        recovery::{
+            checkpoint::batch::Attempt,
+            reconcile::{Binding, Direction},
+        },
+        sender::windows::{RootedSource, StdioError},
         windows_account::{Account, random_bytes},
         windows_acl::{require_ancestor_acl, require_private_acl},
     };
@@ -277,6 +281,30 @@ mod native {
             &self.state
         }
 
+        pub fn started_push<'a>(
+            &'a self,
+            source: &job_format::WindowsPushSource,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &'a str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> io::Result<crate::sender::StartedPush<'a>> {
+            let JobState::Started(bytes) = &self.state else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            if self.index.name != job_name(&source.request(alias, remote)) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let plan = crate::recovery::journal::header::decode(bytes)?;
+            principals.check_saved_push(self.id, &source.source_id(), remote, expected, &plan)?;
+            self.index.recheck()?;
+            Ok(crate::sender::StartedPush {
+                attempt: self.new_attempt()?,
+                plan,
+                remote,
+            })
+        }
+
         /// Supply the authenticated binding. Saving a plan does not authorize a start.
         pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
             self.state
@@ -292,6 +320,29 @@ mod native {
             self.state
                 .record_start(|marker| self.index.append(marker))?;
             Ok(self)
+        }
+
+        /// Supply the authenticated binding and attempt from request 1.
+        /// The returned job holds the lock even if the transfer fails.
+        pub fn push_over_stdio(
+            self,
+            binding: &Binding<'_>,
+            attempt: Attempt,
+            source: RootedSource<'_>,
+            input: &mut impl io::Read,
+            output: &mut impl Write,
+        ) -> io::Result<(Self, Result<(), StdioError>)> {
+            if binding.direction != Direction::Push || attempt.job != self.id {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if matches!(self.state, JobState::Started(_)) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            let pending = self
+                .save_plan(binding, source.canonical())?
+                .record_start()?;
+            let transfer = source.serve_push_over_stdio(attempt, 2, 3, 4, input, output);
+            Ok((pending, transfer))
         }
     }
 

@@ -10,7 +10,6 @@ use crate::recovery::{
     checkpoint::{
         Coordinator,
         batch::Attempt,
-        confirmation::QueryResult,
         publication::{
             Completion,
             linux::{
@@ -25,10 +24,8 @@ use crate::recovery::{
     journal::header,
     reconcile::{Binding, Direction},
 };
-use crate::sender::linux::{
-    Error as SenderError,
-    rooted::{RootedSource, StdioError},
-};
+pub use crate::sender::StartedPush;
+use crate::sender::linux::rooted::{RootedSource, StdioError};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -634,66 +631,6 @@ impl<'r> AuthenticatedPush<'r> {
             plan,
             remote: self.remote,
         })
-    }
-}
-
-/// A started push whose saved plan matches the configured request, with a fresh attempt.
-pub struct StartedPush<'a> {
-    attempt: Attempt,
-    plan: header::Header<'a>,
-    remote: &'a str,
-}
-
-impl StartedPush<'_> {
-    pub fn attempt(&self) -> Attempt {
-        self.attempt
-    }
-    /// Supply fresh SSH streams. Request 1 negotiates push with a result
-    /// query, then SRCE repeats the saved source and PRNT must return the saved
-    /// parent. Manifest 2 resends the saved manifest and result 3 answers.
-    /// Only [`QueryResult::Receipt`] confirms publication. Any error leaves it unknown.
-    pub fn query_over_stdio(
-        self,
-        input: &mut impl Read,
-        output: &mut impl Write,
-    ) -> io::Result<QueryResult> {
-        self.query(input, output)
-    }
-
-    /// Request recovery with STRT 4 after STAG 3. Only STAG 4 confirms that the
-    /// receiver holds the lock and has revalidated the stage. Complete with CONF and DONE 5.
-    pub fn resume_over_stdio<'a>(
-        self,
-        input: &mut impl Read,
-        output: &mut impl Write,
-        open_source: impl FnOnce() -> Result<RootedSource<'a>, SenderError>,
-    ) -> Result<(), StdioError> {
-        if self
-            .query(input, output)
-            .map_err(StdioError::OutcomeUnknown)?
-            == QueryResult::Receipt
-        {
-            return Ok(());
-        }
-        RootedSource::resume_staged_push(
-            self.attempt,
-            &self.plan.manifest,
-            input,
-            output,
-            open_source,
-        )
-    }
-
-    fn query(&self, input: &mut impl Read, output: &mut impl Write) -> io::Result<QueryResult> {
-        initiate_push(
-            input,
-            output,
-            self.attempt,
-            Retry::Query,
-            self.remote,
-            self.plan.binding.expected,
-        )?;
-        push_binding::query_saved_push(self.attempt, &self.plan, input, output)
     }
 }
 

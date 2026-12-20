@@ -1318,6 +1318,10 @@ mod tests {
         ));
         let (job, retry) = open("in/file", principals).unwrap();
         assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(
+            job.started_push(&source, "host", principals, "in/file", None),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
         drop(job.record_start().unwrap());
         assert!(matches!(
             add_hash(),
@@ -1330,6 +1334,32 @@ mod tests {
         assert!(
             matches!(chain.lock_job(&account, &request), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
+        assert!(matches!(
+            job.started_push(&source, "host", principals, "out/file", None),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        let query = job
+            .started_push(&source, "host", principals, "in/file", None)
+            .unwrap();
+        let attempt = query.attempt();
+        assert_eq!(attempt.job, id);
+        let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+        for (number, payload) in [
+            (1u64, vec![0]),
+            (1, [b"PRNT".as_slice(), &[7; 16]].concat()),
+            (3, [b"DONE".as_slice(), &[7; 32]].concat()),
+        ] {
+            replies.extend((40 + payload.len() as u32).to_be_bytes());
+            replies.extend(id.to_be_bytes());
+            replies.extend(attempt.nonce.to_be_bytes());
+            replies.extend(number.to_be_bytes());
+            replies.extend(payload);
+        }
+        let mut sent = Vec::new();
+        query
+            .resume_over_stdio(&mut replies.as_slice(), &mut sent, || source.plan(None))
+            .unwrap();
+        assert_eq!(&sent[54..62], b"\x03in/file");
         drop(job);
 
         let changed = Principals {
@@ -1346,6 +1376,92 @@ mod tests {
         assert_eq!(retry, Retry::Transfer);
         assert_ne!(other.job(), id);
         assert!(matches!(other.state(), JobState::Requested));
+    }
+
+    #[test]
+    fn interrupted_push_keeps_the_lock_and_reopens_for_query() {
+        use super::super::ProfilePath;
+        use crate::sender::{Error::Transport, SourceError::Send, windows::StdioError};
+        use crate::{
+            job_format::{JobState, Retry, WindowsPushSource},
+            manifest::{Manifest, wire},
+            push_binding::Principals,
+            recovery::{
+                checkpoint::confirmation,
+                reconcile::{Binding, Direction},
+            },
+        };
+
+        let scratch = Scratch::new("push-stdio");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let source =
+            WindowsPushSource::resolve(r"dir\file.txt".as_ref(), path.as_os_str()).unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let open = || chain.open_push(&account, &source, "host", "in/file", None, principals);
+        let (job, _) = open().unwrap();
+        let attempt = job.new_attempt().unwrap();
+        let file = source.plan(None).unwrap();
+        let binding = Binding {
+            job: job.job(),
+            initiator: principals.initiator,
+            agent: principals.agent,
+            direction: Direction::Push,
+            source: &source.source_id(),
+            parent: &[7; 16],
+            final_name: "file",
+            manifest_id: Manifest::parse(file.canonical(), None).unwrap().id(),
+            expected: None,
+            no_replace: true,
+        };
+        let mut output = Vec::new();
+        let mut wrong = attempt;
+        wrong.job ^= 1;
+        let rejected = job.push_over_stdio(&binding, wrong, file, &mut io::empty(), &mut output);
+        assert!(matches!(rejected, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert!(output.is_empty());
+
+        let (job, _) = open().unwrap();
+        assert!(matches!(job.state(), JobState::Requested));
+        let (locked, transfer) = job
+            .push_over_stdio(
+                &binding,
+                attempt,
+                source.plan(None).unwrap(),
+                &mut io::empty(),
+                &mut output,
+            )
+            .unwrap();
+        assert!(
+            matches!(transfer, Err(StdioError::Source(Send(Transport(e)))) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        let mut frames = output.as_slice();
+        let bytes = wire::read(&mut frames, attempt, 2, None).unwrap();
+        confirmation::read_start(&mut frames, attempt, 3, binding.manifest_id).unwrap();
+        assert!(frames.is_empty());
+        assert!(
+            matches!(chain.lock_job(&account, &source.request("host", "in/file")), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(locked);
+        fs::remove_file(path.join("dir/file.txt")).unwrap();
+        let (job, retry) = open().unwrap();
+        assert_eq!(retry, Retry::Query);
+        let saved = job.state().plan().unwrap().unwrap();
+        assert!(saved.binding == binding);
+        assert_eq!(
+            saved.manifest.id(),
+            Manifest::parse(&bytes, None).unwrap().id()
+        );
     }
 
     #[test]
