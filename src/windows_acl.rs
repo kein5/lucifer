@@ -13,8 +13,6 @@ const SE_DACL_PROTECTED: u16 = 0x1000;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
 const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
-const WIN_LOCAL_SYSTEM_SID: i32 = 22;
-const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
 const SDDL_REVISION_1: u32 = 1;
 
 #[repr(C)]
@@ -46,7 +44,6 @@ unsafe extern "system" {
         descriptor: *mut *mut c_void,
     ) -> u32;
     fn EqualSid(left: *const u8, right: *const u8) -> i32;
-    fn IsWellKnownSid(sid: *const u8, kind: i32) -> i32;
     fn GetSecurityDescriptorControl(
         descriptor: *const c_void,
         control: *mut u16,
@@ -196,7 +193,10 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
                 return Err(io::Error::last_os_error());
             }
             let available = end.saturating_sub(ace.addr());
-            if ace.is_null() || available < size_of::<AceHeader>() {
+            if ace.addr() < acl.addr() + size_of::<Acl>()
+                || !ace.is_aligned()
+                || available < size_of::<AceHeader>()
+            {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let size = usize::from((*ace).size);
@@ -215,12 +215,7 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
             let rights = mask.read_unaligned();
             let allowed = match policy {
                 Policy::Private => (*ace).flags == 0 && rights == FILE_ALL_ACCESS && trustee == sid,
-                Policy::Profile => {
-                    rights & !FILE_GENERIC_READ_EXECUTE == 0
-                        || trustee == sid
-                        || IsWellKnownSid(trustee.as_ptr(), WIN_LOCAL_SYSTEM_SID) != 0
-                        || IsWellKnownSid(trustee.as_ptr(), WIN_BUILTIN_ADMINISTRATORS_SID) != 0
-                }
+                Policy::Profile => rights & !FILE_GENERIC_READ_EXECUTE == 0 || trustee == sid,
             };
             if !allowed {
                 return Err(io::ErrorKind::PermissionDenied.into());

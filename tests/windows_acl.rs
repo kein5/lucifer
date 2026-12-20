@@ -170,10 +170,7 @@ fn profile_acl_distinguishes_readers_from_directory_mutators() {
         .open(&fixture.0)
         .unwrap();
     let check = || require_profile_acl(directory.as_handle(), &account);
-    set_acl(
-        &fixture.0,
-        "D:P(A;OICI;FA;;;USER)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;OTHER)",
-    );
+    set_acl(&fixture.0, "D:P(A;OICI;FA;;;USER)(A;;FRFX;;;OTHER)");
     check().unwrap();
     assert_eq!(
         require_private_acl(directory.as_handle(), &account)
@@ -181,15 +178,20 @@ fn profile_acl_distinguishes_readers_from_directory_mutators() {
             .kind(),
         ErrorKind::PermissionDenied
     );
-    for right in ["0x40", "SD", "WD", "WO", "FW"] {
-        set_acl(
-            &fixture.0,
-            &format!("D:P(A;;FA;;;USER)(A;;{right};;;OTHER)"),
-        );
+    for grant in [
+        "0x40;;;OTHER",
+        "SD;;;OTHER",
+        "WD;;;OTHER",
+        "WO;;;OTHER",
+        "FW;;;OTHER",
+        "FA;;;SY",
+        "FA;;;BA",
+    ] {
+        set_acl(&fixture.0, &format!("D:P(A;;FA;;;USER)(A;;{grant})"));
         assert_eq!(
             check().unwrap_err().kind(),
             ErrorKind::PermissionDenied,
-            "{right}"
+            "{grant}"
         );
     }
     set_acl(&fixture.0, PRIVATE);
