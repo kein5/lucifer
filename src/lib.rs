@@ -19,6 +19,8 @@ pub mod recovery;
 pub mod sender;
 #[cfg(windows)]
 pub mod windows_account;
+#[cfg(windows)]
+pub mod windows_acl;
 #[cfg(any(windows, test))]
 pub mod windows_path;
 #[cfg(any(windows, test))]

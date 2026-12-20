@@ -1,6 +1,8 @@
-//! Bind a drive letter to a local NTFS root by GUID and open one child at a time.
-//! Callers must retain ancestors and check long names, case and permissions
+//! Bind a drive letter to a local NTFS root by GUID and open one child at a time
+//! by its exact long name. Callers must retain ancestors and check permissions
 //! before using a child for transfer (docs/windows-020.md, Resolve steps 1, 3 and 4).
+
+mod listing;
 
 #[cfg(windows)]
 pub use native::{ChildKind, VolumeRoot, open_child};

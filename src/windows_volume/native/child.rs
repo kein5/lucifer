@@ -1,12 +1,13 @@
 //! Open one component beneath a held directory handle (docs/windows-020.md,
-//! Resolve step 3). A full-path open would follow intermediate junctions.
+//! Resolve steps 3 and 4). A full-path open would follow intermediate junctions.
+//! The parent listing, not the case-insensitive open, decides the spelling.
 
 use super::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_TRAVERSE, IoStatusBlock, RtlNtStatusToDosError, SYNCHRONIZE,
     device_information, local_disk,
 };
-use crate::windows_path::single_component;
+use crate::{windows_path::single_component, windows_volume::listing::lists};
 use std::{
     ffi::c_void,
     fs::File,
@@ -26,6 +27,10 @@ const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_DONT_REPARSE: u32 = 0x1000;
+const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
+const FILE_ID_BOTH_DIRECTORY_RESTART_INFO: i32 = 11;
+const ERROR_NO_MORE_FILES: i32 = 18;
+const LISTING_LEN: usize = 64 * 1024;
 
 /// The object type and sharing policy for a child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +91,21 @@ struct CaseSensitiveInfo {
     flags: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct HandleFileInformation {
+    _attributes: u32,
+    _times: [u32; 6],
+    _volume_serial: u32,
+    _size: [u32; 2],
+    _links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+#[repr(C, align(8))]
+struct Listing([u8; LISTING_LEN]);
+
 impl HandleInfo for StandardInfo {
     const CLASS: i32 = 1;
 }
@@ -121,6 +141,7 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetFileInformationByHandle(file: RawHandle, info: *mut HandleFileInformation) -> i32;
     fn GetFileInformationByHandleEx(
         file: RawHandle,
         class: i32,
@@ -134,7 +155,10 @@ unsafe extern "system" {
 /// (docs/windows-020.md, Resolve step 5).
 /// Refuse reparse points, delete-pending objects, the wrong
 /// object type, remote or non-disk devices and a different volume.
-/// Require case-insensitive directories on both sides of the open.
+/// Require case-insensitive directories on both sides of the open, and a
+/// parent listing of exactly `name` under the opened file ID, so case and
+/// 8.3 aliases fail as `Unsupported`. `parent` needs list access, and its
+/// enumeration restarts, so concurrent calls sharing it may fail.
 pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io::Result<File> {
     if !single_component(name) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -219,7 +243,49 @@ pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io
     if kind == ChildKind::Directory {
         require_case_insensitive(child.as_handle())?;
     }
+    require_listed(parent, &wide, &child)?;
     Ok(child)
+}
+
+fn require_listed(parent: BorrowedHandle<'_>, name: &[u16], child: &File) -> io::Result<()> {
+    let id = file_index(child)?;
+    let mut listing = Box::new(Listing([0; LISTING_LEN]));
+    let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO;
+    loop {
+        // SAFETY: parent stays borrowed and listing is a live writable
+        // buffer of the size passed, aligned for FILE_ID_BOTH_DIR_INFO.
+        let filled = unsafe {
+            GetFileInformationByHandleEx(
+                parent.as_raw_handle(),
+                class,
+                listing.0.as_mut_ptr().cast(),
+                LISTING_LEN as u32,
+            )
+        };
+        if filled == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES)
+                || error.kind() == io::ErrorKind::NotFound
+            {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            return Err(error);
+        }
+        if lists(&listing.0, name, id)? {
+            return Ok(());
+        }
+        class = FILE_ID_BOTH_DIRECTORY_INFO;
+    }
+}
+
+fn file_index(file: &File) -> io::Result<u64> {
+    let mut info = HandleFileInformation::default();
+    // SAFETY: file stays open and info is a live writable
+    // BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(info.index_high) << 32) | u64::from(info.index_low))
 }
 
 pub(super) fn require_case_insensitive(dir: BorrowedHandle<'_>) -> io::Result<()> {
@@ -254,6 +320,7 @@ mod tests {
         fs::{self, File, OpenOptions},
         io::{self, Read, Write},
         os::windows::{
+            ffi::OsStrExt,
             fs::{OpenOptionsExt, symlink_dir, symlink_file},
             io::AsHandle,
         },
@@ -298,14 +365,44 @@ mod tests {
             .open(path)
     }
 
+    fn short_leaf(path: &Path) -> String {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+        }
+        let long: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = vec![0; 32 * 1024];
+        // SAFETY: long is NUL-terminated and len is short's capacity.
+        let len =
+            unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        assert!(
+            len != 0 && (len as usize) < short.len(),
+            "{path:?}: {}",
+            io::Error::last_os_error()
+        );
+        let short = String::from_utf16(&short[..len as usize]).unwrap();
+        short.rsplit('\\').next().unwrap().to_owned()
+    }
+
     #[test]
     fn open_from_volume_guid_root() {
         let system = std::env::var("SystemRoot").unwrap();
         let (drive, path) = system.split_once(r":\").unwrap();
         let root = crate::windows_volume::VolumeRoot::open(drive.as_bytes()[0]).unwrap();
         let first = path.split('\\').next().unwrap();
-        let dir = open_child(root.as_handle(), first, ChildKind::Directory).unwrap();
+        let exact = fs::read_dir(format!(r"{drive}:\"))
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .find(|name| name.eq_ignore_ascii_case(first))
+            .unwrap();
+        let dir = open_child(root.as_handle(), &exact, ChildKind::Directory).unwrap();
         assert!(dir.metadata().unwrap().is_dir());
+        for alias in [exact.to_ascii_uppercase(), exact.to_ascii_lowercase()] {
+            if alias != exact {
+                let error = open_child(root.as_handle(), &alias, ChildKind::Directory).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{alias}");
+            }
+        }
     }
 
     #[test]
@@ -410,6 +507,84 @@ mod tests {
         fs::remove_file(&file_path).unwrap();
         drop(dir);
         fs::remove_dir(&dir_path).unwrap();
+    }
+
+    #[test]
+    fn refuse_case_aliases_of_existing_names() {
+        let scratch = Scratch::new("alias");
+        let root = scratch.open();
+        let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
+        for (parent, alias, kind, path) in [
+            (&root, "DIR", ChildKind::Directory, scratch.0.join("DIR")),
+            (&root, "Dir", ChildKind::Directory, scratch.0.join("Dir")),
+            (
+                &dir,
+                "FILE.TXT",
+                ChildKind::File,
+                scratch.0.join("dir").join("FILE.TXT"),
+            ),
+            (
+                &dir,
+                "File.txt",
+                ChildKind::File,
+                scratch.0.join("dir").join("File.txt"),
+            ),
+        ] {
+            assert!(fs::metadata(&path).is_ok(), "{path:?} does not resolve");
+            let error = open_child(parent.as_handle(), alias, kind).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{alias}");
+        }
+    }
+
+    #[test]
+    fn refuse_short_name_aliases() {
+        let scratch = Scratch::new("short");
+        let long_dir = scratch.0.join("long directory name");
+        let long_file = scratch.0.join("long file name.txt");
+        fs::create_dir(&long_dir).unwrap();
+        fs::write(&long_file, b"long").unwrap();
+        let root = scratch.open();
+        for (path, kind) in [
+            (&long_dir, ChildKind::Directory),
+            (&long_file, ChildKind::File),
+        ] {
+            let long = path.file_name().unwrap().to_str().unwrap();
+            assert!(open_child(root.as_handle(), long, kind).is_ok(), "{long}");
+            let short = short_leaf(path);
+            if short == long {
+                writeln!(
+                    io::stderr().lock(),
+                    "gap: the volume gave {path:?} no 8.3 name"
+                )
+                .unwrap();
+                continue;
+            }
+            assert!(fs::metadata(scratch.0.join(&short)).is_ok(), "{short}");
+            let error = open_child(root.as_handle(), &short, kind).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{short}");
+        }
+    }
+
+    #[test]
+    fn find_exact_names_listed_after_several_batches() {
+        let scratch = Scratch::new("batches");
+        let filler = "f".repeat(200);
+        for index in 0..300 {
+            fs::write(
+                scratch.0.join("dir").join(format!("{filler}{index:03}")),
+                b"",
+            )
+            .unwrap();
+        }
+        fs::write(scratch.0.join("dir").join("zz-last.txt"), b"last").unwrap();
+        let root = scratch.open();
+        let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
+        let mut file = open_child(dir.as_handle(), "zz-last.txt", ChildKind::File).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "last");
+        let error = open_child(dir.as_handle(), "ZZ-LAST.TXT", ChildKind::File).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
