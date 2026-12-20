@@ -6,18 +6,33 @@ use crate::{
     plan,
     recovery::checkpoint::SourceConfirmation,
     windows_path,
-    windows_volume::{ChildKind, SourceStamp, open_child},
+    windows_volume::{ChildKind, SourceStamp, VolumeRoot, open_child},
 };
 use std::{
     fs::File,
     io,
     os::windows::io::{AsHandle, BorrowedHandle},
+    path::Path,
 };
+
+enum Anchor<'a> {
+    Borrowed(BorrowedHandle<'a>),
+    Owned(VolumeRoot),
+}
+
+impl AsHandle for Anchor<'_> {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        match self {
+            Self::Borrowed(root) => *root,
+            Self::Owned(root) => root.as_handle(),
+        }
+    }
+}
 
 /// Keep every directory open to deny delete sharing through confirmation.
 pub struct RootedSource<'a> {
-    root: BorrowedHandle<'a>,
-    name: &'a str,
+    root: Anchor<'a>,
+    name: String,
     _ancestors: Vec<File>,
     file: File,
     before: SourceStamp,
@@ -44,17 +59,38 @@ fn check(before: &SourceStamp, file: &File) -> Result<(), Error> {
     Ok(())
 }
 
+impl RootedSource<'static> {
+    /// Resolve a local push once and keep its volume open through confirmation.
+    pub fn plan_local(path: &Path, expected: Option<&Digest>) -> Result<Self, Error> {
+        let (drive, name) =
+            windows_path::local_parts(path.as_os_str()).ok_or(Error::Unsupported)?;
+        let (drive, name) = match drive {
+            Some(drive) => (drive, name.replace('\\', "/")),
+            None => {
+                let cwd = std::env::current_dir().map_err(Error::Io)?;
+                windows_path::under_directory(cwd.as_os_str(), name).ok_or(Error::Unsupported)?
+            }
+        };
+        let root = VolumeRoot::open(drive).map_err(Error::Io)?;
+        Self::resolve(Anchor::Owned(root), name, expected)
+    }
+}
+
 impl<'a> RootedSource<'a> {
     /// The caller authorizes the root and must keep the source immutable.
     pub fn plan(
         root: BorrowedHandle<'a>,
-        name: &'a str,
+        name: &str,
         expected: Option<&Digest>,
     ) -> Result<Self, Error> {
         if !windows_path::wire(name) {
             return Err(Error::Unsupported);
         }
-        let (ancestors, mut file) = walk(root, name).map_err(Error::Io)?;
+        Self::resolve(Anchor::Borrowed(root), name.to_owned(), expected)
+    }
+
+    fn resolve(root: Anchor<'a>, name: String, expected: Option<&Digest>) -> Result<Self, Error> {
+        let (ancestors, mut file) = walk(root.as_handle(), &name).map_err(Error::Io)?;
         let before = SourceStamp::read(file.as_handle()).map_err(Error::Io)?;
         let layout = Layout::new(before.size()).ok_or(Error::Unsupported)?;
         let encoded = plan::plan(&mut file, layout, expected).map_err(Error::Plan)?;
@@ -80,11 +116,39 @@ impl<'a> RootedSource<'a> {
     ) -> Result<SourceConfirmation, Error> {
         super::transfer_planned(&mut self.file, &self.encoded, attempt, send, |file| {
             check(&self.before, file)?;
-            let (_ancestors, fresh) = walk(self.root, self.name).map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => Error::Changed,
-                _ => Error::Io(e),
-            })?;
+            let (_ancestors, fresh) =
+                walk(self.root.as_handle(), &self.name).map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => Error::Changed,
+                    _ => Error::Io(e),
+                })?;
             check(&self.before, &fresh)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_sources_confirm_from_drive_and_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = blake3::hash(include_bytes!("../../Cargo.toml"));
+        let attempt = Attempt { job: 1, nonce: 2 };
+        for path in [cwd.join("Cargo.toml"), r".\Cargo.toml".into()] {
+            assert!(matches!(
+                RootedSource::plan_local(&path, Some(&[0; 32])),
+                Err(Error::Plan(plan::Error::ExpectationMismatch))
+            ));
+            let source = RootedSource::plan_local(&path, Some(expected.as_bytes())).unwrap();
+            let confirmed = source.transfer(attempt, |_| Ok(())).unwrap();
+            assert!(confirmed.attempt == attempt);
+        }
+        for path in [r"src\..\Cargo.toml", r".\.\Cargo.toml", r"C:Cargo.toml"] {
+            assert!(matches!(
+                RootedSource::plan_local(Path::new(path), None),
+                Err(Error::Unsupported)
+            ));
+        }
     }
 }
