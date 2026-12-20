@@ -2,6 +2,7 @@
 //! by its exact long name. Callers must retain ancestors and check permissions
 //! before using a child for transfer (docs/windows-020.md, Resolve steps 1, 3 and 4).
 
+mod capacity;
 mod listing;
 
 #[cfg(windows)]
@@ -59,8 +60,9 @@ mod native {
     };
     pub use child::{create_metadata_directory, open_metadata_directory};
 
+    use super::capacity::FullSizeInformation;
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
-    use crate::windows_account::Account;
+    use crate::{layout::Layout, windows_account::Account};
     use std::{
         ffi::{OsString, c_void},
         fs::{File, OpenOptions},
@@ -84,6 +86,7 @@ mod native {
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_FS_DEVICE_INFORMATION: i32 = 4;
+    const FILE_FS_FULL_SIZE_INFORMATION: i32 = 7;
     const MAX_PATH: usize = 260;
     const DOS_TARGETS_CAPACITY: usize = 4096;
 
@@ -252,6 +255,13 @@ mod native {
             child::require_case_insensitive(root.as_handle())?;
             Ok(Self(root))
         }
+
+        /// Require the caller's available allocation units on this volume to
+        /// cover `layout` plus `metadata_bytes`. Later writes can still fail
+        /// with disk-full or quota errors.
+        pub fn check_space(&self, layout: Layout, metadata_bytes: u64) -> io::Result<()> {
+            full_size_information(&self.0)?.require_space(layout, metadata_bytes)
+        }
     }
 
     impl AsHandle for VolumeRoot {
@@ -303,6 +313,35 @@ mod native {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok((info.device_type, info.characteristics))
+    }
+
+    fn full_size_information(root: &File) -> io::Result<FullSizeInformation> {
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut info = FullSizeInformation::default();
+        let len = size_of::<FullSizeInformation>();
+        // SAFETY: root stays open, and status and info are live writable
+        // buffers of their declared sizes for this synchronous call.
+        let code = unsafe {
+            NtQueryVolumeInformationFile(
+                root.as_raw_handle(),
+                &mut status,
+                (&raw mut info).cast(),
+                len as u32,
+                FILE_FS_FULL_SIZE_INFORMATION,
+            )
+        };
+        if code != 0 {
+            // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+            let error = unsafe { RtlNtStatusToDosError(code) };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        if status.information != len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(info)
     }
 
     fn ntfs_volume(root: &File) -> io::Result<bool> {
@@ -437,6 +476,7 @@ mod tests {
     #[cfg(windows)]
     mod native {
         use super::super::VolumeRoot;
+        use crate::layout::{Layout, MAX_SIZE};
         use std::{
             fs::{File, OpenOptions},
             io,
@@ -498,6 +538,16 @@ mod tests {
                     Some(ERROR_SHARING_VIOLATION)
                 );
             }
+        }
+
+        #[test]
+        fn query_caller_space_on_system_volume() {
+            let root = VolumeRoot::open(system_drive()).unwrap();
+            root.check_space(Layout::new(0).unwrap(), 0).unwrap();
+            let error = root
+                .check_space(Layout::new(MAX_SIZE).unwrap(), u64::MAX)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         }
 
         #[test]
