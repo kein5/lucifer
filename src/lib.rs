@@ -4,7 +4,7 @@ pub mod account_format;
 #[cfg(target_os = "linux")]
 pub mod agent;
 pub mod chunk;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod initiator;
