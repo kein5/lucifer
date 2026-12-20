@@ -1,8 +1,8 @@
 //! The initiator's private index of pending transfers.
 
 use crate::agent::PushPrincipals;
-use crate::control::{Operation, initiate_push};
-use crate::job_format::{JobState, copy_request, read_id, record};
+use crate::control::initiate_push;
+use crate::job_format::{JobState, Retry, copy_request, read_id, record};
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -10,7 +10,7 @@ use crate::recovery::{
     checkpoint::{
         Coordinator,
         batch::Attempt,
-        confirmation::{self, QueryResult},
+        confirmation::QueryResult,
         publication::{
             Completion,
             linux::{
@@ -217,7 +217,7 @@ impl PendingJob {
     }
 
     /// Route this retry before connecting, as [`JobState::retry`] does.
-    pub fn retry(&self, expected: Option<Digest>) -> io::Result<crate::job_format::Retry> {
+    pub fn retry(&self, expected: Option<Digest>) -> io::Result<Retry> {
         self.state.retry(expected)
     }
 
@@ -583,7 +583,7 @@ impl<'r> AuthenticatedPush<'r> {
             input,
             output,
             attempt,
-            Operation::Push,
+            Retry::Transfer,
             self.remote,
             self.expected,
         )
@@ -675,21 +675,13 @@ impl StartedPush<'_> {
         {
             return Ok(());
         }
-        let manifest = &self.plan.manifest;
-        confirmation::write_start(output, self.attempt, 4, manifest.id())
-            .map_err(StdioError::OutcomeUnknown)?;
-        let ready = confirmation::read_result(input, self.attempt, 4, manifest)
-            .map_err(StdioError::OutcomeUnknown)?;
-        if ready != QueryResult::Staging {
-            return Err(StdioError::OutcomeUnknown(
-                io::ErrorKind::InvalidData.into(),
-            ));
-        }
-        let source = open_source().map_err(StdioError::Source)?;
-        if source.canonical() != manifest.canonical() {
-            return Err(StdioError::Source(SenderError::Changed));
-        }
-        source.transfer_over_stdio(self.attempt, 5, input, output)
+        RootedSource::resume_staged_push(
+            self.attempt,
+            &self.plan.manifest,
+            input,
+            output,
+            open_source,
+        )
     }
 
     fn query(&self, input: &mut impl Read, output: &mut impl Write) -> io::Result<QueryResult> {
@@ -697,7 +689,7 @@ impl StartedPush<'_> {
             input,
             output,
             self.attempt,
-            Operation::QueryPush,
+            Retry::Query,
             self.remote,
             self.plan.binding.expected,
         )?;
