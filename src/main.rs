@@ -3,6 +3,7 @@ use lucifer_xfer::valid_name;
 use lucifer_xfer::{
     control::{self, Operation, progress::Transfer},
     initiator::{PendingJob, open_index_directory, valid_local_path},
+    job_format::Retry,
     manifest::Digest,
     recovery::{
         checkpoint::{
@@ -94,8 +95,9 @@ fn main() -> ExitCode {
                         }
                         Err(_) => return unknown(9, "cannot open the pending copy index"),
                     };
-                    match pending.plan() {
-                        Ok(Some(plan)) if plan.binding.expected != expected => {
+                    let retry = match pending.retry(expected) {
+                        Ok(retry) => retry,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                             let message = "--hash conflicts with saved plan";
                             return if pending.has_started() {
                                 unknown(6, message)
@@ -104,15 +106,14 @@ fn main() -> ExitCode {
                             };
                         }
                         Err(_) => return unknown(9, "cannot read saved plan"),
-                        _ => {}
-                    }
-                    let operation = match (direction, pending.has_started()) {
-                        (Direction::Push, false) => Operation::Push,
-                        (Direction::Pull, false) => Operation::Pull,
-                        (Direction::Push, true) => {
+                    };
+                    let operation = match (direction, retry) {
+                        (Direction::Push, Retry::Transfer) => Operation::Push,
+                        (Direction::Pull, Retry::Transfer) => Operation::Pull,
+                        (Direction::Push, Retry::Query) => {
                             return recover_push(alias, name, path.as_ref(), &pending, expected);
                         }
-                        (Direction::Pull, true) => {
+                        (Direction::Pull, Retry::Query) => {
                             return recover_pull(alias, name, path.as_ref(), &pending, expected);
                         }
                     };

@@ -1178,7 +1178,7 @@ mod tests {
     fn open_pending_job_reads_saved_state_and_keeps_damaged_jobs() {
         use super::super::ProfilePath;
         use crate::{
-            job_format::{JobState, start_record},
+            job_format::JobState,
             layout::Layout,
             manifest::{self, Manifest},
             recovery::{
@@ -1201,8 +1201,10 @@ mod tests {
             .join(".xfer")
             .join(format!("job-{}", blake3::hash(b"push")));
 
-        let (mut job, id, state) = chain.open_pending_job(&account, b"push").unwrap();
-        assert!(matches!(state, JobState::Requested));
+        let open = || chain.open_pending_job(&account, b"push").unwrap();
+        let job = open();
+        let id = job.job();
+        assert!(matches!(job.state(), JobState::Requested));
         let encoded = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
         let binding = Binding {
             job: id,
@@ -1217,21 +1219,24 @@ mod tests {
             no_replace: true,
         };
         let plan = header::encode(&binding, &encoded).unwrap();
-        job.io().unwrap().write_all(&plan).unwrap();
-        job.sync_all().unwrap();
-        drop(job);
+        assert!(matches!(job.record_start(), Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        drop(open().save_plan(&binding, &encoded).unwrap());
 
-        let (mut job, same, state) = chain.open_pending_job(&account, b"push").unwrap();
-        assert_eq!(same, id);
-        assert!(matches!(state, JobState::Planned(saved) if saved == plan));
-        job.io().unwrap().write_all(&start_record(&plan)).unwrap();
-        job.sync_all().unwrap();
-        drop(job);
+        let job = open();
+        assert_eq!(job.job(), id);
+        assert!(matches!(job.state(), JobState::Planned(saved) if saved == &plan));
+        let started = job.record_start().unwrap();
+        assert!(
+            matches!(chain.lock_job(&account, b"push"), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(started);
 
-        let (job, same, state) = chain.open_pending_job(&account, b"push").unwrap();
-        assert_eq!(same, id);
-        assert!(matches!(state, JobState::Started(saved) if saved == plan));
-        drop(job);
+        let job = open();
+        assert_eq!(job.job(), id);
+        assert!(matches!(job.state(), JobState::Started(saved) if saved == &plan));
+        let retry = job.save_plan(&binding, &encoded).unwrap();
+        assert!(matches!(retry.record_start(), Err(e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert!(matches!(open().state(), JobState::Started(saved) if saved == &plan));
 
         let mut damaged = fs::read(&file).unwrap();
         *damaged.last_mut().unwrap() ^= 1;

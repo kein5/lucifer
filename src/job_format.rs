@@ -1,4 +1,7 @@
-use crate::recovery::{journal::header, reconcile::Direction};
+use crate::recovery::{
+    journal::header,
+    reconcile::{Binding, Direction},
+};
 use std::io::{self, Read};
 
 const MAGIC: &[u8] = b"XFERJOB\x01";
@@ -110,11 +113,42 @@ pub enum JobState {
     Started(Vec<u8>),
 }
 
+/// How a retry continues before connecting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// No receiver may have acted. Send a new transfer request.
+    Transfer,
+    /// The receiver may have acted. Query the saved job before any resend.
+    Query,
+}
+
 pub fn start_record(plan: &[u8]) -> [u8; blake3::OUT_LEN] {
     blake3::derive_key("lucifer xfer pending job start v1", plan)
 }
 
 impl JobState {
+    /// Compare the saved binding with the authenticated request before using the plan.
+    pub fn plan(&self) -> io::Result<Option<header::Header<'_>>> {
+        match self {
+            Self::Requested => Ok(None),
+            Self::Planned(plan) | Self::Started(plan) => header::decode(plan).map(Some),
+        }
+    }
+
+    /// Return `AlreadyExists` before connecting if the saved hash differs in presence or value.
+    pub fn retry(&self, expected: Option<crate::manifest::Digest>) -> io::Result<Retry> {
+        if self
+            .plan()?
+            .is_some_and(|plan| plan.binding.expected != expected)
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(match self {
+            Self::Requested | Self::Planned(_) => Retry::Transfer,
+            Self::Started(_) => Retry::Query,
+        })
+    }
+
     pub fn read(index: &mut impl Read, job: u128) -> io::Result<Self> {
         let mut bytes = Vec::new();
         index
@@ -137,6 +171,48 @@ impl JobState {
         }
         bytes.truncate(len);
         Ok(Self::Started(bytes))
+    }
+
+    /// Recheck the locked index on every call to `persist`. For `Some`, also
+    /// append the bytes, sync and recheck before returning success.
+    /// Reopen the job after any persistence error.
+    pub fn save_plan(
+        &mut self,
+        job: u128,
+        binding: &Binding,
+        canonical: &[u8],
+        persist: impl FnOnce(Option<&[u8]>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if binding.job != job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let plan = header::encode(binding, canonical)?;
+        match self {
+            Self::Requested => {
+                persist(Some(&plan))?;
+                *self = Self::Planned(plan);
+            }
+            Self::Planned(saved) | Self::Started(saved) => {
+                persist(None)?;
+                if saved != &plan {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// In `append`, recheck the locked index before writing, then append,
+    /// sync and recheck it again. Reopen the job after any persistence error.
+    pub fn record_start(&mut self, append: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let plan = match self {
+            Self::Requested => return Err(io::ErrorKind::InvalidInput.into()),
+            Self::Started(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Self::Planned(plan) => plan,
+        };
+        append(&start_record(plan))?;
+        *self = Self::Started(std::mem::take(plan));
+        Ok(())
     }
 }
 
