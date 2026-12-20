@@ -10,6 +10,22 @@ const DENIED: u8 = 1;
 const COLLISION: u8 = 2;
 const MISSING: u8 = 3;
 const FAILED: u8 = 4;
+const BAD_SETUP: u8 = 5;
+const STALE_IDS: u8 = 6;
+const CHANGED: u8 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Refusal {
+    Denied = DENIED,
+    Collision = COLLISION,
+    Missing = MISSING,
+    Io = FAILED,
+    Setup = BAD_SETUP,
+    Principals = STALE_IDS,
+    SourceChanged = CHANGED,
+    UnsupportedSource = UNSUPPORTED,
+}
 
 #[derive(Clone, Copy)]
 pub enum Remote {
@@ -23,7 +39,7 @@ pub fn request(
     ids: &PushPrincipals,
     remote: Remote,
     name: &str,
-) -> io::Result<Layout> {
+) -> io::Result<Result<Layout, Refusal>> {
     let (direction, limit) = match remote {
         Remote::Push(_) => (PUSH, MAX_PUSH_NAME),
         Remote::Pull => (PULL, MAX_PULL_NAME),
@@ -47,20 +63,25 @@ pub fn request(
     write_frame(output, &body)?;
 
     let response = read_frame(input)?;
-    match response.strip_prefix(&body[..PREFIX]) {
+    let refusal = match response.strip_prefix(&body[..PREFIX]) {
         Some([ACCEPTED, size @ ..]) => {
             let layout = decode_size(size)?;
             if matches!(remote, Remote::Push(expected) if expected != layout) {
                 return Err(invalid("unexpected push size"));
             }
-            Ok(layout)
+            return Ok(Ok(layout));
         }
-        Some([DENIED]) => Err(ErrorKind::PermissionDenied.into()),
-        Some([COLLISION]) if direction == PUSH => Err(ErrorKind::AlreadyExists.into()),
-        Some([MISSING]) => Err(ErrorKind::NotFound.into()),
-        Some([FAILED]) => Err(ErrorKind::Other.into()),
-        _ => Err(invalid("unexpected inspection reply")),
-    }
+        Some([DENIED]) => Refusal::Denied,
+        Some([COLLISION]) if direction == PUSH => Refusal::Collision,
+        Some([MISSING]) => Refusal::Missing,
+        Some([FAILED]) => Refusal::Io,
+        Some([BAD_SETUP]) => Refusal::Setup,
+        Some([STALE_IDS]) => Refusal::Principals,
+        Some([CHANGED]) if direction == PULL => Refusal::SourceChanged,
+        Some([UNSUPPORTED]) if direction == PULL => Refusal::UnsupportedSource,
+        _ => return Err(invalid("unexpected inspection reply")),
+    };
+    Ok(Err(refusal))
 }
 
 fn decode_size(bytes: &[u8]) -> io::Result<Layout> {
@@ -97,17 +118,15 @@ pub(super) fn serve(
         .filter(|name| crate::valid_name(name))
         .ok_or_else(|| invalid("invalid remote name"))?;
     let mut reply = prefix.to_vec();
-    match account().and_then(|directory| inspect(&directory, ids, remote, name)) {
+    match account()
+        .map_err(|_| Refusal::Setup)
+        .and_then(|directory| inspect(&directory, ids, remote, name))
+    {
         Ok(layout) => {
             reply.push(ACCEPTED);
             reply.extend(layout.size().to_be_bytes());
         }
-        Err(error) => reply.push(match error.kind() {
-            ErrorKind::PermissionDenied => DENIED,
-            ErrorKind::AlreadyExists if matches!(remote, Remote::Push(_)) => COLLISION,
-            ErrorKind::NotFound => MISSING,
-            _ => FAILED,
-        }),
+        Err(reason) => reply.push(reason as u8),
     }
     write_frame(output, &reply)
 }
@@ -117,22 +136,31 @@ fn inspect(
     ids: PushPrincipals,
     remote: Remote,
     name: &str,
-) -> io::Result<Layout> {
-    let configured = PushPrincipals::from_account(directory)?;
+) -> Result<Layout, Refusal> {
+    let configured = PushPrincipals::from_account(directory).map_err(|_| Refusal::Setup)?;
     if configured.initiator != ids.initiator || configured.agent != ids.agent {
-        return Err(ErrorKind::PermissionDenied.into());
+        return Err(Refusal::Principals);
     }
     let direction = match remote {
         Remote::Push(_) => Direction::Push,
         Remote::Pull => Direction::Pull,
     };
-    let result = AgentRoot::from_account(directory)?.inspect(direction, name);
+    let result = AgentRoot::from_account(directory)
+        .map_err(|_| Refusal::Setup)?
+        .inspect(direction, name);
     match (remote, result) {
         (Remote::Pull, Ok(Inspection::Pull(layout)))
         | (Remote::Push(layout), Ok(Inspection::Push)) => Ok(layout),
-        (_, Ok(_)) => Err(invalid("unexpected inspection direction")),
-        (_, Err(PrepareError::Denied)) => Err(ErrorKind::PermissionDenied.into()),
-        (_, Err(PrepareError::Io(e) | PrepareError::Sender(SenderError::Io(e)))) => Err(e),
-        (_, Err(PrepareError::Sender(_))) => Err(ErrorKind::Other.into()),
+        (_, Err(PrepareError::Denied)) => Err(Refusal::Denied),
+        (_, Err(PrepareError::Io(e) | PrepareError::Sender(SenderError::Io(e)))) => {
+            Err(match e.kind() {
+                ErrorKind::AlreadyExists if matches!(remote, Remote::Push(_)) => Refusal::Collision,
+                ErrorKind::NotFound => Refusal::Missing,
+                _ => Refusal::Io,
+            })
+        }
+        (_, Err(PrepareError::Sender(SenderError::Unsupported))) => Err(Refusal::UnsupportedSource),
+        (_, Err(PrepareError::Sender(SenderError::Changed))) => Err(Refusal::SourceChanged),
+        _ => Err(Refusal::Io),
     }
 }

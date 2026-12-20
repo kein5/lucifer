@@ -3,7 +3,7 @@ use super::*;
 const FEATURE: &[u8] = b"XFER\x01\x41";
 
 use crate::layout::{Layout, MAX_SIZE};
-use inspect::{Remote, request as inspect_remote};
+use inspect::{Refusal, Remote, request as inspect_remote};
 
 const IDS: PushPrincipals = PushPrincipals {
     initiator: [1; 16],
@@ -48,19 +48,13 @@ fn inspect_reports_size_and_collision_only_to_matching_principals() -> io::Resul
             inspect_remote(&mut &*stream, &mut &*stream, ids, remote, name)
         })?;
         server.unwrap();
-        result.map(Layout::size)
+        result.map(|outcome| outcome.map(Layout::size))
     };
     let push = Remote::Push(Layout::new(5).unwrap());
-    assert_eq!(check(&IDS, Remote::Pull, "data")?, 3);
-    assert_eq!(check(&IDS, push, "new")?, 5);
-    assert_eq!(
-        check(&IDS, push, "data").unwrap_err().kind(),
-        ErrorKind::AlreadyExists
-    );
-    assert_eq!(
-        check(&IDS, Remote::Pull, "missing").unwrap_err().kind(),
-        ErrorKind::NotFound
-    );
+    assert_eq!(check(&IDS, Remote::Pull, "data")?, Ok(3));
+    assert_eq!(check(&IDS, push, "new")?, Ok(5));
+    assert_eq!(check(&IDS, push, "data")?, Err(Refusal::Collision));
+    assert_eq!(check(&IDS, Remote::Pull, "missing")?, Err(Refusal::Missing));
     for stale in [
         PushPrincipals {
             initiator: [3; 16],
@@ -72,14 +66,19 @@ fn inspect_reports_size_and_collision_only_to_matching_principals() -> io::Resul
         },
     ] {
         for remote in [Remote::Pull, push] {
-            assert_eq!(
-                check(&stale, remote, "data").unwrap_err().kind(),
-                ErrorKind::PermissionDenied
-            );
+            assert_eq!(check(&stale, remote, "data")?, Err(Refusal::Principals));
         }
     }
-    assert_eq!(fs::read_dir(dir.0.join("root"))?.count(), 1);
+    fs::create_dir(dir.0.join("root/folder"))?;
+    assert_eq!(
+        check(&IDS, Remote::Pull, "folder")?,
+        Err(Refusal::UnsupportedSource)
+    );
+    assert_eq!(fs::read_dir(&dir.0)?.count(), 3);
+    assert_eq!(fs::read_dir(dir.0.join("root"))?.count(), 2);
     assert_eq!(fs::read(dir.0.join("root/data"))?, b"abc");
+    fs::remove_file(dir.0.join("access"))?;
+    assert_eq!(check(&IDS, Remote::Pull, "missing")?, Err(Refusal::Setup));
     Ok(())
 }
 
@@ -105,6 +104,25 @@ fn malformed_inspections_never_open_the_account() -> io::Result<()> {
 
 #[test]
 fn inspection_requires_exact_hello_and_bound_reply() -> io::Result<()> {
+    for (remote, limit) in [
+        (Remote::Pull, inspect::MAX_PULL_NAME),
+        (
+            Remote::Push(Layout::new(0).unwrap()),
+            inspect::MAX_PUSH_NAME,
+        ),
+    ] {
+        let mut output = Vec::new();
+        let error = inspect_remote(
+            &mut io::empty(),
+            &mut output,
+            &IDS,
+            remote,
+            &"a".repeat(limit + 1),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(output.is_empty());
+    }
     let mut legacy = Vec::new();
     write_frame(&mut legacy, HELLO)?;
     let mut sent = Vec::new();
