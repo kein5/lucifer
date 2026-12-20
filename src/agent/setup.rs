@@ -15,16 +15,6 @@ use std::{
 const ACCOUNT: &CStr = c".xfer-agent";
 const STAGING: &CStr = c".xfer-agent.setup";
 
-impl Access {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Create => "create",
-            Self::ReadCreate => "read-create",
-        }
-    }
-}
-
 pub struct Configuration {
     pub access: Access,
     pub(crate) ids: PushPrincipals,
