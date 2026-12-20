@@ -69,6 +69,15 @@ fn failed_persistence_does_not_advance_the_job() {
 
     let plan = header::encode(&binding, &canonical).unwrap();
     let mut recovered = JobState::read(&mut plan.as_slice(), binding.job).unwrap();
+    let mut changed = binding;
+    changed.agent = b"other";
+    let error = recovered
+        .save_plan(changed.job, &changed, &canonical, |_| {
+            Err(ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+
     let error = recovered
         .record_start(|_| Err(ErrorKind::StorageFull.into()))
         .unwrap_err();

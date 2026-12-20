@@ -103,7 +103,7 @@ impl JobState {
 
     /// Recheck the locked index on every call to `persist`. For `Some`, also
     /// append the bytes, sync and recheck before returning success.
-    /// Reopen the job after any write error.
+    /// Reopen the job after any persistence error.
     pub fn save_plan(
         &mut self,
         job: u128,
@@ -130,8 +130,8 @@ impl JobState {
         Ok(())
     }
 
-    /// Append, sync and recheck the locked index before returning success
-    /// from `append`. Reopen the job after any write error.
+    /// In `append`, recheck the locked index before writing, then append,
+    /// sync and recheck it again. Reopen the job after any persistence error.
     pub fn record_start(&mut self, append: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
         let plan = match self {
             Self::Requested => return Err(io::ErrorKind::InvalidInput.into()),
