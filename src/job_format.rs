@@ -41,6 +41,48 @@ pub fn windows_absolute_local(
     ))
 }
 
+/// Capture the absolute path once per invocation for LRQ1, the local open and SRCE.
+/// Only `plan` opens the source.
+#[cfg(any(windows, test))]
+pub struct WindowsPushSource {
+    absolute: String,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsPushSource {
+    pub fn resolve(local: &std::ffi::OsStr, cwd: &std::ffi::OsStr) -> io::Result<Self> {
+        windows_absolute_local(local, cwd).map(|absolute| Self { absolute })
+    }
+
+    pub fn source_id(&self) -> [u8; 32] {
+        crate::push_binding::source_id(self.absolute.as_bytes())
+    }
+
+    pub fn request(&self, alias: &str, remote: &str) -> Vec<u8> {
+        copy_request(Direction::Push, self.absolute.as_bytes(), alias, remote)
+    }
+
+    #[cfg(windows)]
+    pub fn plan(
+        &self,
+        expected: Option<&crate::manifest::Digest>,
+    ) -> Result<crate::sender::windows::RootedSource<'static>, crate::sender::windows::Error> {
+        let path = std::path::Path::new(&self.absolute);
+        crate::sender::windows::RootedSource::plan_local(path, expected)
+    }
+
+    pub fn bind(
+        &self,
+        attempt: crate::recovery::checkpoint::batch::Attempt,
+        principals: crate::push_binding::Principals<'_>,
+        input: &mut impl Read,
+        output: &mut impl io::Write,
+    ) -> io::Result<crate::push_binding::PushBinding> {
+        let source = self.absolute.as_bytes();
+        crate::push_binding::initiate(attempt, principals, source, input, output)
+    }
+}
+
 pub fn record(id: [u8; 16], request: &[u8]) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend(id);
@@ -177,13 +219,13 @@ impl JobState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::push_binding::{self, Principals};
+    use crate::push_binding::Principals;
     use crate::recovery::checkpoint::batch::Attempt;
 
     #[test]
     fn windows_push_binds_the_requested_absolute_path() {
-        let absolute = windows_absolute_local(r".\猫".as_ref(), r"d:\a".as_ref()).unwrap();
-        let request = copy_request(Direction::Push, absolute.as_bytes(), "h", "in");
+        let push = WindowsPushSource::resolve(r".\猫".as_ref(), r"d:\a".as_ref()).unwrap();
+        let request = push.request("h", "in");
         let attempt = Attempt { job: 1, nonce: 2 };
         let mut reply = Vec::new();
         reply.extend(60u32.to_be_bytes());
@@ -197,14 +239,10 @@ mod tests {
             agent: b"server",
         };
         let mut output = Vec::new();
-        let binding = push_binding::initiate(
-            attempt,
-            principals,
-            absolute.as_bytes(),
-            &mut &reply[..],
-            &mut output,
-        )
-        .unwrap();
+        let binding = push
+            .bind(attempt, principals, &mut &reply[..], &mut output)
+            .unwrap();
+        assert_eq!(request[4], 1);
         let len = u64::from_be_bytes(request[5..13].try_into().unwrap()) as usize;
         let requested = &request[13..13 + len];
         assert_eq!(requested, "D:/a/猫".as_bytes());
@@ -214,6 +252,7 @@ mod tests {
             blake3::derive_key("lucifer xfer push source v1", requested)
         );
         assert_eq!(binding.parent, [7; 16]);
+        assert_eq!(push.source_id(), binding.source);
         assert_eq!(binding.source, output[48..80]);
     }
 
@@ -225,6 +264,28 @@ mod tests {
             let absolute = windows_absolute_local(local.as_ref(), r"d:\a".as_ref()).unwrap();
             let bytes = copy_request(Direction::Pull, absolute.as_bytes(), "h", "in");
             assert_eq!(bytes, expected);
+            let push = WindowsPushSource::resolve(local.as_ref(), r"d:\a".as_ref()).unwrap();
+            let mut pushed = expected.to_vec();
+            pushed[4] = 1;
+            assert_eq!(push.request("h", "in"), pushed);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_push_opens_the_path_under_the_captured_directory() {
+        use crate::sender::windows::Error;
+        let src = std::env::current_dir().unwrap().join("src");
+        let push =
+            WindowsPushSource::resolve(r".\job_format.rs".as_ref(), src.as_os_str()).unwrap();
+        let expected = blake3::hash(include_bytes!("job_format.rs"));
+        let source = push.plan(Some(expected.as_bytes())).unwrap();
+        let attempt = Attempt { job: 1, nonce: 2 };
+        assert!(source.transfer(attempt, |_| Ok(())).unwrap().attempt == attempt);
+        let missing = WindowsPushSource::resolve(r".\missing".as_ref(), src.as_os_str()).unwrap();
+        assert!(matches!(
+            missing.plan(None),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
     }
 }
