@@ -276,7 +276,7 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
     }
     // SAFETY: a successful NtCreateFile returned this handle, owned by no one.
     let child = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
-    // A nonzero success status such as STATUS_REPARSE is not a plain open.
+    // STATUS_REPARSE can indicate success without opening or creating the requested file.
     if code != 0 || status.information != expected {
         return Err(io::ErrorKind::Unsupported.into());
     }

@@ -72,7 +72,6 @@ unsafe extern "system" {
 pub(crate) struct Descriptor(*mut c_void);
 
 impl Descriptor {
-    /// Builds `O:<sid>D:P(A;;FA;;;<sid>)` to pass in OBJECT_ATTRIBUTES on FILE_CREATE.
     pub(crate) fn private(account: &Account) -> io::Result<Self> {
         let mut text = ptr::null_mut();
         // SAFETY: Account stores the token SID with DWORD alignment and the
