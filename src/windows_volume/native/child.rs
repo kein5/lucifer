@@ -25,7 +25,7 @@ use crate::{
 
 const DELETE: u32 = 0x0001_0000;
 const FILE_RENAME_INFORMATION: i32 = 10;
-const READ_CONTROL: u32 = 0x0002_0000;
+pub(super) const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
 const FILE_SHARE_DELETE: u32 = 0x4;
@@ -298,7 +298,12 @@ impl<'a> StageFile<'a> {
     }
 }
 
+pub(super) fn open_profile_directory(parent: BorrowedHandle<'_>, name: &str) -> io::Result<File> {
+    open(parent, name, Operation::ProfileDirectory)
+}
+
 enum Operation<'a> {
+    ProfileDirectory,
     Existing(ChildKind, Option<&'a Account>),
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
@@ -314,6 +319,7 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
     }
     require_case_insensitive(parent)?;
     let (kind, private, descriptor, held) = match operation {
+        Operation::ProfileDirectory => (ChildKind::Directory, None, None, None),
         Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
@@ -368,7 +374,11 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
         ChildKind::Source => (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE, FILE_SHARE_READ),
     };
     let mut handle: RawHandle = null_mut();
-    let security_access = if private.is_some() { READ_CONTROL } else { 0 };
+    let security_access = if private.is_some() || matches!(operation, Operation::ProfileDirectory) {
+        READ_CONTROL
+    } else {
+        0
+    };
     let mut status = IoStatusBlock {
         status: 0,
         information: 0,
@@ -731,6 +741,36 @@ mod tests {
         let mut contents = Vec::new();
         reopened.read_to_end(&mut contents).unwrap();
         assert_eq!(contents, b"original");
+    }
+
+    #[test]
+    fn profile_chain_holds_ancestors_and_leaf_until_drop() {
+        let scratch = Scratch::new("profile");
+        let leaf = scratch.0.join("dir");
+        let canonical = leaf.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let chain = crate::windows_volume::ProfileChain::open_path(path).unwrap();
+        assert_eq!(chain.ancestors().count(), path.iter().count() - 2);
+        let account = Account::current().unwrap();
+        for handle in chain.ancestors().chain([chain.profile()]) {
+            if let Err(error) = crate::windows_acl::require_private_acl(handle, &account) {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(error.raw_os_error(), None);
+            }
+        }
+        let mut file = open_child(chain.profile(), "file.txt", ChildKind::File).unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "contents");
+        drop(file);
+        for directory in [&scratch.0, &leaf] {
+            let error = open_with(directory, DELETE).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        }
+        drop(chain);
+        for directory in [&scratch.0, &leaf] {
+            open_with(directory, DELETE).unwrap();
+        }
     }
 
     #[test]
