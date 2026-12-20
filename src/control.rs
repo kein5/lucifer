@@ -473,7 +473,7 @@ mod tests {
             attempt: ATTEMPT,
             operation,
             name,
-            expected: None,
+            expected: (hello == HASH_PUSH_HELLO).then_some([7; 32]),
         };
         write_frame(&mut input, &request.encode()).unwrap();
         input
@@ -721,6 +721,13 @@ mod tests {
 
     #[test]
     fn interrupted_push_resumes_with_only_the_missing_tail() -> io::Result<()> {
+        for hashed in [false, true] {
+            resume_push(hashed)?;
+        }
+        Ok(())
+    }
+
+    fn resume_push(hashed: bool) -> io::Result<()> {
         use crate::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
 
         struct Limited<'a> {
@@ -745,17 +752,18 @@ mod tests {
         fs::write(dir.0.join("access"), "create\n")?;
         crate::linux::create_private(&account, c"principals")?
             .write_all(&[[1; 16], [2; 16]].concat())?;
+        let chunk = crate::layout::CHUNK_SIZE as usize;
+        let tail = 8192;
+        let mut payload = vec![1; chunk];
+        payload.resize(chunk + tail, 2);
+        let expected = hashed.then(|| *blake3::hash(&payload).as_bytes());
         let push = || AuthenticatedPush {
             initiator: &[1; 16],
             agent: &[2; 16],
             source: b"/client/source",
             remote: "result",
-            expected: None,
+            expected,
         };
-        let chunk = crate::layout::CHUNK_SIZE as usize;
-        let tail = 8192;
-        let mut payload = vec![1; chunk];
-        payload.resize(chunk + tail, 2);
         fs::write(dir.0.join("source"), &payload)?;
         let open = || RootedSource::plan(&account, "source", None);
         let pending = PendingJob::open(&account, b"resume")?;
@@ -927,6 +935,7 @@ mod tests {
             (PULL_HELLO, Operation::Push),
             (PULL_HELLO, Operation::QueryPush),
             (PUSH_HELLO, Operation::Pull),
+            (HASH_PUSH_HELLO, Operation::Pull),
         ] {
             let input = request(hello, operation, "data");
             let mut output = Vec::new();

@@ -10,7 +10,10 @@ case "$2" in
         printf "\000\000\000\006XFER\001\011\000\000\000\041\002abcdefghijklmnopABCDEFGHIJKLMNOP"
         exit 0 ;;
     capture) /usr/bin/tee "$HOME/request" | "$XFER" agent --stdio; exit $? ;;
-    configured) /usr/bin/dd bs=1 count=10 of="$HOME/hello" 2>/dev/null; exit 1 ;;
+    configured)
+        /usr/bin/dd bs=1 count=10 of="$HOME/hello" 2>/dev/null || exit 1
+        if [ "$OLD_AGENT" = 1 ]; then printf "\000\000\000\006XFER\001\001"; fi
+        exit 1 ;;
     incompatible) /usr/bin/dd bs=1 count=10 of=/dev/null 2>/dev/null; printf "\000\000\000\006XFER\002\001"; exit 8 ;;
     noisy) printf 'banner' ;;
     missing) echo secret >&2; exit 127 ;;

@@ -1002,6 +1002,12 @@ fn authenticated_pull_reads_only_for_its_unstarted_job_and_stays_locked_on_refus
 
 #[test]
 fn interrupted_pull_requires_the_saved_manifest_and_skips_checkpointed_data() {
+    for expected in [None, Some(*blake3::hash(b"abc").as_bytes())] {
+        resume_pull(expected);
+    }
+}
+
+fn resume_pull(expected: Option<lucifer_xfer::manifest::Digest>) {
     use lucifer_xfer::{
         chunk,
         initiator::{AuthenticatedPull, ResumePullError, StartedPull},
@@ -1023,7 +1029,7 @@ fn interrupted_pull_requires_the_saved_manifest_and_skips_checkpointed_data() {
         initiator: b"alice",
         agent: b"server",
         source: b"source",
-        expected: None,
+        expected,
     };
     let pending = open();
     let attempt = pending.new_attempt().unwrap();

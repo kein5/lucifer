@@ -118,7 +118,8 @@ return `4`.
 A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
 
 Configured CLI transfers first require an exact progress feature echo
-(`0x13` for pull or `0x15` for push and queries). Upgrade both ends if an
+(`0x13` for pull, `0x15` for ordinary push and queries, or `0x35` for push
+and queries with `--hash`). Upgrade both ends if an
 older agent refuses this exchange. The agent wraps its subsequent output
 in length-prefixed records, including work counts bound to the job, nonce
 and request number. The following feature bytes describe the inner exchange.
@@ -172,7 +173,7 @@ If SSH fails after confirmation, the CLI reports completion and returns
 With `--hash`, push and its result query require the agent to echo inner
 feature `0x25` before the CLI sends the request. The request includes the
 32-byte expected digest between the operation and the remote name.
-An older agent cannot start this transfer. Pull checks the expectation
+An older agent causes exit code `8` before transfer. Pull checks the expectation
 locally and keeps the same request format.
 
 For a new push, the initiator appends a 32-byte BLAKE3 digest to the
@@ -185,9 +186,10 @@ or an older, shorter `SRCE` stops the push before the manifest. SSH and
 the account policy still determine access.
 
 If the index contains a start record, `push` sends a result query over SSH
-without opening the source. Without a configured pair, the agent refuses the
-query. The CLI reports an unknown outcome and exits with code `4`, even if
-SSH fails.
+without opening the source. Without a configured pair, the CLI stops a
+query with `--hash` locally. The agent refuses an ordinary query without
+a pair. In either case the CLI reports an unknown outcome and exits with
+code `4`.
 
 For a configured alias, the CLI first checks the saved plan against the
 pair, the source path and the remote name. A mismatch stops the query before
@@ -204,7 +206,8 @@ request stream here ends the query without transferring data.
 After `DONE`, the CLI prints the original job ID and digest and exits with
 code `0`. If SSH then fails, it still reports completion and returns `4`.
 An expired receipt, a changed final file or a failed query leaves the
-outcome unknown with code `4`.
+outcome unknown with code `4`. If the agent rejects the progress feature
+for a query with `--hash`, the outcome stays unknown with code `8`.
 
 After `STAG` 3, the CLI sends `STRT` 4 on the same stream. The agent locks
 the destination again, checks the journal and requires the final name to

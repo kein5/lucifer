@@ -55,3 +55,25 @@ fn agent_rejects_incompatible_hello_before_reading_a_request() {
     assert_eq!(output.status.code(), Some(8));
     assert_eq!(output.stdout, HELLO);
 }
+
+#[test]
+fn hashed_push_requires_a_matching_greeting_and_a_complete_digest() {
+    let hash = b"\0\0\0\x06XFER\x01\x25";
+    for feature in [0x13, 0x15] {
+        let mut outer = HELLO.to_vec();
+        outer[9] = feature;
+        let output = agent(&[outer.as_slice(), hash].concat());
+        assert_eq!(output.status.code(), Some(8));
+        assert_eq!(output.stdout, outer);
+    }
+
+    let mut request = hash.to_vec();
+    request.extend(72u32.to_be_bytes());
+    request.extend([7; 32]);
+    request.extend(1u64.to_be_bytes());
+    request.push(1);
+    request.extend([b'a'; 31]);
+    let output = agent(&request);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.stdout, hash);
+}

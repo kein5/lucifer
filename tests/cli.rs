@@ -529,6 +529,17 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
         .unwrap();
     assert_eq!(rejected.status.code(), Some(5));
     assert!(!hello.exists());
+    let hash = format!("blake3:{}", blake3::hash(b"file"));
+    let failed = xfer()
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("OLD_AGENT", "1")
+        .args(["push", "--hash", &hash, "source", "configured:file"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(8));
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x35");
+    fs::remove_file(&hello).unwrap();
     let failed = run(push);
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());

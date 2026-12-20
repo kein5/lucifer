@@ -1,7 +1,7 @@
 use lucifer_xfer::valid_name;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
-    control::{self, Operation},
+    control::{self, Operation, progress::Transfer},
     initiator::{PendingJob, open_index_directory, valid_local_path},
     manifest::Digest,
     recovery::{
@@ -302,7 +302,7 @@ fn source_failure(source: lucifer_xfer::sender::linux::Error, operation: &str) -
             diagnostic(9, &format!("cannot read {operation} source"))
         }
         Error::Plan(plan::Error::ExpectationMismatch) => {
-            diagnostic(5, "push source does not match --hash")
+            diagnostic(5, &format!("{operation} source does not match --hash"))
         }
         Error::Plan(_) => diagnostic(5, &format!("invalid {operation} manifest")),
         Error::Send(_) => diagnostic(4, &format!("{operation} exchange failed")),
@@ -463,7 +463,7 @@ fn push(
     };
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
     let (child, mut input, mut output) =
-        match session::open(alias, Some((Operation::Push, attempt))) {
+        match session::open(alias, Some((Transfer::push(expected), attempt))) {
             Ok(streams) => streams,
             Err(e) => return preparation_failure(e.kind(), true, "push"),
         };
@@ -582,8 +582,11 @@ fn recover_push(
         return unknown(4, "push result query failed");
     };
     let (mut child, mut input, mut output) =
-        match session::open(alias, Some((Operation::QueryPush, query.attempt()))) {
+        match session::open(alias, Some((Transfer::push(expected), query.attempt()))) {
             Ok(streams) => streams,
+            Err(error) if expected.is_some() && error.kind() == std::io::ErrorKind::Unsupported => {
+                return unknown(8, "unsupported SSH agent protocol");
+            }
             Err(_) => return unknown(4, "push completion unconfirmed"),
         };
 
@@ -612,7 +615,7 @@ fn open_pull(
 ) -> Result<(Child, Input, Output), ExitCode> {
     let _ = writeln!(std::io::stderr(), "xfer: job {:032x}", attempt.job);
     let (child, mut input, mut output) =
-        session::open(alias, Some((Operation::Pull, attempt))).map_err(failure)?;
+        session::open(alias, Some((Transfer::Pull, attempt))).map_err(failure)?;
 
     if let Err(error) = control::initiate_pull(&mut input, &mut output, attempt, name) {
         drop(output);
