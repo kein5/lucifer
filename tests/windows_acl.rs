@@ -206,6 +206,10 @@ fn parent_lock_requires_a_private_acl_and_contends_until_drop() {
     set_acl(&path, "D:P(A;;FA;;;USER)(A;;FR;;;SY)");
     assert_eq!(acquire().unwrap_err().kind(), ErrorKind::PermissionDenied);
     set_acl(&path, PRIVATE);
+    fs::write(&path, b"occupied").unwrap();
+    assert_eq!(acquire().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&path).unwrap(), b"occupied");
+    fs::write(&path, b"").unwrap();
     let held = acquire().unwrap();
     assert_eq!(acquire().unwrap_err().kind(), ErrorKind::WouldBlock);
     drop(held);
