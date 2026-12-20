@@ -62,7 +62,11 @@ mod native {
 
     use super::capacity::FullSizeInformation;
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
-    use crate::{layout::Layout, windows_account::Account};
+    use crate::{
+        layout::Layout,
+        windows_account::Account,
+        windows_acl::{require_ancestor_acl, require_profile_acl},
+    };
     use std::{
         ffi::{OsString, c_void},
         fs::{File, OpenOptions},
@@ -155,7 +159,7 @@ mod native {
     }
 
     /// Keeps the resolved profile and its ancestors open without delete sharing.
-    /// Callers must still check ancestor trust and the profile ACL before use.
+    /// Opening checks the ACLs under the deployment assumption of stable OS ancestors.
     pub struct ProfileChain {
         root: VolumeRoot,
         ancestors: Vec<File>,
@@ -164,7 +168,12 @@ mod native {
 
     impl ProfileChain {
         pub fn open(account: &Account) -> io::Result<Self> {
-            Self::open_path(account.profile())
+            let chain = Self::open_path(account.profile())?;
+            for ancestor in chain.ancestors() {
+                require_ancestor_acl(ancestor, account)?;
+            }
+            require_profile_acl(chain.profile(), account)?;
+            Ok(chain)
         }
 
         fn open_path(path: &Path) -> io::Result<Self> {

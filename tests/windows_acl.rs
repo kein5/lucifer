@@ -2,7 +2,7 @@
 
 use lucifer_xfer::{
     windows_account::Account,
-    windows_acl::{require_private_acl, require_profile_acl},
+    windows_acl::{require_ancestor_acl, require_private_acl, require_profile_acl},
     windows_volume::{ChildKind, ParentLock, open_child, open_private_child},
 };
 use std::{
@@ -213,7 +213,7 @@ fn parent_lock_requires_a_private_acl_and_contends_until_drop() {
 }
 
 #[test]
-fn profile_acl_distinguishes_readers_from_directory_mutators() {
+fn profile_and_ancestor_acls_distinguish_creation_from_replacement() {
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-profile-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -224,15 +224,26 @@ fn profile_acl_distinguishes_readers_from_directory_mutators() {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(&fixture.0)
         .unwrap();
+    let ancestor = || require_ancestor_acl(directory.as_handle(), &account);
     let check = || require_profile_acl(directory.as_handle(), &account);
     set_acl(&fixture.0, "D:P(A;OICI;FA;;;USER)(A;;FRFX;;;OTHER)");
     check().unwrap();
+    ancestor().unwrap();
     assert_eq!(
         require_private_acl(directory.as_handle(), &account)
             .unwrap_err()
             .kind(),
         ErrorKind::PermissionDenied
     );
+    for grant in ["(A;;0x6;;;OTHER)", "(A;OICIIO;FA;;;OTHER)"] {
+        set_acl(&fixture.0, &format!("D:P(A;;FA;;;USER){grant}"));
+        ancestor().unwrap();
+        assert_eq!(
+            check().unwrap_err().kind(),
+            ErrorKind::PermissionDenied,
+            "{grant}"
+        );
+    }
     for grant in [
         "0x40;;;OTHER",
         "SD;;;OTHER",
@@ -243,6 +254,11 @@ fn profile_acl_distinguishes_readers_from_directory_mutators() {
         "FA;;;BA",
     ] {
         set_acl(&fixture.0, &format!("D:P(A;;FA;;;USER)(A;;{grant})"));
+        assert_eq!(
+            ancestor().unwrap_err().kind(),
+            ErrorKind::PermissionDenied,
+            "{grant}"
+        );
         assert_eq!(
             check().unwrap_err().kind(),
             ErrorKind::PermissionDenied,
