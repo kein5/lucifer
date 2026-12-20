@@ -10,7 +10,7 @@ use crate::recovery::{
     checkpoint::{
         Coordinator,
         batch::Attempt,
-        confirmation::{self, QueryResult},
+        confirmation::QueryResult,
         publication::{
             Completion,
             linux::{
@@ -675,21 +675,13 @@ impl StartedPush<'_> {
         {
             return Ok(());
         }
-        let manifest = &self.plan.manifest;
-        confirmation::write_start(output, self.attempt, 4, manifest.id())
-            .map_err(StdioError::OutcomeUnknown)?;
-        let ready = confirmation::read_result(input, self.attempt, 4, manifest)
-            .map_err(StdioError::OutcomeUnknown)?;
-        if ready != QueryResult::Staging {
-            return Err(StdioError::OutcomeUnknown(
-                io::ErrorKind::InvalidData.into(),
-            ));
-        }
-        let source = open_source().map_err(StdioError::Source)?;
-        if source.canonical() != manifest.canonical() {
-            return Err(StdioError::Source(SenderError::Changed));
-        }
-        source.transfer_over_stdio(self.attempt, 5, input, output)
+        RootedSource::resume_staged_push(
+            self.attempt,
+            &self.plan.manifest,
+            input,
+            output,
+            open_source,
+        )
     }
 
     fn query(&self, input: &mut impl Read, output: &mut impl Write) -> io::Result<QueryResult> {

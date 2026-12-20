@@ -89,3 +89,36 @@ fn push_rejects_reused_control_numbers_before_sending_the_manifest() -> io::Resu
     }
     Ok(())
 }
+
+#[test]
+fn resume_requires_fresh_staging_before_reopening_and_rejects_a_changed_source() -> io::Result<()> {
+    let saved = RootedSource::plan_local(Path::new("Cargo.toml"), None).unwrap();
+    let manifest = Manifest::parse(saved.canonical(), None).unwrap();
+    let attempt = Attempt { job: 1, nonce: 2 };
+    for number in [3, 4] {
+        let mut input = Vec::new();
+        confirmation::write_staging(&mut input, attempt, number, &manifest)?;
+        let mut output = Vec::new();
+        let result = RootedSource::resume_staged_push(
+            attempt,
+            &manifest,
+            &mut &input[..],
+            &mut output,
+            || {
+                assert_eq!(number, 4, "replayed STAG 3 opened the source");
+                RootedSource::plan_local(Path::new("src/lib.rs"), None)
+            },
+        );
+        if number == 3 {
+            assert!(
+                matches!(result, Err(StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::InvalidData)
+            );
+        } else {
+            assert!(matches!(result, Err(StdioError::Source(Error::Changed))));
+        }
+        let mut replies = &output[..];
+        confirmation::read_start(&mut replies, attempt, 4, manifest.id())?;
+        assert!(replies.is_empty());
+    }
+    Ok(())
+}

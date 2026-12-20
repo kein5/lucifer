@@ -79,7 +79,7 @@ impl<'a> Manifest<'a> {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn canonical(&self) -> &[u8] {
         self.canonical
     }
