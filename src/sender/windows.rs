@@ -1,4 +1,5 @@
 pub use super::SourceError as Error;
+pub use super::stdio::StdioError;
 use super::{Attempt, Sender};
 use crate::{
     layout::Layout,
