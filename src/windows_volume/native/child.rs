@@ -129,8 +129,10 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Open the single component `name` of `parent` for reading, held without
-/// delete sharing. Refuse reparse points, delete-pending objects, the other
+/// Open one component of `parent` for reading. All kinds share reads and
+/// deny delete sharing. Only [`ChildKind::Source`] denies write sharing
+/// (docs/windows-020.md, Resolve step 5).
+/// Refuse reparse points, delete-pending objects, the wrong
 /// object type, remote or non-disk devices and a different volume.
 /// Require case-insensitive directories on both sides of the open.
 pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io::Result<File> {
