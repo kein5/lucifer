@@ -25,21 +25,20 @@ pub fn copy_request(
 }
 
 #[cfg(any(windows, test))]
-pub fn windows_copy_request(
-    direction: Direction,
+pub fn windows_absolute_local(
     local: &std::ffi::OsStr,
     cwd: &std::ffi::OsStr,
-    alias: &str,
-    remote: &str,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<String> {
     use crate::windows_path::{local_parts, under_directory};
     let (drive, name) = local_parts(local).ok_or(io::ErrorKind::InvalidInput)?;
     let (drive, name) = match drive {
         Some(drive) => (drive, name.replace('\\', "/")),
         None => under_directory(cwd, name).ok_or(io::ErrorKind::InvalidInput)?,
     };
-    let absolute = format!("{}:/{name}", char::from(drive.to_ascii_uppercase()));
-    Ok(copy_request(direction, absolute.as_bytes(), alias, remote))
+    Ok(format!(
+        "{}:/{name}",
+        char::from(drive.to_ascii_uppercase())
+    ))
 }
 
 pub fn record(id: [u8; 16], request: &[u8]) -> Vec<u8> {
@@ -147,15 +146,53 @@ impl JobState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::push_binding::{self, Principals};
+    use crate::recovery::checkpoint::batch::Attempt;
+
+    #[test]
+    fn windows_push_binds_the_requested_absolute_path() {
+        let absolute = windows_absolute_local(r".\猫".as_ref(), r"d:\a".as_ref()).unwrap();
+        let request = copy_request(Direction::Push, absolute.as_bytes(), "h", "in");
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let mut reply = Vec::new();
+        reply.extend(60u32.to_be_bytes());
+        reply.extend(1u128.to_be_bytes());
+        reply.extend(2u128.to_be_bytes());
+        reply.extend(1u64.to_be_bytes());
+        reply.extend(b"PRNT");
+        reply.extend([7; 16]);
+        let principals = Principals {
+            initiator: b"client",
+            agent: b"server",
+        };
+        let mut output = Vec::new();
+        let binding = push_binding::initiate(
+            attempt,
+            principals,
+            absolute.as_bytes(),
+            &mut &reply[..],
+            &mut output,
+        )
+        .unwrap();
+        let len = u64::from_be_bytes(request[5..13].try_into().unwrap()) as usize;
+        let requested = &request[13..13 + len];
+        assert_eq!(requested, "D:/a/猫".as_bytes());
+        assert_eq!(&output[44..48], b"SRCE");
+        assert_eq!(
+            output[48..80],
+            blake3::derive_key("lucifer xfer push source v1", requested)
+        );
+        assert_eq!(binding.parent, [7; 16]);
+        assert_eq!(binding.source, output[48..80]);
+    }
 
     #[test]
     fn windows_retries_use_the_same_absolute_utf8_request() {
         let expected =
             b"LRQ1\x02\0\0\0\0\0\0\0\x08D:/a/\xe7\x8c\xab\0\0\0\0\0\0\0\x01h\0\0\0\0\0\0\0\x02in";
         for local in [r"d:\a\猫", "D:/a/猫", r".\猫"] {
-            let bytes =
-                windows_copy_request(Direction::Pull, local.as_ref(), r"d:\a".as_ref(), "h", "in")
-                    .unwrap();
+            let absolute = windows_absolute_local(local.as_ref(), r"d:\a".as_ref()).unwrap();
+            let bytes = copy_request(Direction::Pull, absolute.as_bytes(), "h", "in");
             assert_eq!(bytes, expected);
         }
     }
