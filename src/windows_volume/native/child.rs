@@ -228,7 +228,24 @@ pub fn create_metadata_directory(
 
 /// Open an existing `.lucifer` under a trusted parent and verify its private ACL.
 pub fn open_metadata_directory(parent: BorrowedHandle<'_>, account: &Account) -> io::Result<File> {
-    open(parent, METADATA_DIRECTORY, Operation::OpenMetadata(account))
+    open(
+        parent,
+        METADATA_DIRECTORY,
+        Operation::OpenMetadata(account, None),
+    )
+}
+
+pub(super) fn recheck_metadata_directory(
+    parent: BorrowedHandle<'_>,
+    metadata: &File,
+    account: &Account,
+) -> io::Result<()> {
+    open(
+        parent,
+        METADATA_DIRECTORY,
+        Operation::OpenMetadata(account, Some(metadata)),
+    )
+    .map(drop)
 }
 
 /// Check that `name` under `parent` is still the held private `file`.
@@ -328,7 +345,7 @@ enum Operation<'a> {
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
     CreateMetadata(&'a Account),
-    OpenMetadata(&'a Account),
+    OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
 }
@@ -336,7 +353,7 @@ enum Operation<'a> {
 fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io::Result<File> {
     let stage = matches!(operation, Operation::CreateStage(_));
     let valid_name = match operation {
-        Operation::CreateMetadata(_) | Operation::OpenMetadata(_) => name == METADATA_DIRECTORY,
+        Operation::CreateMetadata(_) | Operation::OpenMetadata(..) => name == METADATA_DIRECTORY,
         Operation::CreateStage(_) | Operation::RecheckStage(..) => true,
         _ => single_component(name),
     };
@@ -359,7 +376,7 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
             Some(Descriptor::private(account)?),
             None,
         ),
-        Operation::OpenMetadata(account) => (ChildKind::Directory, Some(account), None, None),
+        Operation::OpenMetadata(account, held) => (ChildKind::Directory, Some(account), None, held),
         Operation::RecheckStage(file, account) | Operation::RecheckFinal(file, account) => {
             (ChildKind::File, Some(account), None, Some(file))
         }
