@@ -3,7 +3,7 @@
 //! before using a child for transfer (docs/windows-020.md, Resolve steps 1, 3 and 4).
 
 #[cfg(windows)]
-pub use native::{ChildKind, VolumeRoot, open_child};
+pub use native::{ChildKind, VolumeRoot, open_child, open_private_child};
 
 const FILE_DEVICE_DISK: u32 = 0x7;
 const FILE_REMOTE_DEVICE: u32 = 0x10;
@@ -48,7 +48,7 @@ fn ntfs(name: &[u16]) -> bool {
 #[cfg(windows)]
 mod native {
     mod child;
-    pub use child::{ChildKind, open_child};
+    pub use child::{ChildKind, open_child, open_private_child};
 
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use std::{
