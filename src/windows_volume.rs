@@ -7,8 +7,8 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    ChildKind, IndexChain, LockedJob, ParentLock, PendingJob, ProfileChain, ProfileError,
-    ProfileLocation, VolumeRoot, open_child, open_private_child,
+    ChildKind, IndexChain, LockedJob, OpenPushError, ParentLock, PendingJob, ProfileChain,
+    ProfileError, ProfileLocation, VolumeRoot, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -254,6 +254,13 @@ mod native {
         state: JobState,
     }
 
+    #[derive(Debug)]
+    pub enum OpenPushError {
+        Index(io::Error),
+        HashConflict { started: bool },
+        SavedPushMismatch,
+    }
+
     impl PendingJob<'_> {
         pub fn job(&self) -> u128 {
             self.id
@@ -413,6 +420,44 @@ mod native {
                 id,
                 state,
             })
+        }
+
+        /// Lock the job for this push and route its retry before connecting.
+        /// Supply a validated alias and remote path and the authenticated principals.
+        /// Neither route opens the source.
+        /// Keep the job locked through transfer or query and check PRNT on query.
+        pub fn open_push<'a>(
+            &'a self,
+            account: &'a Account,
+            source: &job_format::WindowsPushSource,
+            alias: &str,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+            principals: crate::push_binding::Principals<'_>,
+        ) -> Result<(PendingJob<'a>, job_format::Retry), OpenPushError> {
+            let job = self
+                .open_pending_job(account, &source.request(alias, remote))
+                .map_err(OpenPushError::Index)?;
+            let retry = job.state.retry(expected).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    OpenPushError::HashConflict {
+                        started: matches!(job.state, JobState::Started(_)),
+                    }
+                } else {
+                    OpenPushError::Index(error)
+                }
+            })?;
+            if retry == job_format::Retry::Query {
+                let plan = job
+                    .state
+                    .plan()
+                    .and_then(|plan| plan.ok_or(io::ErrorKind::InvalidData.into()))
+                    .map_err(OpenPushError::Index)?;
+                principals
+                    .check_saved_push(job.id, &source.source_id(), remote, expected, &plan)
+                    .map_err(|_| OpenPushError::SavedPushMismatch)?;
+            }
+            Ok((job, retry))
         }
 
         /// Check every ancestor before looking for an existing index directory.
