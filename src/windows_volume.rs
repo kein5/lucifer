@@ -239,17 +239,28 @@ mod native {
 
     #[must_use = "dropping the guard releases the job lock"]
     pub struct LockedJob<'a> {
-        _chain: &'a IndexChain,
+        chain: &'a IndexChain,
+        account: &'a Account,
+        name: String,
         file: File,
     }
 
     impl LockedJob<'_> {
-        pub fn io(&mut self) -> impl io::Read + io::Write + io::Seek + '_ {
-            &mut self.file
+        fn recheck(&self) -> io::Result<()> {
+            let directory = self.chain.index_directory();
+            require_private_acl(directory, self.account)?;
+            recheck_final(directory, &self.name, &self.file, self.account)
+        }
+
+        pub fn io(&mut self) -> io::Result<impl io::Read + io::Write + io::Seek + '_> {
+            self.recheck()?;
+            Ok(&mut self.file)
         }
 
         pub fn sync_all(&self) -> io::Result<()> {
-            self.file.sync_all()
+            self.recheck()?;
+            self.file.sync_all()?;
+            self.recheck()
         }
     }
 
@@ -262,11 +273,11 @@ mod native {
     impl IndexChain {
         /// Lock an existing job without waiting. Supply the canonical request
         /// bytes without the attempt nonce. Only a missing job returns None.
-        pub fn lock_job(
-            &self,
-            account: &Account,
+        pub fn lock_job<'a>(
+            &'a self,
+            account: &'a Account,
             request: &[u8],
-        ) -> io::Result<Option<LockedJob<'_>>> {
+        ) -> io::Result<Option<LockedJob<'a>>> {
             if request.is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -277,9 +288,13 @@ mod native {
                 return Ok(None);
             };
             file.try_lock()?;
-            let guard = LockedJob { _chain: self, file };
-            require_private_acl(directory, account)?;
-            recheck_final(directory, &name, &guard.file, account)?;
+            let guard = LockedJob {
+                chain: self,
+                account,
+                name,
+                file,
+            };
+            guard.recheck()?;
             Ok(Some(guard))
         }
 
