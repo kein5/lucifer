@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(windows)]
+pub mod windows;
 
 use crate::manifest::Manifest;
 use crate::recovery::checkpoint::batch::{Attempt, Request};
@@ -16,6 +18,40 @@ pub enum Error {
     SourceChanged,
     Io(io::Error),
     Transport(io::Error),
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Debug)]
+pub enum SourceError {
+    Io(io::Error),
+    Unsupported,
+    Changed,
+    Plan(crate::plan::Error),
+    Send(Error),
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn transfer_planned(
+    file: &mut std::fs::File,
+    encoded: &[u8],
+    attempt: Attempt,
+    send: impl FnOnce(&mut Sender<'_, std::fs::File>) -> Result<(), Error>,
+    recheck: impl FnOnce(&std::fs::File) -> Result<(), SourceError>,
+) -> Result<crate::recovery::checkpoint::SourceConfirmation, SourceError> {
+    use crate::{plan, recovery::checkpoint::SourceConfirmation};
+
+    let manifest =
+        Manifest::parse(encoded, None).map_err(|e| SourceError::Plan(plan::Error::Manifest(e)))?;
+    let mut sender = Sender::new(file, &manifest, attempt);
+    send(&mut sender).map_err(SourceError::Send)?;
+    if matches!(sender.state, State::Closed) {
+        return Err(SourceError::Send(Error::Inactive));
+    }
+    recheck(file)?;
+    Ok(SourceConfirmation {
+        attempt,
+        manifest_id: manifest.id(),
+    })
 }
 
 enum State {

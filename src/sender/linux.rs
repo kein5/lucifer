@@ -13,14 +13,7 @@ use std::{
     os::unix::fs::MetadataExt,
 };
 
-#[derive(Debug)]
-pub enum Error {
-    Io(io::Error),
-    Unsupported,
-    Changed,
-    Plan(plan::Error),
-    Send(super::Error),
-}
+pub use super::SourceError as Error;
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
@@ -87,23 +80,13 @@ impl Source {
         send: impl FnOnce(&mut Sender<'_, File>) -> Result<(), super::Error>,
         lookup: impl FnOnce() -> io::Result<Metadata>,
     ) -> Result<SourceConfirmation, Error> {
-        let manifest = Manifest::parse(&self.encoded, None)
-            .map_err(|e| Error::Plan(plan::Error::Manifest(e)))?;
-        let mut sender = Sender::new(&mut self.file, &manifest, attempt);
-        send(&mut sender).map_err(Error::Send)?;
-        if matches!(sender.state, super::State::Closed) {
-            return Err(Error::Send(super::Error::Inactive));
-        }
-        self.before
-            .check(&self.file.metadata().map_err(Error::Io)?)?;
-        let fresh = lookup().map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => Error::Changed,
-            _ => Error::Io(e),
-        })?;
-        self.before.check(&fresh)?;
-        Ok(SourceConfirmation {
-            attempt,
-            manifest_id: manifest.id(),
+        super::transfer_planned(&mut self.file, &self.encoded, attempt, send, |file| {
+            self.before.check(&file.metadata().map_err(Error::Io)?)?;
+            let fresh = lookup().map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => Error::Changed,
+                _ => Error::Io(e),
+            })?;
+            self.before.check(&fresh)
         })
     }
 }
