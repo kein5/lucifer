@@ -5,6 +5,7 @@ use std::{env, path::Path, process::Command};
 
 #[test]
 fn account_ignores_environment_overrides() {
+    const CHILD_VERIFIED: i32 = 42;
     const PROFILE: &str = "XFER_TEST_EXPECTED_PROFILE";
     const SID: &str = "XFER_TEST_EXPECTED_SID";
     let account = Account::current().unwrap();
@@ -16,7 +17,7 @@ fn account_ignores_environment_overrides() {
     if let Some(expected) = env::var_os(PROFILE) {
         assert_eq!(account.profile(), Path::new(&expected));
         assert_eq!(format!("{sid:?}"), env::var(SID).unwrap());
-        return;
+        std::process::exit(CHILD_VERIFIED);
     }
 
     let decoy = account.profile().join("xfer-decoy");
@@ -30,5 +31,5 @@ fn account_ignores_environment_overrides() {
         .env("HOMEPATH", r"\xfer-decoy")
         .status()
         .unwrap();
-    assert!(status.success());
+    assert_eq!(status.code(), Some(CHILD_VERIFIED));
 }

@@ -84,11 +84,27 @@ impl Account {
         {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: A successful TokenUser query points to a valid SID inside
-        // info. Copy it before moving or dropping the buffer.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(info.user.sid, GetLengthSid(info.user.sid) as usize)
-        };
+        let start = info
+            .user
+            .sid
+            .addr()
+            .wrapping_sub(ptr::addr_of!(info).addr());
+        let written = written as usize;
+        if written > size_of::<TokenUserBuffer>()
+            || start < size_of::<TokenUser>()
+            || start > written.saturating_sub(8)
+            || !start.is_multiple_of(4)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: TokenUser returned a valid SID. Its fixed header lies in
+        // the buffer and GetLengthSid reads the subauthority count.
+        let len = unsafe { GetLengthSid(info.user.sid) } as usize;
+        if !(8..=SECURITY_MAX_SID_SIZE).contains(&len) || len > written - start {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: The entire SID lies within the live query buffer.
+        let bytes = unsafe { std::slice::from_raw_parts(info.user.sid, len) };
         let mut sid = Sid([0; SECURITY_MAX_SID_SIZE]);
         sid.0[..bytes.len()].copy_from_slice(bytes);
         Ok(Self {
@@ -162,13 +178,18 @@ mod tests {
     fn refuse_even_the_same_user_while_impersonating() {
         const SECURITY_IMPERSONATION: i32 = 2;
         Account::current().unwrap();
-        // SAFETY: Both calls operate on this test thread alone.
-        let result = unsafe {
-            assert_ne!(ImpersonateSelf(SECURITY_IMPERSONATION), 0);
-            let result = Account::current();
-            assert_ne!(RevertToSelf(), 0);
-            result
-        };
+        struct Revert;
+        impl Drop for Revert {
+            fn drop(&mut self) {
+                // SAFETY: The guard stays on the impersonating test thread.
+                assert_ne!(unsafe { RevertToSelf() }, 0);
+            }
+        }
+        // SAFETY: ImpersonateSelf affects only the calling thread.
+        assert_ne!(unsafe { ImpersonateSelf(SECURITY_IMPERSONATION) }, 0);
+        let guard = Revert;
+        let result = Account::current();
+        drop(guard);
         assert_eq!(result.err().unwrap().kind(), ErrorKind::PermissionDenied);
         Account::current().unwrap();
     }
