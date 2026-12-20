@@ -153,6 +153,19 @@ mod native {
             file.try_lock()?;
             Ok(Self { file })
         }
+
+        /// Lock first, then verify that the trusted parent's private `.lucifer`
+        /// still names `metadata`. Keep the directory and its ancestors open
+        /// while holding the guard.
+        pub fn try_acquire_checked(
+            parent: BorrowedHandle<'_>,
+            metadata: &File,
+            account: &Account,
+        ) -> io::Result<Self> {
+            let guard = Self::try_acquire(metadata.as_handle(), account)?;
+            child::recheck_metadata_directory(parent, metadata, account)?;
+            Ok(guard)
+        }
     }
 
     impl Drop for ParentLock {

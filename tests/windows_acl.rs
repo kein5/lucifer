@@ -108,9 +108,22 @@ fn metadata_directory_is_exclusive_private_and_reserved() {
     let reopened = reopen().unwrap();
     drop(metadata);
     drop(ParentLock::try_acquire(reopened.as_handle(), &account).unwrap());
-    drop(reopened);
+    let nested = create_metadata_directory(reopened.as_handle(), &account).unwrap();
+    create_private_file(nested.as_handle(), "lock", &account).unwrap();
+    let acquire =
+        |metadata| ParentLock::try_acquire_checked(parent.as_handle(), metadata, &account);
+    assert_eq!(acquire(&nested).unwrap_err().kind(), ErrorKind::InvalidData);
+    let guard = ParentLock::try_acquire_checked(reopened.as_handle(), &nested, &account).unwrap();
+    assert_eq!(acquire(&nested).unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(guard);
+    drop(acquire(&reopened).unwrap());
+
     set_acl(&dir.join(".lucifer"), "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
     assert_eq!(reopen().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(
+        acquire(&reopened).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
 }
 
 #[test]
