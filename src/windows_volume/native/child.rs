@@ -1225,6 +1225,8 @@ mod tests {
         let job = open();
         assert_eq!(job.job(), id);
         assert!(matches!(job.state(), JobState::Planned(saved) if saved == &plan));
+        let transfer = job.new_attempt().unwrap();
+        assert_eq!(transfer.job, id);
         let started = job.record_start().unwrap();
         assert!(
             matches!(chain.lock_job(&account, b"push"), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
@@ -1234,6 +1236,9 @@ mod tests {
         let job = open();
         assert_eq!(job.job(), id);
         assert!(matches!(job.state(), JobState::Started(saved) if saved == &plan));
+        let query = job.new_attempt().unwrap();
+        assert_eq!(query.job, id);
+        assert_ne!(query.nonce, transfer.nonce);
         let retry = job.save_plan(&binding, &encoded).unwrap();
         assert!(matches!(retry.record_start(), Err(e) if e.kind() == io::ErrorKind::AlreadyExists));
         assert!(matches!(open().state(), JobState::Started(saved) if saved == &plan));

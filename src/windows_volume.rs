@@ -70,7 +70,7 @@ mod native {
         account_format::PushPrincipals,
         job_format::{self, JobState},
         layout::Layout,
-        recovery::reconcile::Binding,
+        recovery::{checkpoint::batch::Attempt, reconcile::Binding},
         windows_account::{Account, random_bytes},
         windows_acl::{require_ancestor_acl, require_private_acl},
     };
@@ -257,6 +257,13 @@ mod native {
     impl PendingJob<'_> {
         pub fn job(&self) -> u128 {
             self.id
+        }
+
+        pub fn new_attempt(&self) -> io::Result<Attempt> {
+            Ok(Attempt {
+                job: self.id,
+                nonce: u128::from_be_bytes(random_bytes()?),
+            })
         }
 
         pub fn state(&self) -> &JobState {
