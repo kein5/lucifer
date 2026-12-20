@@ -1,3 +1,4 @@
+pub use crate::account_format::{Access, PushPrincipals};
 use crate::linux::{lookup, reopen_private, validate_directory};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -20,15 +21,6 @@ use std::{
     fs::File,
     io::{self, Read, Write},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    /// Serve pulls only.
-    Read,
-    /// Receive pushes only.
-    Create,
-    ReadCreate,
-}
 
 /// Supply the root and access rights from trusted account configuration.
 pub struct AgentRoot {
@@ -58,11 +50,6 @@ pub struct AuthenticatedPush<'a> {
     pub initiator: &'a [u8],
     pub agent: &'a [u8],
     pub expected: Option<Digest>,
-}
-
-pub struct PushPrincipals {
-    pub initiator: [u8; 16],
-    pub agent: [u8; 16],
 }
 
 #[derive(Debug)]
@@ -229,15 +216,7 @@ impl AgentRoot {
     pub fn from_account(directory: &File) -> io::Result<Self> {
         validate_directory(directory)?;
         let file = reopen_private(directory, c"access", libc::O_RDONLY)?;
-        let mut policy = Vec::new();
-        file.take(b"read-create\n".len() as u64 + 1)
-            .read_to_end(&mut policy)?;
-        let access = match policy.as_slice() {
-            b"read\n" => Access::Read,
-            b"create\n" => Access::Create,
-            b"read-create\n" => Access::ReadCreate,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        };
+        let access = Access::read(file)?;
         Self::new(lookup(directory, c"root", libc::O_DIRECTORY)?, access)
     }
 
@@ -289,29 +268,6 @@ impl PushPrincipals {
     pub(crate) fn from_account(directory: &File) -> io::Result<Self> {
         validate_directory(directory)?;
         Self::read(reopen_private(directory, c"principals", libc::O_RDONLY)?)
-    }
-
-    pub(crate) fn read(file: File) -> io::Result<Self> {
-        let mut raw = Vec::new();
-        file.take(33).read_to_end(&mut raw)?;
-        Self::decode(&raw)
-    }
-
-    pub(crate) fn decode(raw: &[u8]) -> io::Result<Self> {
-        let ([initiator, agent], []) = raw.as_chunks::<16>() else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        let principals = Self {
-            initiator: *initiator,
-            agent: *agent,
-        };
-        if principals.initiator == [0; 16]
-            || principals.agent == [0; 16]
-            || principals.initiator == principals.agent
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(principals)
     }
 }
 
