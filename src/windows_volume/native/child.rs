@@ -822,6 +822,26 @@ mod tests {
     }
 
     #[test]
+    fn profile_chain_locates_missing_directory() {
+        use crate::windows_volume::{ProfileChain, ProfileError, ProfileLocation};
+
+        let scratch = Scratch::new("missing-profile");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let missing = path.join("missing");
+        assert!(matches!(
+            ProfileChain::open_path(&missing),
+            Err(ProfileError::Open(ProfileLocation::Profile, error))
+                if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            ProfileChain::open_path(&missing.join("profile")),
+            Err(ProfileError::Open(ProfileLocation::Ancestor(depth), error))
+                if depth == missing.components().count() - 2 && error.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
     fn profile_chain_holds_ancestors_and_leaf_until_drop() {
         let scratch = Scratch::new("profile");
         let leaf = scratch.0.join("dir");

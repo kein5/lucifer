@@ -5,7 +5,10 @@
 mod listing;
 
 #[cfg(windows)]
-pub use native::{ChildKind, ParentLock, ProfileChain, VolumeRoot, open_child, open_private_child};
+pub use native::{
+    ChildKind, ParentLock, ProfileChain, ProfileError, ProfileLocation, VolumeRoot, open_child,
+    open_private_child,
+};
 #[cfg(windows)]
 pub use native::{StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
@@ -152,6 +155,20 @@ mod native {
         }
     }
 
+    #[derive(Debug)]
+    pub enum ProfileLocation {
+        Root,
+        Ancestor(usize),
+        Profile,
+    }
+
+    #[derive(Debug)]
+    pub enum ProfileError {
+        Path(io::Error),
+        Open(ProfileLocation, io::Error),
+        Acl(ProfileLocation, io::Error),
+    }
+
     /// Keeps the resolved profile and its ancestors open without delete sharing.
     /// Opening checks the ACLs under the deployment assumption of stable OS ancestors.
     pub struct ProfileChain {
@@ -161,29 +178,47 @@ mod native {
     }
 
     impl ProfileChain {
-        pub fn open(account: &Account) -> io::Result<Self> {
+        pub fn open(account: &Account) -> Result<Self, ProfileError> {
             let chain = Self::open_path(account.profile())?;
-            for ancestor in chain.ancestors() {
-                require_ancestor_acl(ancestor, account)?;
+            for (depth, ancestor) in chain.ancestors().enumerate() {
+                require_ancestor_acl(ancestor, account).map_err(|error| {
+                    let location = match depth {
+                        0 => ProfileLocation::Root,
+                        _ => ProfileLocation::Ancestor(depth),
+                    };
+                    ProfileError::Acl(location, error)
+                })?;
             }
-            require_profile_acl(chain.profile(), account)?;
+            require_profile_acl(chain.profile(), account)
+                .map_err(|error| ProfileError::Acl(ProfileLocation::Profile, error))?;
             Ok(chain)
         }
 
-        fn open_path(path: &Path) -> io::Result<Self> {
-            let raw = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        fn open_path(path: &Path) -> Result<Self, ProfileError> {
+            let invalid = || ProfileError::Path(io::ErrorKind::InvalidInput.into());
+            let raw = path.to_str().ok_or_else(invalid)?;
             let [drive, b':', b'\\' | b'/', ..] = raw.as_bytes() else {
-                return Err(io::ErrorKind::InvalidInput.into());
+                return Err(invalid());
             };
-            let root = VolumeRoot::open_with_access(*drive, child::READ_CONTROL)?;
+            let root = VolumeRoot::open_with_access(*drive, child::READ_CONTROL)
+                .map_err(|error| ProfileError::Open(ProfileLocation::Root, error))?;
             let mut ancestors = Vec::<File>::new();
-            for name in raw[3..].split(['\\', '/']) {
+            let mut names = raw[3..].split(['\\', '/']).peekable();
+            while let Some(name) = names.next() {
                 let parent = ancestors
                     .last()
                     .map_or(root.as_handle(), AsHandle::as_handle);
-                ancestors.push(child::open_profile_directory(parent, name)?);
+                let directory = child::open_profile_directory(parent, name).map_err(|error| {
+                    let location = if names.peek().is_none() {
+                        ProfileLocation::Profile
+                    } else {
+                        ProfileLocation::Ancestor(ancestors.len() + 1)
+                    };
+                    ProfileError::Open(location, error)
+                })?;
+                ancestors.push(directory);
             }
-            let profile = ancestors.pop().ok_or(io::ErrorKind::InvalidInput)?;
+            let profile = ancestors.pop().ok_or_else(invalid)?;
             Ok(Self {
                 root,
                 ancestors,

@@ -32,6 +32,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Check the Windows runner profile
+        if: runner.os == 'Windows'
+        run: cargo test --locked --test windows_account -- --ignored --exact check_current_profile --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest
