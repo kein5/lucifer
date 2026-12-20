@@ -67,6 +67,7 @@ mod native {
     use super::capacity::FullSizeInformation;
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
+        account_format::PushPrincipals,
         layout::Layout,
         windows_account::Account,
         windows_acl::{require_ancestor_acl, require_private_acl},
@@ -289,6 +290,20 @@ mod native {
 
         pub fn index_directory(&self) -> BorrowedHandle<'_> {
             self.index.as_handle()
+        }
+
+        /// Read the private pair imported for exactly `alias` after rechecking
+        /// the index ACL. Only a missing pair is `None`.
+        pub fn push_principals(
+            &self,
+            account: &Account,
+            alias: &str,
+        ) -> io::Result<Option<PushPrincipals>> {
+            require_private_acl(self.index.as_handle(), account)?;
+            let name = format!("principals-{}", blake3::hash(alias.as_bytes()));
+            child::try_open_private_file(self.index.as_handle(), &name, account)?
+                .map(PushPrincipals::read)
+                .transpose()
         }
     }
 

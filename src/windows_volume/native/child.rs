@@ -419,6 +419,18 @@ pub(super) fn open_index_directory(parent: BorrowedHandle<'_>) -> io::Result<Opt
     try_open(parent, ".xfer", Operation::ProfileDirectory)
 }
 
+pub(super) fn try_open_private_file(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<Option<File>> {
+    try_open(
+        parent,
+        name,
+        Operation::Existing(ChildKind::File, Some(account)),
+    )
+}
+
 fn try_open(
     parent: BorrowedHandle<'_>,
     name: &str,
@@ -697,6 +709,70 @@ mod tests {
             .share_mode(7)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
+    }
+
+    #[test]
+    fn rooted_sender_keeps_the_source_and_ancestors_until_confirmation() {
+        use crate::{
+            manifest::Manifest,
+            recovery::checkpoint::batch::{Attempt, Request},
+            sender::windows::RootedSource,
+        };
+        let scratch = Scratch::new("sender");
+        let root = scratch.open();
+        let source = RootedSource::plan(root.as_handle(), "dir/file.txt", None).unwrap();
+        let manifest = Manifest::parse(source.canonical(), None).unwrap();
+        assert_eq!(manifest.file_digest(), blake3::hash(b"contents").as_bytes());
+        let id = manifest.id();
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let directory = scratch.0.join("dir");
+        let path = directory.join("file.txt");
+        let confirmed = source
+            .transfer(attempt, |sender| {
+                for (name, access) in [(&directory, DELETE), (&path, FILE_WRITE_DATA)] {
+                    assert_eq!(
+                        open_with(name, access).unwrap_err().raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION)
+                    );
+                }
+                assert_eq!(
+                    sender.serve(Request {
+                        attempt,
+                        number: 1,
+                        index: 0
+                    })?,
+                    b"contents"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(confirmed.attempt == attempt);
+        assert_eq!(confirmed.manifest_id, id);
+        open_with(&directory, DELETE).unwrap();
+        open_with(&path, FILE_WRITE_DATA).unwrap();
+    }
+
+    #[test]
+    fn changed_write_time_prevents_sender_confirmation() {
+        use crate::{
+            recovery::checkpoint::batch::Attempt,
+            sender::windows::{Error, RootedSource},
+        };
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        let scratch = Scratch::new("sender-time");
+        let root = scratch.open();
+        let source = RootedSource::plan(root.as_handle(), "dir/file.txt", None).unwrap();
+        let result = source.transfer(Attempt { job: 3, nonce: 4 }, |_| {
+            let attributes =
+                open_with(&scratch.0.join("dir/file.txt"), FILE_WRITE_ATTRIBUTES).unwrap();
+            attributes
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Changed)));
     }
 
     fn short_leaf(path: &Path) -> String {
@@ -1072,6 +1148,30 @@ mod tests {
                 Some(ERROR_SHARING_VIOLATION)
             );
         }
+
+        let name = format!("principals-{}", blake3::hash(b"lab"));
+        let principals = |alias: &str| held.push_principals(&account, alias);
+        let error = || principals("lab").err().map(|error| error.kind());
+        assert!(principals("lab").unwrap().is_none());
+        let pair = [[1; 16], [2; 16]].concat();
+        create_private_file(held.index_directory(), &name, &account)
+            .unwrap()
+            .write_all(&pair)
+            .unwrap();
+        let ids = principals("lab").unwrap().unwrap();
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+        assert!(principals("Lab").unwrap().is_none());
+        let file = index.join(&name);
+        fs::write(&file, [1; 32]).unwrap();
+        assert_eq!(error(), Some(io::ErrorKind::InvalidData));
+        fs::write(&file, &pair).unwrap();
+        set_acl(&file, "(A;;FR;;;BU)");
+        assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        set_acl(&file, "");
+        assert!(principals("lab").unwrap().is_some());
+        set_acl(&index, "(A;;FR;;;BU)");
+        assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        set_acl(&index, "");
         drop(held);
         open_with(&index, DELETE).unwrap();
     }
