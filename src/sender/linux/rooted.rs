@@ -1,9 +1,10 @@
 use super::{
     Attempt, Digest, Error, File, Manifest, Sender, Source, SourceConfirmation, Stamp, plan,
 };
-use crate::{linux::lookup, recovery::checkpoint::confirmation};
+use crate::{layout::Layout, linux::lookup, recovery::checkpoint::confirmation};
 use std::{
     ffi::{CString, OsStr},
+    fs::Metadata,
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
@@ -61,18 +62,30 @@ impl<'a> RootedSource<'a> {
         name: impl AsRef<OsStr>,
         expected: Option<&Digest>,
     ) -> Result<Self, Error> {
-        let name = name.as_ref().as_bytes();
+        Self::resolve(
+            Anchor::Borrowed(root),
+            Self::remote_name(name.as_ref())?,
+            expected,
+        )
+    }
+
+    pub(crate) fn inspect(root: &File, name: &str) -> Result<Layout, Error> {
+        let (_, _, meta) = Self::open(root, Self::remote_name(OsStr::new(name))?)?;
+        Layout::new(meta.len()).ok_or(Error::Unsupported)
+    }
+
+    fn remote_name(name: &OsStr) -> Result<&[u8], Error> {
+        let name = name.as_bytes();
         if name
             .split(|&byte| byte == b'/')
             .any(|part| matches!(part, b"" | b"." | b".."))
         {
             return Err(Error::Unsupported);
         }
-        Self::resolve(Anchor::Borrowed(root), name, expected)
+        Ok(name)
     }
 
-    fn resolve(anchor: Anchor<'a>, name: &[u8], expected: Option<&Digest>) -> Result<Self, Error> {
-        let root = anchor.file();
+    fn open(root: &File, name: &[u8]) -> Result<(CString, File, Metadata), Error> {
         let path = CString::new(name).map_err(|_| Error::Unsupported)?;
         // Inspect the type without activating a device or waiting on a FIFO.
         let probe = lookup(root, &path, libc::O_PATH).map_err(Error::Io)?;
@@ -87,6 +100,11 @@ impl<'a> RootedSource<'a> {
         )
         .map_err(Error::Io)?;
         Stamp::capture(&meta).check(&file.metadata().map_err(Error::Io)?)?;
+        Ok((path, file, meta))
+    }
+
+    fn resolve(anchor: Anchor<'a>, name: &[u8], expected: Option<&Digest>) -> Result<Self, Error> {
+        let (path, file, meta) = Self::open(anchor.file(), name)?;
         let source = Source::plan(file, expected)?;
         source.before.check(&meta)?;
         Ok(Self {

@@ -36,6 +36,11 @@ pub struct AgentRoot {
     access: Access,
 }
 
+pub enum Inspection {
+    Pull(crate::layout::Layout),
+    Push,
+}
+
 pub enum Prepared<'a> {
     Pull(RootedSource<'a>),
     Push(RootedDestination<'a>),
@@ -236,6 +241,31 @@ impl AgentRoot {
         Self::new(lookup(directory, c"root", libc::O_DIRECTORY)?, access)
     }
 
+    fn authorize(&self, direction: Direction) -> Result<(), PrepareError> {
+        match (self.access, direction) {
+            (Access::Read | Access::ReadCreate, Direction::Pull) => {
+                validate_directory(&self.root).map_err(PrepareError::Io)
+            }
+            (Access::Create | Access::ReadCreate, Direction::Push) => Ok(()),
+            _ => Err(PrepareError::Denied),
+        }
+    }
+
+    /// Supply a validated remote name. A successful inspection reserves nothing.
+    /// Call prepare when starting the transfer.
+    pub fn inspect(&self, direction: Direction, name: &str) -> Result<Inspection, PrepareError> {
+        self.authorize(direction)?;
+        match direction {
+            Direction::Pull => RootedSource::inspect(&self.root, name)
+                .map(Inspection::Pull)
+                .map_err(PrepareError::Sender),
+            Direction::Push => RootedDestination::open(&self.root, name)
+                .and_then(|destination| destination.require_absent())
+                .map(|()| Inspection::Push)
+                .map_err(PrepareError::Io),
+        }
+    }
+
     /// Resolve any prior job before calling this with a validated remote name.
     /// Denied directions return `PrepareError::Denied` before path lookup.
     pub fn prepare<'a>(
@@ -243,19 +273,14 @@ impl AgentRoot {
         direction: Direction,
         name: &'a str,
     ) -> Result<Prepared<'a>, PrepareError> {
-        match (self.access, direction) {
-            (Access::Read | Access::ReadCreate, Direction::Pull) => {
-                validate_directory(&self.root).map_err(PrepareError::Io)?;
-                RootedSource::plan(&self.root, name, None)
-                    .map(Prepared::Pull)
-                    .map_err(PrepareError::Sender)
-            }
-            (Access::Create | Access::ReadCreate, Direction::Push) => {
-                RootedDestination::open(&self.root, name)
-                    .map(Prepared::Push)
-                    .map_err(PrepareError::Io)
-            }
-            _ => Err(PrepareError::Denied),
+        self.authorize(direction)?;
+        match direction {
+            Direction::Pull => RootedSource::plan(&self.root, name, None)
+                .map(Prepared::Pull)
+                .map_err(PrepareError::Sender),
+            Direction::Push => RootedDestination::open(&self.root, name)
+                .map(Prepared::Push)
+                .map_err(PrepareError::Io),
         }
     }
 }
@@ -423,6 +448,42 @@ mod tests {
         fs::write(&path, pair)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn inspection_checks_access_size_and_collision_without_staging() -> io::Result<()> {
+        let dir = private_dir("inspect")?;
+        let data = dir.join("data");
+        fs::write(&data, b"abc")?;
+        let read = AgentRoot::new(File::open(&dir)?, Access::Read)?;
+        let create = AgentRoot::new(File::open(&dir)?, Access::Create)?;
+        for name in ["data", "missing/leaf"] {
+            assert!(matches!(
+                read.inspect(Direction::Push, name),
+                Err(PrepareError::Denied)
+            ));
+            assert!(matches!(
+                create.inspect(Direction::Pull, name),
+                Err(PrepareError::Denied)
+            ));
+        }
+        assert!(
+            matches!(read.inspect(Direction::Pull, "data"), Ok(Inspection::Pull(layout)) if layout.size() == 3)
+        );
+        assert!(matches!(
+            create.inspect(Direction::Push, "new"),
+            Ok(Inspection::Push)
+        ));
+        assert!(
+            matches!(create.inspect(Direction::Push, "data"), Err(PrepareError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read(&data)?, b"abc");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        assert!(
+            matches!(read.inspect(Direction::Pull, "data"), Err(PrepareError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
         fs::remove_dir_all(dir)
     }
 

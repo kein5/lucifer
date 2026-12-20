@@ -59,6 +59,10 @@ impl<'a> RootedDestination<'a> {
         self.final_name
     }
 
+    pub(crate) fn require_absent(&self) -> io::Result<()> {
+        super::require_absent(&self.parent, &destination_name(self.final_name)?)
+    }
+
     pub(crate) fn validate_binding(&self, binding: &Binding<'_>) -> io::Result<()> {
         if binding.parent != self.id || binding.final_name != self.final_name {
             return Err(io::ErrorKind::InvalidInput.into());
