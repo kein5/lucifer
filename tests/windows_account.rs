@@ -33,3 +33,27 @@ fn account_ignores_environment_overrides() {
         .unwrap();
     assert_eq!(status.code(), Some(CHILD_VERIFIED));
 }
+
+#[test]
+#[ignore = "reports the deployment policy for the current Windows account"]
+fn check_current_profile() {
+    use lucifer_xfer::windows_volume::{ProfileChain, ProfileError};
+
+    let account = Account::current().unwrap();
+    match ProfileChain::open(&account) {
+        Ok(chain) => {
+            assert_eq!(
+                chain.ancestors().count() + 2,
+                account.profile().components().count()
+            );
+            println!("Current profile accepted");
+        }
+        Err(ProfileError::Acl(location, error))
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && error.raw_os_error().is_none() =>
+        {
+            println!("\n::warning::Current profile rejected by ACL policy at {location:?}");
+        }
+        Err(error) => panic!("Current profile check failed at {error:?}"),
+    }
+}
