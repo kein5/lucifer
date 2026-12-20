@@ -37,9 +37,20 @@ fn account_ignores_environment_overrides() {
 #[test]
 #[ignore = "reports the deployment policy for the current Windows account"]
 fn check_current_profile() {
-    use lucifer_xfer::windows_volume::{ProfileChain, ProfileError};
+    use lucifer_xfer::windows_volume::{IndexChain, ProfileChain, ProfileError};
 
     let account = Account::current().unwrap();
+    let report = |name: &str, error| match error {
+        ProfileError::Acl(location, error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && error.raw_os_error().is_none() =>
+        {
+            println!(
+                "\n::warning::Current profile rejected by ACL policy for {name} at {location:?} ({error})"
+            );
+        }
+        error => panic!("Current profile check for {name} failed at {error:?}"),
+    };
     match ProfileChain::open(&account) {
         Ok(chain) => {
             assert_eq!(
@@ -51,14 +62,13 @@ fn check_current_profile() {
         Err(ProfileError::MissingAgentDirectory) => {
             println!("Current profile ancestors accepted, .xfer-agent absent");
         }
-        Err(ProfileError::Acl(location, error))
-            if error.kind() == std::io::ErrorKind::PermissionDenied
-                && error.raw_os_error().is_none() =>
-        {
-            println!(
-                "\n::warning::Current profile rejected by ACL policy at {location:?} ({error})"
-            );
+        Err(error) => report(".xfer-agent", error),
+    }
+    match IndexChain::open(&account) {
+        Ok(_) => println!("Current profile ancestors and private .xfer accepted"),
+        Err(ProfileError::MissingIndexDirectory) => {
+            println!("Current profile ancestors accepted, .xfer absent");
         }
-        Err(error) => panic!("Current profile check failed at {error:?}"),
+        Err(error) => report(".xfer", error),
     }
 }

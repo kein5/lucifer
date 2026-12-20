@@ -7,8 +7,8 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    ChildKind, ParentLock, ProfileChain, ProfileError, ProfileLocation, VolumeRoot, open_child,
-    open_private_child,
+    ChildKind, IndexChain, ParentLock, ProfileChain, ProfileError, ProfileLocation, VolumeRoot,
+    open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -188,11 +188,13 @@ mod native {
         Ancestor(usize),
         Profile,
         AgentDirectory,
+        IndexDirectory,
     }
 
     #[derive(Debug)]
     pub enum ProfileError {
         MissingAgentDirectory,
+        MissingIndexDirectory,
         Path(io::Error),
         Open(ProfileLocation, io::Error),
         Acl(ProfileLocation, io::Error),
@@ -214,19 +216,7 @@ mod native {
     impl ProfileChain {
         /// Check every ancestor before looking for an existing agent directory.
         pub fn open(account: &Account) -> Result<Self, ProfileError> {
-            let path = ProfilePath::open_path(account.profile())?;
-            for (depth, ancestor) in path.ancestors().enumerate() {
-                require_ancestor_acl(ancestor, account).map_err(|error| {
-                    let location = match depth {
-                        0 => ProfileLocation::Root,
-                        _ => ProfileLocation::Ancestor(depth),
-                    };
-                    ProfileError::Acl(location, error)
-                })?;
-            }
-            require_ancestor_acl(path.profile(), account)
-                .map_err(|error| ProfileError::Acl(ProfileLocation::Profile, error))?;
-            path.open_agent(account)
+            ProfilePath::open_verified(account)?.open_agent(account)
         }
 
         pub fn agent_directory(&self) -> BorrowedHandle<'_> {
@@ -239,7 +229,41 @@ mod native {
         }
     }
 
+    /// Holds the initiator's private index directory and all ancestors without
+    /// delete sharing. Opening it neither needs nor checks the agent directory.
+    pub struct IndexChain {
+        _path: ProfilePath,
+        index: File,
+    }
+
+    impl IndexChain {
+        /// Check every ancestor before looking for an existing index directory.
+        pub fn open(account: &Account) -> Result<Self, ProfileError> {
+            ProfilePath::open_verified(account)?.open_index(account)
+        }
+
+        pub fn index_directory(&self) -> BorrowedHandle<'_> {
+            self.index.as_handle()
+        }
+    }
+
     impl ProfilePath {
+        fn open_verified(account: &Account) -> Result<Self, ProfileError> {
+            let path = Self::open_path(account.profile())?;
+            for (depth, ancestor) in path.ancestors().enumerate() {
+                require_ancestor_acl(ancestor, account).map_err(|error| {
+                    let location = match depth {
+                        0 => ProfileLocation::Root,
+                        _ => ProfileLocation::Ancestor(depth),
+                    };
+                    ProfileError::Acl(location, error)
+                })?;
+            }
+            require_ancestor_acl(path.profile(), account)
+                .map_err(|error| ProfileError::Acl(ProfileLocation::Profile, error))?;
+            Ok(path)
+        }
+
         fn open_agent(self, account: &Account) -> Result<ProfileChain, ProfileError> {
             let agent = child::open_agent_directory(self.profile())
                 .map_err(|error| ProfileError::Open(ProfileLocation::AgentDirectory, error))?
@@ -247,6 +271,15 @@ mod native {
             require_private_acl(agent.as_handle(), account)
                 .map_err(|error| ProfileError::Acl(ProfileLocation::AgentDirectory, error))?;
             Ok(ProfileChain { path: self, agent })
+        }
+
+        fn open_index(self, account: &Account) -> Result<IndexChain, ProfileError> {
+            let index = child::open_index_directory(self.profile())
+                .map_err(|error| ProfileError::Open(ProfileLocation::IndexDirectory, error))?
+                .ok_or(ProfileError::MissingIndexDirectory)?;
+            require_private_acl(index.as_handle(), account)
+                .map_err(|error| ProfileError::Acl(ProfileLocation::IndexDirectory, error))?;
+            Ok(IndexChain { _path: self, index })
         }
 
         fn open_path(path: &Path) -> Result<Self, ProfileError> {
