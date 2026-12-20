@@ -5,9 +5,14 @@
 //! The agent answers PRNT with the authorized parent identity only when that digest
 //! matches its own principals. Neither frame grants permission to start.
 
-use crate::recovery::checkpoint::batch::Attempt;
+use crate::manifest::Digest;
 #[cfg(target_os = "linux")]
 use crate::recovery::checkpoint::publication::linux::RootedDestination;
+use crate::recovery::{
+    checkpoint::batch::Attempt,
+    journal::header,
+    reconcile::{Binding, Direction},
+};
 use std::io::{self, Read, Write};
 
 /// Both authenticated principals of one push, as each side resolved them.
@@ -106,6 +111,34 @@ pub fn accept(
 }
 
 impl Principals<'_> {
+    /// Check the indexed request before querying. The index must match the full remote path.
+    /// The query must still compare PRNT with the saved parent.
+    pub fn check_saved_push(
+        &self,
+        job: u128,
+        source: &[u8; 32],
+        remote: &str,
+        expected: Option<Digest>,
+        plan: &header::Header<'_>,
+    ) -> io::Result<()> {
+        let request = Binding {
+            job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Push,
+            source,
+            parent: plan.binding.parent,
+            final_name: remote.rsplit('/').next().unwrap(),
+            manifest_id: plan.manifest.id(),
+            expected,
+            no_replace: true,
+        };
+        if plan.binding != request {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(())
+    }
+
     fn digest(&self, attempt: Attempt) -> [u8; 32] {
         let mut material = attempt.job.to_be_bytes().to_vec();
         material.extend(attempt.nonce.to_be_bytes());

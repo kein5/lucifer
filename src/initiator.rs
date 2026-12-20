@@ -623,21 +623,11 @@ impl<'r> AuthenticatedPush<'r> {
             return Err(io::ErrorKind::InvalidInput.into());
         };
         let source = push_binding::source_id(self.source);
-        let request = Binding {
-            job: pending.job,
+        Principals {
             initiator: self.initiator,
             agent: self.agent,
-            direction: Direction::Push,
-            source: &source,
-            parent: plan.binding.parent,
-            final_name: self.remote.rsplit('/').next().unwrap(),
-            manifest_id: plan.manifest.id(),
-            expected: self.expected,
-            no_replace: true,
-        };
-        if plan.binding != request {
-            return Err(io::ErrorKind::AlreadyExists.into());
         }
+        .check_saved_push(pending.job, &source, self.remote, self.expected, &plan)?;
         pending.index.validate(&pending.directory, &pending.name)?;
         Ok(StartedPush {
             attempt: pending.new_attempt()?,
