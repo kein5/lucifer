@@ -639,6 +639,50 @@ mod tests {
     }
 
     #[test]
+    fn racing_stage_renames_to_case_aliases_publish_only_one_file() {
+        use std::{sync::Barrier, thread};
+
+        let scratch = Scratch::new("rename-race");
+        let account = Account::current().unwrap();
+        let parents = [scratch.open(), scratch.open()];
+        let names = ["final", "FINAL"];
+        let bytes = [b"first".as_slice(), b"second".as_slice()];
+        let [first, second] = [0, 1].map(|i| {
+            let stage = StageFile::create(parents[i].as_handle(), i as u128, &account).unwrap();
+            stage.file().write_all(bytes[i]).unwrap();
+            stage
+        });
+        let ids = [&first, &second].map(|stage| super::file_index(stage.file()).unwrap());
+        let start = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                start.wait();
+                first.rename_noreplace(names[0])
+            });
+            start.wait();
+            let result = second.rename_noreplace(names[1]);
+            (other.join().unwrap(), result)
+        });
+        let (winner, loser, file, error) = match results {
+            (Ok(file), Err(error)) => (0, 1, file, error),
+            (Err(error), Ok(file)) => (1, 0, file, error),
+            results => panic!("expected one successful rename, got {results:?}"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        recheck_final(parents[winner].as_handle(), names[winner], &file, &account).unwrap();
+        assert_eq!(super::file_index(&file).unwrap(), ids[winner]);
+        assert_eq!(
+            fs::read(scratch.0.join(names[winner])).unwrap(),
+            bytes[winner]
+        );
+        let partial = |i: usize| scratch.0.join(format!(".lucifer-partial-{i:032x}"));
+        assert!(!partial(winner).try_exists().unwrap());
+        let remaining = File::open(partial(loser)).unwrap();
+        assert_eq!(super::file_index(&remaining).unwrap(), ids[loser]);
+        assert_eq!(fs::read(partial(loser)).unwrap(), bytes[loser]);
+    }
+
+    #[test]
     fn stage_keeps_exclusive_write_and_delete_access_across_rename() {
         use std::io::Seek;
 
