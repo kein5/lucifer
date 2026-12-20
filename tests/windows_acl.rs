@@ -2,7 +2,7 @@
 
 use lucifer_xfer::{
     windows_account::Account,
-    windows_acl::require_private_acl,
+    windows_acl::{require_private_acl, require_profile_acl},
     windows_volume::{ChildKind, ParentLock, open_child, open_private_child},
 };
 use std::{
@@ -155,4 +155,45 @@ fn parent_lock_requires_a_private_acl_and_contends_until_drop() {
     assert_eq!(acquire().unwrap_err().kind(), ErrorKind::WouldBlock);
     drop(held);
     drop(acquire().unwrap());
+}
+
+#[test]
+fn profile_acl_distinguishes_readers_from_directory_mutators() {
+    let account = Account::current().unwrap();
+    let dir = std::env::temp_dir().join(format!("lucifer-profile-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let fixture = Fixture(dir, "marker");
+    File::create_new(fixture.0.join("marker")).unwrap();
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&fixture.0)
+        .unwrap();
+    let check = || require_profile_acl(directory.as_handle(), &account);
+    set_acl(&fixture.0, "D:P(A;OICI;FA;;;USER)(A;;FRFX;;;OTHER)");
+    check().unwrap();
+    assert_eq!(
+        require_private_acl(directory.as_handle(), &account)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    for grant in [
+        "0x40;;;OTHER",
+        "SD;;;OTHER",
+        "WD;;;OTHER",
+        "WO;;;OTHER",
+        "FW;;;OTHER",
+        "FA;;;SY",
+        "FA;;;BA",
+    ] {
+        set_acl(&fixture.0, &format!("D:P(A;;FA;;;USER)(A;;{grant})"));
+        assert_eq!(
+            check().unwrap_err().kind(),
+            ErrorKind::PermissionDenied,
+            "{grant}"
+        );
+    }
+    set_acl(&fixture.0, PRIVATE);
+    check().unwrap();
 }
