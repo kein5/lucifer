@@ -1225,6 +1225,8 @@ mod tests {
         let job = open();
         assert_eq!(job.job(), id);
         assert!(matches!(job.state(), JobState::Planned(saved) if saved == &plan));
+        let transfer = job.new_attempt().unwrap();
+        assert_eq!(transfer.job, id);
         let started = job.record_start().unwrap();
         assert!(
             matches!(chain.lock_job(&account, b"push"), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
@@ -1234,6 +1236,9 @@ mod tests {
         let job = open();
         assert_eq!(job.job(), id);
         assert!(matches!(job.state(), JobState::Started(saved) if saved == &plan));
+        let query = job.new_attempt().unwrap();
+        assert_eq!(query.job, id);
+        assert_ne!(query.nonce, transfer.nonce);
         let retry = job.save_plan(&binding, &encoded).unwrap();
         assert!(matches!(retry.record_start(), Err(e) if e.kind() == io::ErrorKind::AlreadyExists));
         assert!(matches!(open().state(), JobState::Started(saved) if saved == &plan));
@@ -1246,6 +1251,101 @@ mod tests {
         );
         assert_eq!(fs::read(&file).unwrap(), damaged);
         drop(chain.lock_job(&account, b"push").unwrap().unwrap());
+    }
+
+    #[test]
+    fn open_push_routes_retries_without_the_source_and_checks_started_plans() {
+        use super::super::{OpenPushError, ProfilePath};
+        use crate::{
+            job_format::{JobState, Retry, WindowsPushSource},
+            layout::Layout,
+            manifest::{self, Manifest},
+            push_binding::Principals,
+            recovery::reconcile::{Binding, Direction},
+        };
+
+        let scratch = Scratch::new("job-push");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let source = WindowsPushSource::resolve(r".\missing".as_ref(), path.as_os_str()).unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let open = |remote: &str, principals: Principals<'_>| {
+            chain.open_push(&account, &source, "host", remote, None, principals)
+        };
+
+        let (job, retry) = open("in/file", principals).unwrap();
+        let id = job.job();
+        assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(job.state(), JobState::Requested));
+        let encoded = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+        let source_id = source.source_id();
+        let binding = Binding {
+            job: id,
+            initiator: principals.initiator,
+            agent: principals.agent,
+            direction: Direction::Push,
+            source: &source_id,
+            parent: &[7; 16],
+            final_name: "file",
+            manifest_id: Manifest::parse(&encoded, None).unwrap().id(),
+            expected: None,
+            no_replace: true,
+        };
+        drop(job.save_plan(&binding, &encoded).unwrap());
+        let add_hash = || {
+            chain.open_push(
+                &account,
+                &source,
+                "host",
+                "in/file",
+                Some([7; 32]),
+                principals,
+            )
+        };
+        assert!(matches!(
+            add_hash(),
+            Err(OpenPushError::HashConflict { started: false })
+        ));
+        let (job, retry) = open("in/file", principals).unwrap();
+        assert_eq!(retry, Retry::Transfer);
+        drop(job.record_start().unwrap());
+        assert!(matches!(
+            add_hash(),
+            Err(OpenPushError::HashConflict { started: true })
+        ));
+
+        let request = source.request("host", "in/file");
+        let (job, retry) = open("in/file", principals).unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+        assert!(
+            matches!(chain.lock_job(&account, &request), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(job);
+
+        let changed = Principals {
+            initiator: b"mallory",
+            agent: b"server",
+        };
+        assert!(matches!(
+            open("in/file", changed),
+            Err(OpenPushError::SavedPushMismatch)
+        ));
+        drop(chain.lock_job(&account, &request).unwrap().unwrap());
+
+        let (other, retry) = open("out/file", principals).unwrap();
+        assert_eq!(retry, Retry::Transfer);
+        assert_ne!(other.job(), id);
+        assert!(matches!(other.state(), JobState::Requested));
     }
 
     #[test]
