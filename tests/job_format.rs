@@ -28,3 +28,38 @@ fn job_id_requires_the_exact_request_and_an_intact_digest() {
         ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn version_one_start_marker_recovers_the_original_plan() {
+    use lucifer_xfer::{
+        job_format::{JobState, start_record},
+        layout::Layout,
+        manifest::{self, Manifest},
+        recovery::{
+            journal::header,
+            reconcile::{Binding, Direction},
+        },
+    };
+
+    let canonical = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+    let binding = Binding {
+        job: 42,
+        initiator: b"alice",
+        agent: b"server",
+        direction: Direction::Push,
+        source: b"source",
+        parent: b"private",
+        final_name: "result",
+        manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+        expected: Some([7; 32]),
+        no_replace: true,
+    };
+    let plan = header::encode(&binding, &canonical).unwrap();
+    let marker = blake3::derive_key("lucifer xfer pending job start v1", &plan);
+    assert_eq!(start_record(&plan), marker);
+    let bytes = [plan.as_slice(), &marker].concat();
+    assert!(matches!(
+        JobState::read(&mut bytes.as_slice(), binding.job).unwrap(),
+        JobState::Started(saved) if saved == plan
+    ));
+}
