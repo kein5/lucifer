@@ -360,6 +360,10 @@ pub(super) fn open_agent_directory(parent: BorrowedHandle<'_>) -> io::Result<Opt
     try_open(parent, ".xfer-agent", Operation::ProfileDirectory)
 }
 
+pub(super) fn open_index_directory(parent: BorrowedHandle<'_>) -> io::Result<Option<File>> {
+    try_open(parent, ".xfer", Operation::ProfileDirectory)
+}
+
 fn try_open(
     parent: BorrowedHandle<'_>,
     name: &str,
@@ -857,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_directory_must_exist_and_be_private_under_its_exact_name() {
+    fn agent_and_index_directories_must_exist_and_be_private_independently() {
         use super::super::{ProfileError, ProfileLocation, ProfilePath};
 
         let scratch = Scratch::new("agent-directory");
@@ -865,6 +869,8 @@ mod tests {
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let account = Account::current().unwrap();
         let open = || ProfilePath::open_path(path).unwrap().open_agent(&account);
+        let open_index = || ProfilePath::open_path(path).unwrap().open_index(&account);
+        let index = path.join(".xfer");
         assert!(matches!(open(), Err(ProfileError::MissingAgentDirectory)));
         let leaf = path.join(".xfer-agent");
         assert!(!leaf.try_exists().unwrap());
@@ -915,6 +921,11 @@ mod tests {
         set_acl(&leaf, "");
         let chain = open().unwrap();
         crate::windows_acl::require_private_acl(chain.agent_directory(), &account).unwrap();
+        assert!(matches!(
+            open_index(),
+            Err(ProfileError::MissingIndexDirectory)
+        ));
+        assert!(!index.try_exists().unwrap());
         for directory in [path, &leaf] {
             assert_eq!(
                 open_with(directory, DELETE).unwrap_err().raw_os_error(),
@@ -923,6 +934,32 @@ mod tests {
         }
         drop(chain);
         open_with(&leaf, DELETE).unwrap();
+
+        fs::write(&index, b"occupied").unwrap();
+        assert!(matches!(
+            open_index(),
+            Err(ProfileError::Open(ProfileLocation::IndexDirectory, _))
+        ));
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+        set_acl(&index, "(A;;FR;;;BU)");
+        assert!(
+            matches!(open_index(), Err(ProfileError::Acl(ProfileLocation::IndexDirectory, error))
+            if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        set_acl(&index, "");
+        fs::remove_dir(&leaf).unwrap();
+        let held = open_index().unwrap();
+        crate::windows_acl::require_private_acl(held.index_directory(), &account).unwrap();
+        assert!(matches!(open(), Err(ProfileError::MissingAgentDirectory)));
+        for directory in [path, &index] {
+            assert_eq!(
+                open_with(directory, DELETE).unwrap_err().raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION)
+            );
+        }
+        drop(held);
+        open_with(&index, DELETE).unwrap();
     }
 
     #[test]
