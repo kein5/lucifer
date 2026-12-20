@@ -2,7 +2,7 @@
 
 use crate::agent::PushPrincipals;
 use crate::control::{Operation, initiate_push};
-use crate::job_format::{JobState, read_id, record, start_record};
+use crate::job_format::{JobState, copy_request, read_id, record, start_record};
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -161,19 +161,7 @@ impl PendingJob {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let local = path::absolute(local)?;
-        let mut request = b"LRQ1".to_vec();
-        request.push(match direction {
-            Direction::Push => 1,
-            Direction::Pull => 2,
-        });
-        for field in [
-            local.as_os_str().as_bytes(),
-            alias.as_bytes(),
-            remote.as_bytes(),
-        ] {
-            request.extend((field.len() as u64).to_be_bytes());
-            request.extend_from_slice(field);
-        }
+        let request = copy_request(direction, local.as_os_str().as_bytes(), alias, remote);
         Self::open(directory, &request)
     }
 

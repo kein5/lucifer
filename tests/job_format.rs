@@ -63,3 +63,12 @@ fn version_one_start_marker_recovers_the_original_plan() {
         JobState::Started(saved) if saved == plan
     ));
 }
+
+#[test]
+fn push_request_preserves_non_utf8_path_bytes() {
+    use lucifer_xfer::{job_format::copy_request, recovery::reconcile::Direction};
+    assert_eq!(
+        copy_request(Direction::Push, b"/\xff", "host", "x"),
+        b"LRQ1\x01\0\0\0\0\0\0\0\x02/\xff\0\0\0\0\0\0\0\x04host\0\0\0\0\0\0\0\x01x"
+    );
+}
