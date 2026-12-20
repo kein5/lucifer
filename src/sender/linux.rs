@@ -1,12 +1,7 @@
 pub mod rooted;
 
 use super::{Attempt, Sender};
-use crate::{
-    layout::Layout,
-    manifest::{Digest, Manifest},
-    plan,
-    recovery::checkpoint::SourceConfirmation,
-};
+use crate::{layout::Layout, manifest::Digest, plan, recovery::checkpoint::SourceConfirmation};
 use std::{
     fs::{File, Metadata},
     io::{self, Seek},
@@ -94,6 +89,7 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::Manifest;
     use std::{fs, io::Write, os::unix::fs::symlink};
 
     const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
