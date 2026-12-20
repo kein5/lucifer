@@ -52,6 +52,11 @@ unsafe extern "system" {
     ) -> u32;
     fn IsWellKnownSid(sid: *const u8, kind: i32) -> i32;
     fn EqualSid(left: *const u8, right: *const u8) -> i32;
+    fn GetSecurityDescriptorOwner(
+        descriptor: *const c_void,
+        owner: *mut *const u8,
+        defaulted: *mut i32,
+    ) -> i32;
     fn GetSecurityDescriptorControl(
         descriptor: *const c_void,
         control: *mut u16,
@@ -98,12 +103,16 @@ impl Descriptor {
         // SAFETY: ConvertSidToStringSidA transferred this allocation to us.
         unsafe { LocalFree(text.cast()) };
 
+        Self::from_sddl(CStr::from_bytes_with_nul(&sddl).map_err(|_| io::ErrorKind::InvalidData)?)
+    }
+
+    fn from_sddl(sddl: &CStr) -> io::Result<Self> {
         let mut descriptor = ptr::null_mut();
         // SAFETY: The SDDL is NUL-terminated, the output slot remains live
         // and the size output is optional.
         let converted = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                sddl.as_ptr().cast(),
+                sddl.as_ptr(),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 ptr::null_mut(),
@@ -153,8 +162,6 @@ enum Policy {
 }
 
 fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) -> io::Result<()> {
-    let mut owner = ptr::null();
-    let mut acl = ptr::null();
     let mut descriptor = ptr::null_mut();
     // SAFETY: The borrowed handle and output slots remain live for the call.
     let status = unsafe {
@@ -162,9 +169,9 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
             handle.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
             ptr::null_mut(),
-            &mut acl,
+            ptr::null_mut(),
+            ptr::null_mut(),
             ptr::null_mut(),
             &mut descriptor,
         )
@@ -175,7 +182,12 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
     if descriptor.is_null() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let descriptor = Descriptor(descriptor);
+    check_descriptor(&Descriptor(descriptor), account, policy)
+}
+
+fn check_descriptor(descriptor: &Descriptor, account: &Account, policy: Policy) -> io::Result<()> {
+    let mut owner = ptr::null();
+    let mut acl = ptr::null();
     let sid = account.sid();
     let mut control = 0;
     let mut revision = 0;
@@ -184,6 +196,9 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
     // SAFETY: The returned owner and DACL borrow the live descriptor.
     // Account stores the token SID with DWORD alignment.
     unsafe {
+        if GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) == 0 {
+            return Err(io::Error::last_os_error());
+        }
         if owner.is_null() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -256,4 +271,33 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_control_is_limited_to_os_owned_ancestors() {
+        let account = Account::current().unwrap();
+        for sddl in [c"O:SYD:P(A;;FA;;;BA)", c"O:BAD:P(A;;FA;;;SY)"] {
+            let descriptor = Descriptor::from_sddl(sddl).unwrap();
+            check_descriptor(&descriptor, &account, Policy::Ancestor).unwrap();
+            assert_eq!(
+                check_descriptor(&descriptor, &account, Policy::Profile)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        for sddl in [c"O:SYD:P(A;;WD;;;BU)", c"O:BUD:P(A;;FR;;;BU)"] {
+            let descriptor = Descriptor::from_sddl(sddl).unwrap();
+            assert_eq!(
+                check_descriptor(&descriptor, &account, Policy::Ancestor)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
 }

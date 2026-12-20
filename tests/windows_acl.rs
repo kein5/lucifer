@@ -235,12 +235,15 @@ fn profile_and_ancestor_acls_distinguish_creation_from_replacement() {
             .kind(),
         ErrorKind::PermissionDenied
     );
-    set_acl(
-        &fixture.0,
-        "D:P(A;;FA;;;USER)(A;;0x6;;;OTHER)(A;OICIIO;FA;;;OTHER)",
-    );
-    ancestor().unwrap();
-    assert_eq!(check().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    for grant in ["(A;;0x6;;;OTHER)", "(A;OICIIO;FA;;;OTHER)"] {
+        set_acl(&fixture.0, &format!("D:P(A;;FA;;;USER){grant}"));
+        ancestor().unwrap();
+        assert_eq!(
+            check().unwrap_err().kind(),
+            ErrorKind::PermissionDenied,
+            "{grant}"
+        );
+    }
     for grant in [
         "0x40;;;OTHER",
         "SD;;;OTHER",
