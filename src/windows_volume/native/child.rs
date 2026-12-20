@@ -1338,28 +1338,43 @@ mod tests {
             job.started_push(&source, "host", principals, "out/file", None),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
-        let query = job
-            .started_push(&source, "host", principals, "in/file", None)
-            .unwrap();
-        let attempt = query.attempt();
-        assert_eq!(attempt.job, id);
-        let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
-        for (number, payload) in [
-            (1u64, vec![0]),
-            (1, [b"PRNT".as_slice(), &[7; 16]].concat()),
-            (3, [b"DONE".as_slice(), &[7; 32]].concat()),
-        ] {
-            replies.extend((40 + payload.len() as u32).to_be_bytes());
-            replies.extend(id.to_be_bytes());
-            replies.extend(attempt.nonce.to_be_bytes());
-            replies.extend(number.to_be_bytes());
-            replies.extend(payload);
-        }
-        let mut sent = Vec::new();
-        query
-            .resume_over_stdio(&mut replies.as_slice(), &mut sent)
-            .unwrap();
-        assert_eq!(&sent[54..62], b"\x03in/file");
+        let resume = |staged: bool| {
+            let query = job
+                .started_push(&source, "host", principals, "in/file", None)
+                .unwrap();
+            let attempt = query.attempt();
+            assert_eq!(attempt.job, id);
+            let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+            let mut frame = |number: u64, payload: Vec<u8>| {
+                replies.extend((40 + payload.len() as u32).to_be_bytes());
+                replies.extend(id.to_be_bytes());
+                replies.extend(attempt.nonce.to_be_bytes());
+                replies.extend(number.to_be_bytes());
+                replies.extend(payload);
+            };
+            frame(1, vec![0]);
+            frame(1, [b"PRNT".as_slice(), &[7; 16]].concat());
+            if staged {
+                for number in [3, 4] {
+                    frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+                }
+            } else {
+                frame(3, [b"DONE".as_slice(), &[7; 32]].concat());
+            }
+
+            let mut sent = Vec::new();
+            let result = query.resume_over_stdio(&mut replies.as_slice(), &mut sent);
+            assert_eq!(&sent[54..62], b"\x03in/file");
+            result
+        };
+        resume(false).unwrap();
+        fs::write(path.join("missing"), b"new").unwrap();
+        assert!(matches!(
+            resume(true),
+            Err(crate::sender::windows::StdioError::Source(
+                crate::sender::SourceError::Changed
+            ))
+        ));
         drop(job);
 
         let changed = Principals {
