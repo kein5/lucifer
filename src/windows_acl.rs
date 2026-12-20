@@ -11,9 +11,16 @@ const OWNER_SECURITY_INFORMATION: u32 = 1;
 const DACL_SECURITY_INFORMATION: u32 = 4;
 const SE_DACL_PROTECTED: u16 = 0x1000;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+/// Object, container, no-propagate, inherit-only and inherited.
+const ACE_INHERITANCE_FLAGS: u8 = 0x1f;
+const INHERIT_ONLY_ACE: u8 = 0x08;
 const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
 const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
+/// FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY creates entries without replacing existing ones.
+const FILE_ADD_ENTRIES: u32 = 0x0000_0006;
 const SDDL_REVISION_1: u32 = 1;
+const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
 
 #[repr(C)]
 struct Acl {
@@ -43,7 +50,13 @@ unsafe extern "system" {
         sacl: *mut *const Acl,
         descriptor: *mut *mut c_void,
     ) -> u32;
+    fn IsWellKnownSid(sid: *const u8, kind: i32) -> i32;
     fn EqualSid(left: *const u8, right: *const u8) -> i32;
+    fn GetSecurityDescriptorOwner(
+        descriptor: *const c_void,
+        owner: *mut *const u8,
+        defaulted: *mut i32,
+    ) -> i32;
     fn GetSecurityDescriptorControl(
         descriptor: *const c_void,
         control: *mut u16,
@@ -90,12 +103,16 @@ impl Descriptor {
         // SAFETY: ConvertSidToStringSidA transferred this allocation to us.
         unsafe { LocalFree(text.cast()) };
 
+        Self::from_sddl(CStr::from_bytes_with_nul(&sddl).map_err(|_| io::ErrorKind::InvalidData)?)
+    }
+
+    fn from_sddl(sddl: &CStr) -> io::Result<Self> {
         let mut descriptor = ptr::null_mut();
         // SAFETY: The SDDL is NUL-terminated, the output slot remains live
         // and the size output is optional.
         let converted = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                sddl.as_ptr().cast(),
+                sddl.as_ptr(),
                 SDDL_REVISION_1,
                 &mut descriptor,
                 ptr::null_mut(),
@@ -132,14 +149,19 @@ pub fn require_profile_acl(handle: BorrowedHandle<'_>, account: &Account) -> io:
     require_acl(handle, account, Policy::Profile)
 }
 
+/// Checks a stable volume root or profile ancestor opened with READ_CONTROL.
+/// Only OS-owned ancestors may grant OS identities control beyond the account.
+pub fn require_ancestor_acl(handle: BorrowedHandle<'_>, account: &Account) -> io::Result<()> {
+    require_acl(handle, account, Policy::Ancestor)
+}
+
 enum Policy {
     Private,
     Profile,
+    Ancestor,
 }
 
 fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) -> io::Result<()> {
-    let mut owner = ptr::null();
-    let mut acl = ptr::null();
     let mut descriptor = ptr::null_mut();
     // SAFETY: The borrowed handle and output slots remain live for the call.
     let status = unsafe {
@@ -147,9 +169,9 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
             handle.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
             ptr::null_mut(),
-            &mut acl,
+            ptr::null_mut(),
+            ptr::null_mut(),
             ptr::null_mut(),
             &mut descriptor,
         )
@@ -160,7 +182,12 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
     if descriptor.is_null() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let descriptor = Descriptor(descriptor);
+    check_descriptor(&Descriptor(descriptor), account, policy)
+}
+
+fn check_descriptor(descriptor: &Descriptor, account: &Account, policy: Policy) -> io::Result<()> {
+    let mut owner = ptr::null();
+    let mut acl = ptr::null();
     let sid = account.sid();
     let mut control = 0;
     let mut revision = 0;
@@ -169,7 +196,18 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
     // SAFETY: The returned owner and DACL borrow the live descriptor.
     // Account stores the token SID with DWORD alignment.
     unsafe {
-        if owner.is_null() || EqualSid(owner, sid.as_ptr()) == 0 {
+        if GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if owner.is_null() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let os_identity = |value| {
+            IsWellKnownSid(value, WIN_LOCAL_SYSTEM_SID) != 0
+                || IsWellKnownSid(value, WIN_BUILTIN_ADMINISTRATORS_SID) != 0
+        };
+        let os_owned = matches!(policy, Policy::Ancestor) && os_identity(owner);
+        if !os_owned && EqualSid(owner, sid.as_ptr()) == 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
@@ -215,6 +253,16 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
             let rights = mask.read_unaligned();
             let allowed = match policy {
                 Policy::Private => (*ace).flags == 0 && rights == FILE_ALL_ACCESS && trustee == sid,
+                Policy::Ancestor => {
+                    let flags = (*ace).flags;
+                    flags & !ACE_INHERITANCE_FLAGS == 0
+                        && (flags & INHERIT_ONLY_ACE != 0
+                            || rights & !(FILE_GENERIC_READ_EXECUTE | FILE_ADD_ENTRIES) == 0
+                            || trustee == sid
+                            || (os_owned
+                                && trustee.as_ptr().cast::<u32>().is_aligned()
+                                && os_identity(trustee.as_ptr())))
+                }
                 Policy::Profile => rights & !FILE_GENERIC_READ_EXECUTE == 0 || trustee == sid,
             };
             if !allowed {
@@ -223,4 +271,33 @@ fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_control_is_limited_to_os_owned_ancestors() {
+        let account = Account::current().unwrap();
+        for sddl in [c"O:SYD:P(A;;FA;;;BA)", c"O:BAD:P(A;;FA;;;SY)"] {
+            let descriptor = Descriptor::from_sddl(sddl).unwrap();
+            check_descriptor(&descriptor, &account, Policy::Ancestor).unwrap();
+            assert_eq!(
+                check_descriptor(&descriptor, &account, Policy::Profile)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        for sddl in [c"O:SYD:P(A;;WD;;;BU)", c"O:BUD:P(A;;FR;;;BU)"] {
+            let descriptor = Descriptor::from_sddl(sddl).unwrap();
+            assert_eq!(
+                check_descriptor(&descriptor, &account, Policy::Ancestor)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
 }
