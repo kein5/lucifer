@@ -263,6 +263,16 @@ mod tests {
     }
 
     #[test]
+    fn open_from_volume_guid_root() {
+        let system = std::env::var("SystemRoot").unwrap();
+        let (drive, path) = system.split_once(r":\").unwrap();
+        let root = crate::windows_volume::VolumeRoot::open(drive.as_bytes()[0]).unwrap();
+        let first = path.split('\\').next().unwrap();
+        let dir = open_child(root.as_handle(), first, ChildKind::Directory).unwrap();
+        assert!(dir.metadata().unwrap().is_dir());
+    }
+
+    #[test]
     fn open_one_component_at_a_time_for_reading() {
         let scratch = Scratch::new("open");
         let root = scratch.open();
@@ -339,9 +349,8 @@ mod tests {
         let dir = scratch.0.join("dir");
         let junction = scratch.0.join("junction");
         let made = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&dir)
+            .current_dir(&scratch.0)
+            .args(["/D", "/C", "mklink", "/J", "junction", "dir"])
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
@@ -349,6 +358,12 @@ mod tests {
         let root = scratch.open();
         assert!(open_child(root.as_handle(), "dir", ChildKind::Directory).is_ok());
         assert!(open_child(root.as_handle(), "junction", ChildKind::Directory).is_err());
+
+        let moved = scratch.0.join("moved");
+        fs::rename(&dir, &moved).unwrap();
+        let error = open_child(root.as_handle(), "junction", ChildKind::Directory).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        fs::rename(moved, &dir).unwrap();
 
         let links = symlink_dir(&dir, scratch.0.join("dir-link"))
             .and_then(|()| symlink_file(dir.join("file.txt"), scratch.0.join("file-link")));
