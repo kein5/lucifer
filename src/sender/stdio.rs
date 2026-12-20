@@ -1,0 +1,130 @@
+#[cfg(target_os = "linux")]
+use super::linux::rooted::RootedSource;
+#[cfg(windows)]
+use super::windows::RootedSource;
+use super::{Attempt, SourceError as Error};
+use crate::{
+    manifest::{Digest, Manifest},
+    plan,
+    recovery::checkpoint::confirmation,
+};
+use std::io::{self, Read, Write};
+
+#[derive(Debug)]
+pub enum StdioError {
+    /// Transfer or source revalidation failed before `CONF` was sent.
+    Source(Error),
+    /// The receiver may have published. Query it before retrying.
+    OutcomeUnknown(io::Error),
+}
+
+impl RootedSource<'_> {
+    fn manifest(&self) -> Result<Manifest<'_>, StdioError> {
+        Manifest::parse(self.canonical(), None)
+            .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))
+    }
+
+    /// Send the manifest and start permission before serving push requests.
+    /// The caller must authenticate the binding and sync the P-05 request,
+    /// binding, manifest and start record before calling this method.
+    pub fn serve_push_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        start_number: u64,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        self.serve_over_stdio(
+            attempt,
+            manifest_number,
+            Some(start_number),
+            completion_number,
+            input,
+            output,
+        )
+    }
+
+    /// Send the planned manifest before waiting for the pull receiver's first request.
+    pub fn serve_pull_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        self.serve_over_stdio(
+            attempt,
+            manifest_number,
+            None,
+            completion_number,
+            input,
+            output,
+        )
+    }
+
+    fn serve_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        manifest_number: u64,
+        start_number: Option<u64>,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        if manifest_number == completion_number
+            || start_number == Some(manifest_number)
+            || start_number == Some(completion_number)
+        {
+            return Err(StdioError::Source(Error::Io(
+                io::ErrorKind::InvalidInput.into(),
+            )));
+        }
+        let manifest = self.manifest()?;
+        let transport = |e| StdioError::Source(Error::Send(crate::sender::Error::Transport(e)));
+        crate::manifest::wire::write(output, attempt, manifest_number, &manifest)
+            .map_err(transport)?;
+        if let Some(number) = start_number {
+            confirmation::write_start(output, attempt, number, manifest.id()).map_err(transport)?;
+        }
+        let digest = *manifest.file_digest();
+        self.serve_chunks(attempt, completion_number, digest, input, output)
+    }
+
+    /// Serve chunk requests until a matching end frame arrives.
+    /// Send `CONF` after final revalidation, then
+    /// require `DONE` for the planned file digest.
+    pub fn transfer_over_stdio<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        number: u64,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        let digest = *self.manifest()?.file_digest();
+        self.serve_chunks(attempt, number, digest, input, output)
+    }
+
+    fn serve_chunks<I: Read, O: Write>(
+        self,
+        attempt: Attempt,
+        number: u64,
+        digest: Digest,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        let confirmed = self
+            .transfer(attempt, |sender| {
+                crate::chunk::serve_all(&mut *input, &mut *output, sender)
+            })
+            .map_err(StdioError::Source)?;
+        confirmation::write(output, number, confirmed).map_err(StdioError::OutcomeUnknown)?;
+        confirmation::read_completion(input, attempt, number, digest)
+            .map_err(StdioError::OutcomeUnknown)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -62,8 +62,12 @@ unsafe extern "system" {
 
 /// Generate a pair for first-time setup. Reuse the stored pair on subsequent transfers.
 pub fn generate_push_principals() -> io::Result<PushPrincipals> {
+    PushPrincipals::decode(&random_bytes::<32>()?)
+}
+
+pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-    let mut raw = [0u8; 32];
+    let mut raw = [0u8; N];
     // SAFETY: The system RNG takes a null algorithm handle and writes into the live buffer.
     let status = unsafe {
         BCryptGenRandom(
@@ -78,7 +82,7 @@ pub fn generate_push_principals() -> io::Result<PushPrincipals> {
             "BCryptGenRandom failed with NTSTATUS {status:#010x}"
         )));
     }
-    PushPrincipals::decode(&raw)
+    Ok(raw)
 }
 
 pub struct Account {
