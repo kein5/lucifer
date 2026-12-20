@@ -8,6 +8,8 @@
 //! pull with status 0 and serves manifest 2 and completion 3 on the same streams.
 //! Feature 0x05 accepts a new push after account authorization and principal lookup.
 //! With the same checks it accepts a result query (operation 3) for a started push.
+//! Feature 0x25 requires a 32-byte BLAKE3 digest between the operation and name
+//! for both push and result query.
 //! Other operations and base-only requests get status 8. An absent account,
 //! unsafe root or missing destination parent has a bound refusal before close.
 //! Import (0x09) returns an access byte followed by the two 16-byte IDs.
@@ -17,6 +19,7 @@ use crate::agent::{
     AgentRoot, AuthenticatedPush, PrepareError, Prepared, PushError, PushPrincipals,
     open_account_directory,
 };
+use crate::manifest::Digest;
 use crate::recovery::{checkpoint::batch::Attempt, reconcile::Direction};
 use crate::sender::linux::rooted::StdioError;
 use std::io::{self, ErrorKind, Read, Write};
@@ -26,9 +29,11 @@ const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
 const PUSH_HELLO: &[u8; 6] = b"XFER\x01\x05";
+const HASH_PUSH_HELLO: &[u8; 6] = b"XFER\x01\x25";
 const MAX_FRAME: usize = 65536;
 const IDENTITY: usize = 40;
 pub const MAX_NAME: usize = MAX_FRAME - IDENTITY - 1;
+pub const MAX_HASH_NAME: usize = MAX_NAME - size_of::<Digest>();
 const REQUEST_NUMBER: u64 = 1;
 const PUSH: u8 = 1;
 const PULL: u8 = 2;
@@ -55,6 +60,7 @@ pub fn initiate(
         attempt,
         operation,
         name,
+        expected: None,
     };
     negotiate(&mut input, &mut output, HELLO, request, UNSUPPORTED)
 }
@@ -72,6 +78,7 @@ pub fn initiate_pull(
         attempt,
         operation: Operation::Pull,
         name,
+        expected: None,
     };
     negotiate(input, output, PULL_HELLO, request, ACCEPTED)
 }
@@ -82,13 +89,20 @@ pub(crate) fn initiate_push(
     attempt: Attempt,
     operation: Operation,
     name: &str,
+    expected: Option<Digest>,
 ) -> io::Result<()> {
     let request = CopyRequest {
         attempt,
         operation,
         name,
+        expected,
     };
-    negotiate(input, output, PUSH_HELLO, request, ACCEPTED)
+    let hello = if expected.is_some() {
+        HASH_PUSH_HELLO
+    } else {
+        PUSH_HELLO
+    };
+    negotiate(input, output, hello, request, ACCEPTED)
 }
 
 const NO_ACCOUNT: u8 = 10;
@@ -129,7 +143,12 @@ fn negotiate(
     request: CopyRequest,
     status: u8,
 ) -> io::Result<()> {
-    if request.name.len() > MAX_NAME || !crate::valid_name(request.name) {
+    let limit = if request.expected.is_some() {
+        MAX_HASH_NAME
+    } else {
+        MAX_NAME
+    };
+    if request.name.len() > limit || !crate::valid_name(request.name) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "invalid remote name",
@@ -214,6 +233,7 @@ fn serve_hello(
         h if h == IMPORT => IMPORT,
         h if h == PULL_HELLO => PULL_HELLO,
         h if h == PUSH_HELLO => PUSH_HELLO,
+        h if h == HASH_PUSH_HELLO => HASH_PUSH_HELLO,
         _ => HELLO,
     };
     write_frame(&mut output, feature)?;
@@ -232,7 +252,8 @@ fn serve_hello(
         return Ok(());
     }
     let request = read_frame(&mut input)?;
-    let request = CopyRequest::decode(&request).ok_or_else(|| invalid("malformed request"))?;
+    let request =
+        CopyRequest::decode(&request, feature).ok_or_else(|| invalid("malformed request"))?;
     serve_request(input, output, account, feature, request)
 }
 
@@ -245,7 +266,7 @@ fn serve_request(
 ) -> Result<(), AgentError> {
     let direction = match (feature, request.operation) {
         (PULL_HELLO, Operation::Pull) => Direction::Pull,
-        (PUSH_HELLO, Operation::Push | Operation::QueryPush) => Direction::Push,
+        (PUSH_HELLO | HASH_PUSH_HELLO, Operation::Push | Operation::QueryPush) => Direction::Push,
         _ => {
             write_frame(&mut output, &reply(request.attempt, UNSUPPORTED))?;
             return Ok(());
@@ -286,7 +307,7 @@ fn serve_request(
             let push = AuthenticatedPush {
                 initiator: &principals.initiator,
                 agent: &principals.agent,
-                expected: None,
+                expected: request.expected,
             };
             let attempt = request.attempt;
             match request.operation {
@@ -304,6 +325,7 @@ struct CopyRequest<'a> {
     attempt: Attempt,
     operation: Operation,
     name: &'a str,
+    expected: Option<Digest>,
 }
 
 impl<'a> CopyRequest<'a> {
@@ -314,11 +336,14 @@ impl<'a> CopyRequest<'a> {
             Operation::Pull => PULL,
             Operation::QueryPush => QUERY_PUSH,
         });
+        if let Some(expected) = self.expected {
+            body.extend(expected);
+        }
         body.extend(self.name.as_bytes());
         body
     }
 
-    fn decode(body: &'a [u8]) -> Option<Self> {
+    fn decode(body: &'a [u8], hello: &[u8; 6]) -> Option<Self> {
         let (job, body) = body.split_first_chunk()?;
         let (nonce, body) = body.split_first_chunk()?;
         let (number, body) = body.split_first_chunk()?;
@@ -332,6 +357,12 @@ impl<'a> CopyRequest<'a> {
             QUERY_PUSH => Operation::QueryPush,
             _ => return None,
         };
+        let (expected, name) = if hello == HASH_PUSH_HELLO {
+            let (digest, name) = name.split_first_chunk()?;
+            (Some(*digest), name)
+        } else {
+            (None, name)
+        };
         let name = std::str::from_utf8(name)
             .ok()
             .filter(|name| crate::valid_name(name))?;
@@ -342,6 +373,7 @@ impl<'a> CopyRequest<'a> {
             },
             operation,
             name,
+            expected,
         })
     }
 }
@@ -441,6 +473,7 @@ mod tests {
             attempt: ATTEMPT,
             operation,
             name,
+            expected: None,
         };
         write_frame(&mut input, &request.encode()).unwrap();
         input
@@ -533,7 +566,7 @@ mod tests {
         let mut frames = sent.as_slice();
         assert_eq!(read_frame(&mut frames)?, PULL_HELLO);
         let request = read_frame(&mut frames)?;
-        let request = CopyRequest::decode(&request).unwrap();
+        let request = CopyRequest::decode(&request, PULL_HELLO).unwrap();
         assert!(request.attempt == ATTEMPT);
         assert!(request.operation == Operation::Pull);
         assert_eq!(request.name, "data");
@@ -656,6 +689,37 @@ mod tests {
     }
 
     #[test]
+    fn hashed_push_refuses_an_ordinary_hello_before_request_or_start() -> io::Result<()> {
+        use crate::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
+
+        let dir = private_dir_in_cwd("hash-hello")?;
+        let account = File::open(&dir.0)?;
+        fs::write(dir.0.join("source"), b"payload")?;
+        let pending = PendingJob::open(&account, b"hash")?;
+        let attempt = pending.new_attempt()?;
+        let source = RootedSource::plan(&account, "source", None).unwrap();
+        let push = AuthenticatedPush {
+            initiator: &[1; 16],
+            agent: &[2; 16],
+            source: b"/client/source",
+            remote: "result",
+            expected: Some(*blake3::hash(b"payload").as_bytes()),
+        };
+        let mut agent = Vec::new();
+        write_frame(&mut agent, PUSH_HELLO)?;
+        let mut output = Vec::new();
+        let error = push
+            .send_over_stdio(pending, attempt, source, &mut agent.as_slice(), &mut output)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(output, b"\0\0\0\x06XFER\x01\x25");
+        drop(error);
+        assert!(PendingJob::open(&account, b"hash")?.plan()?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_push_resumes_with_only_the_missing_tail() -> io::Result<()> {
         use crate::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
 
@@ -760,18 +824,20 @@ mod tests {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(dir.0.join("root/inbox"))?;
-        let push = |remote| AuthenticatedPush {
-            initiator: &[1; 16],
-            agent: &[2; 16],
-            source: b"/client/source",
-            remote,
-            expected: None,
-        };
         let source = dir.0.join("source");
-        for (key, remote, staged) in [
-            ("done", "inbox/done", false),
-            ("staged", "inbox/staged", true),
+        let digest = *blake3::hash(b"payload").as_bytes();
+        for (key, remote, staged, expected_hash) in [
+            ("done", "inbox/done", false, None),
+            ("staged", "inbox/staged", true, None),
+            ("hashed", "inbox/hashed", false, Some(digest)),
         ] {
+            let push = || AuthenticatedPush {
+                initiator: &[1; 16],
+                agent: &[2; 16],
+                source: b"/client/source",
+                remote,
+                expected: expected_hash,
+            };
             fs::write(&source, b"payload")?;
             let pending = PendingJob::open(&account, key.as_bytes())?;
             let attempt = pending.new_attempt()?;
@@ -780,7 +846,7 @@ mod tests {
                 fs::write(&source, b"PAYLOAD")?;
             }
             let (served, sent) = exchange(&account, |peer| {
-                push(remote)
+                push()
                     .send_over_stdio(pending, attempt, planned, &mut &*peer, &mut &*peer)
                     .map(|outcome| outcome.transfer.is_ok())
                     .unwrap()
@@ -796,8 +862,14 @@ mod tests {
                 .0
                 .join(format!("root/inbox/.lucifer/job-{:032x}", retry.job()));
             let before = fs::read(&journal)?;
+            assert_eq!(
+                crate::recovery::journal::header::decode(&before)?
+                    .binding
+                    .expected,
+                expected_hash
+            );
             let (served, result) = exchange(&account, |peer| {
-                push(remote)
+                push()
                     .started(&retry)?
                     .query_over_stdio(&mut &*peer, &mut &*peer)
             })?;
@@ -817,7 +889,7 @@ mod tests {
             if staged {
                 continue;
             }
-            let mut other = push(remote);
+            let mut other = push();
             other.agent = &[3; 16];
             assert_eq!(
                 other.started(&retry).err().map(|e| e.kind()),
@@ -825,7 +897,7 @@ mod tests {
             );
             fs::write(&principals, [[1; 16], [3; 16]].concat())?;
             let (served, result) = exchange(&account, |peer| {
-                push(remote)
+                push()
                     .started(&retry)?
                     .query_over_stdio(&mut &*peer, &mut &*peer)
             })?;
@@ -837,7 +909,7 @@ mod tests {
             fs::write(&principals, [[1; 16], [2; 16]].concat())?;
             fs::write(&final_path, b"paylaod")?;
             let (served, result) = exchange(&account, |peer| {
-                push(remote)
+                push()
                     .started(&retry)?
                     .query_over_stdio(&mut &*peer, &mut &*peer)
             })?;
@@ -881,7 +953,7 @@ mod tests {
             let mut body: Vec<u8> = (0..32).collect();
             body.extend([0, 0, 0, 0, 0, 0, 0, 1, byte]);
             body.extend(name.as_bytes());
-            let request = CopyRequest::decode(&body).unwrap();
+            let request = CopyRequest::decode(&body, HELLO).unwrap();
             assert!(request.attempt == Attempt { job, nonce });
             assert!(request.operation == operation);
             assert_eq!(request.name, name);

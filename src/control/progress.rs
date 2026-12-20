@@ -84,10 +84,15 @@ pub fn serve_cli() -> Result<(), AgentError> {
     write_frame(&mut output, &hello)?;
     let mut records = Records(output);
     let greeting = read_frame(&mut input)?;
-    check_hello(&greeting, inner)?;
+    let inner = if inner == PUSH_HELLO && greeting == HASH_PUSH_HELLO {
+        HASH_PUSH_HELLO
+    } else {
+        check_hello(&greeting, inner)?;
+        inner
+    };
     write_frame(&mut records, inner)?;
     let body = read_frame(&mut input)?;
-    let request = CopyRequest::decode(&body).ok_or_else(|| invalid("malformed request"))?;
+    let request = CopyRequest::decode(&body, inner).ok_or_else(|| invalid("malformed request"))?;
     METER.set(Some(Meter {
         attempt: request.attempt,
         total: 0,

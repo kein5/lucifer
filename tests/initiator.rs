@@ -661,6 +661,50 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
 }
 
 #[test]
+fn saved_hash_blocks_changed_and_omitted_values_before_ssh() {
+    use lucifer_xfer::{initiator::open_index_directory, recovery::reconcile::Direction};
+    let home = std::env::temp_dir().join(format!("xfer-hash-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let dir = open_index_directory(&home).unwrap();
+    let open = || {
+        PendingJob::open_copy(
+            &dir,
+            Direction::Push,
+            "source".as_ref(),
+            "capture",
+            "result",
+        )
+        .unwrap()
+    };
+    let job = open();
+    let (binding, canonical) = plan(job.job());
+    drop(job.save_plan(&binding, &canonical).unwrap());
+    let changed = format!("blake3:{}", "08".repeat(32));
+    for started in [false, true] {
+        if started {
+            drop(open().record_start().unwrap());
+        }
+        for options in [&[][..], &["--hash", changed.as_str()]] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+                .arg("push")
+                .args(options)
+                .args(["source", "capture:result"])
+                .env("HOME", &home)
+                .env(
+                    "PATH",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+                )
+                .env("XFER", env!("CARGO_BIN_EXE_xfer"))
+                .output()
+                .unwrap();
+            assert!(!home.join("request").exists());
+            assert_eq!(output.status.code(), Some(6));
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn started_cli_request_cannot_report_unpublished() {
     use lucifer_xfer::{initiator::open_index_directory, recovery::reconcile::Direction};
     let home = std::env::temp_dir().join(format!("xfer-cli-started-{}", std::process::id()));
@@ -670,6 +714,7 @@ fn started_cli_request_cannot_report_unpublished() {
         let job = PendingJob::open_copy(&dir, direction, local.as_ref(), alias, remote).unwrap();
         let (mut binding, canonical) = plan(job.job());
         binding.direction = direction;
+        binding.expected = None;
         job.save_plan(&binding, &canonical)
             .unwrap()
             .record_start()
