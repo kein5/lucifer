@@ -1036,6 +1036,7 @@ mod tests {
         set_acl(&file, "(A;;FR;;;BU)");
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
         set_acl(&file, "");
+        assert!(principals("lab").unwrap().is_some());
         set_acl(&index, "(A;;FR;;;BU)");
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
         set_acl(&index, "");
