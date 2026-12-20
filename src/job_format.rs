@@ -1,7 +1,43 @@
-use crate::recovery::journal::header;
+use crate::recovery::{journal::header, reconcile::Direction};
 use std::io::{self, Read};
 
 const MAGIC: &[u8] = b"XFERJOB\x01";
+
+pub fn copy_request(
+    direction: Direction,
+    absolute_local: &[u8],
+    alias: &str,
+    remote: &str,
+) -> Vec<u8> {
+    let mut request = b"LRQ1".to_vec();
+    request.push(match direction {
+        Direction::Push => 1,
+        Direction::Pull => 2,
+    });
+    for field in [absolute_local, alias.as_bytes(), remote.as_bytes()] {
+        request.extend((field.len() as u64).to_be_bytes());
+        request.extend_from_slice(field);
+    }
+    request
+}
+
+#[cfg(any(windows, test))]
+pub fn windows_copy_request(
+    direction: Direction,
+    local: &std::ffi::OsStr,
+    cwd: &std::ffi::OsStr,
+    alias: &str,
+    remote: &str,
+) -> io::Result<Vec<u8>> {
+    use crate::windows_path::{local_parts, under_directory};
+    let (drive, name) = local_parts(local).ok_or(io::ErrorKind::InvalidInput)?;
+    let (drive, name) = match drive {
+        Some(drive) => (drive, name.replace('\\', "/")),
+        None => under_directory(cwd, name).ok_or(io::ErrorKind::InvalidInput)?,
+    };
+    let absolute = format!("{}:/{name}", char::from(drive.to_ascii_uppercase()));
+    Ok(copy_request(direction, absolute.as_bytes(), alias, remote))
+}
 
 pub fn record(id: [u8; 16], request: &[u8]) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
@@ -60,5 +96,22 @@ impl JobState {
         }
         bytes.truncate(len);
         Ok(Self::Started(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_retries_use_the_same_absolute_utf8_request() {
+        let expected =
+            b"LRQ1\x02\0\0\0\0\0\0\0\x08D:/a/\xe7\x8c\xab\0\0\0\0\0\0\0\x01h\0\0\0\0\0\0\0\x02in";
+        for local in [r"d:\a\猫", "D:/a/猫", r".\猫"] {
+            let bytes =
+                windows_copy_request(Direction::Pull, local.as_ref(), r"d:\a".as_ref(), "h", "in")
+                    .unwrap();
+            assert_eq!(bytes, expected);
+        }
     }
 }
