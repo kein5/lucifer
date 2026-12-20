@@ -388,12 +388,21 @@ pub(super) fn open_profile_directory(parent: BorrowedHandle<'_>, name: &str) -> 
 enum Operation<'a> {
     ProfileDirectory,
     Existing(ChildKind, Option<&'a Account>),
+    OpenJob(&'a Account),
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
     CreateMetadata(&'a Account),
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
+}
+
+pub(super) fn open_job(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<Option<File>> {
+    try_open(parent, name, Operation::OpenJob(account))
 }
 
 fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io::Result<File> {
@@ -428,6 +437,7 @@ fn try_open(
     require_case_insensitive(parent)?;
     let (kind, private, descriptor, held) = match operation {
         Operation::ProfileDirectory => (ChildKind::Directory, None, None, None),
+        Operation::OpenJob(account) => (ChildKind::File, Some(account), None, None),
         Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
@@ -449,6 +459,9 @@ fn try_open(
     let (disposition, expected, write_access) = match descriptor {
         Some(_) if kind == ChildKind::Directory => (FILE_CREATE, FILE_CREATED, 0),
         Some(_) => (FILE_CREATE, FILE_CREATED, FILE_WRITE_DATA),
+        None if matches!(operation, Operation::OpenJob(_)) => {
+            (FILE_OPEN, FILE_OPENED, FILE_WRITE_DATA)
+        }
         None => (FILE_OPEN, FILE_OPENED, 0),
     };
     let wide: Vec<u16> = name.encode_utf16().collect();
@@ -904,6 +917,61 @@ mod tests {
         let mut contents = Vec::new();
         reopened.read_to_end(&mut contents).unwrap();
         assert_eq!(contents, b"original");
+    }
+
+    #[test]
+    fn job_locks_exclude_only_the_same_request_until_drop() {
+        use super::super::ProfilePath;
+
+        let scratch = Scratch::new("job-lock");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let open = || {
+            ProfilePath::open_path(path)
+                .unwrap()
+                .open_index(&account)
+                .unwrap()
+        };
+        let first = open();
+        let second = open();
+        assert!(
+            matches!(first.lock_job(&account, b""), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert!(first.lock_job(&account, b"push").unwrap().is_none());
+        for request in [b"push", b"pull"] {
+            let name = format!("job-{}", blake3::hash(request));
+            create_private_file(first.index_directory(), &name, &account)
+                .unwrap()
+                .write_all(b"id")
+                .unwrap();
+        }
+        let mut held = first.lock_job(&account, b"push").unwrap().unwrap();
+        assert!(
+            matches!(second.lock_job(&account, b"push"), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let _other = second.lock_job(&account, b"pull").unwrap().unwrap();
+        let mut id = [0; 2];
+        held.io().read_exact(&mut id).unwrap();
+        assert_eq!(&id, b"id");
+        held.io().write_all(b"plan").unwrap();
+        held.sync_all().unwrap();
+        drop(held);
+        let mut reopened = second.lock_job(&account, b"push").unwrap().unwrap();
+        let mut bytes = Vec::new();
+        reopened.io().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"idplan");
+        drop(reopened);
+
+        let job = path
+            .join(".xfer")
+            .join(format!("job-{}", blake3::hash(b"push")));
+        fs::hard_link(job, path.join("alias")).unwrap();
+        assert!(
+            matches!(first.lock_job(&account, b"push"), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
     }
 
     #[test]

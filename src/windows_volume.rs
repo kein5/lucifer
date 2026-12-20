@@ -7,8 +7,8 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    ChildKind, IndexChain, ParentLock, ProfileChain, ProfileError, ProfileLocation, VolumeRoot,
-    open_child, open_private_child,
+    ChildKind, IndexChain, LockedJob, ParentLock, ProfileChain, ProfileError, ProfileLocation,
+    VolumeRoot, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -236,7 +236,52 @@ mod native {
         index: File,
     }
 
+    #[must_use = "dropping the guard releases the job lock"]
+    pub struct LockedJob<'a> {
+        _chain: &'a IndexChain,
+        file: File,
+    }
+
+    impl LockedJob<'_> {
+        pub fn io(&mut self) -> impl io::Read + io::Write + io::Seek + '_ {
+            &mut self.file
+        }
+
+        pub fn sync_all(&self) -> io::Result<()> {
+            self.file.sync_all()
+        }
+    }
+
+    impl Drop for LockedJob<'_> {
+        fn drop(&mut self) {
+            let _ = self.file.unlock();
+        }
+    }
+
     impl IndexChain {
+        /// Lock an existing job without waiting. Supply the canonical request
+        /// bytes without the attempt nonce. Only a missing job returns None.
+        pub fn lock_job(
+            &self,
+            account: &Account,
+            request: &[u8],
+        ) -> io::Result<Option<LockedJob<'_>>> {
+            if request.is_empty() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let directory = self.index_directory();
+            require_private_acl(directory, account)?;
+            let name = format!("job-{}", blake3::hash(request));
+            let Some(file) = child::open_job(directory, &name, account)? else {
+                return Ok(None);
+            };
+            file.try_lock()?;
+            let guard = LockedJob { _chain: self, file };
+            require_private_acl(directory, account)?;
+            recheck_final(directory, &name, &guard.file, account)?;
+            Ok(Some(guard))
+        }
+
         /// Check every ancestor before looking for an existing index directory.
         pub fn open(account: &Account) -> Result<Self, ProfileError> {
             ProfilePath::open_verified(account)?.open_index(account)
