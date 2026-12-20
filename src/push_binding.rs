@@ -5,9 +5,14 @@
 //! The agent answers PRNT with the authorized parent identity only when that digest
 //! matches its own principals. Neither frame grants permission to start.
 
-use crate::recovery::checkpoint::batch::Attempt;
+use crate::manifest::Digest;
 #[cfg(target_os = "linux")]
 use crate::recovery::checkpoint::publication::linux::RootedDestination;
+use crate::recovery::{
+    checkpoint::batch::Attempt,
+    journal::header,
+    reconcile::{Binding, Direction},
+};
 use std::io::{self, Read, Write};
 
 /// Both authenticated principals of one push, as each side resolved them.
@@ -42,7 +47,7 @@ pub(crate) fn source_id(source: &[u8]) -> [u8; 32] {
     blake3::derive_key("lucifer xfer push source v1", source)
 }
 
-pub(crate) fn exchange(
+fn exchange(
     attempt: Attempt,
     principals: Principals<'_>,
     source: [u8; 32],
@@ -52,6 +57,38 @@ pub(crate) fn exchange(
     let frame = [source, principals.digest(attempt)];
     send(output, attempt, b"SRCE", frame.as_flattened())?;
     receive(input, attempt, b"PRNT")
+}
+
+/// Check the saved plan against the authenticated request before negotiating a
+/// started push query. Call this after request 1 succeeds. SRCE
+/// repeats the saved source and PRNT must return the saved parent. Manifest 2
+/// resends the saved manifest and result 3 answers. A plan for another job or
+/// direction, or with a malformed source, fails with `InvalidInput` before SRCE.
+pub fn query_saved_push(
+    attempt: Attempt,
+    plan: &crate::recovery::journal::header::Header<'_>,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> io::Result<crate::recovery::checkpoint::confirmation::QueryResult> {
+    use crate::{
+        manifest::wire,
+        recovery::{checkpoint::confirmation, reconcile::Direction},
+    };
+    let binding = &plan.binding;
+    let source = match <[u8; 32]>::try_from(binding.source) {
+        Ok(source) if binding.job == attempt.job && binding.direction == Direction::Push => source,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let principals = Principals {
+        initiator: binding.initiator,
+        agent: binding.agent,
+    };
+    let parent = exchange(attempt, principals, source, input, output)?;
+    if parent.as_slice() != binding.parent {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    wire::write(output, attempt, 2, &plan.manifest)?;
+    confirmation::read_result(input, attempt, 3, &plan.manifest)
 }
 
 /// Keep the same destination for publication. The returned source is opaque to the agent.
@@ -74,6 +111,34 @@ pub fn accept(
 }
 
 impl Principals<'_> {
+    /// Check the indexed request before querying. The index must match the full remote path.
+    /// The query must still compare PRNT with the saved parent.
+    pub fn check_saved_push(
+        &self,
+        job: u128,
+        source: &[u8; 32],
+        remote: &str,
+        expected: Option<Digest>,
+        plan: &header::Header<'_>,
+    ) -> io::Result<()> {
+        let request = Binding {
+            job,
+            initiator: self.initiator,
+            agent: self.agent,
+            direction: Direction::Push,
+            source,
+            parent: plan.binding.parent,
+            final_name: remote.rsplit('/').next().unwrap(),
+            manifest_id: plan.manifest.id(),
+            expected,
+            no_replace: true,
+        };
+        if plan.binding != request {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(())
+    }
+
     fn digest(&self, attempt: Attempt) -> [u8; 32] {
         let mut material = attempt.job.to_be_bytes().to_vec();
         material.extend(attempt.nonce.to_be_bytes());
