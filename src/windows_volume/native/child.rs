@@ -84,8 +84,19 @@ trait HandleInfo: Default {
 
 #[repr(C)]
 #[derive(Default)]
+struct BasicInfo {
+    _creation_time: i64,
+    _last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    _attributes: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct StandardInfo {
-    _sizes: [i64; 2],
+    _allocation_size: i64,
+    end_of_file: i64,
     links: u32,
     delete_pending: u8,
     directory: u8,
@@ -99,7 +110,7 @@ struct AttributeTagInfo {
 }
 
 #[repr(C)]
-#[derive(Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct IdInfo {
     volume_serial: u64,
     file_id: [u8; 16],
@@ -125,6 +136,10 @@ struct HandleFileInformation {
 
 #[repr(C, align(8))]
 struct Listing([u8; LISTING_LEN]);
+
+impl HandleInfo for BasicInfo {
+    const CLASS: i32 = 0;
+}
 
 impl HandleInfo for StandardInfo {
     const CLASS: i32 = 1;
@@ -175,6 +190,37 @@ unsafe extern "system" {
         info: *mut c_void,
         len: u32,
     ) -> i32;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SourceStamp {
+    id: IdInfo,
+    size: u64,
+    last_write_time: i64,
+    change_time: i64,
+}
+
+impl SourceStamp {
+    /// Compare stamps only on immutable sources opened with [`ChildKind::Source`].
+    /// The handle queries do not form an atomic snapshot.
+    pub fn read(file: BorrowedHandle<'_>) -> io::Result<Self> {
+        let standard: StandardInfo = query(file)?;
+        if standard.directory != 0 || standard.delete_pending != 0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let size = u64::try_from(standard.end_of_file).map_err(|_| io::ErrorKind::InvalidData)?;
+        let basic: BasicInfo = query(file)?;
+        Ok(Self {
+            id: query(file)?,
+            size,
+            last_write_time: basic.last_write_time,
+            change_time: basic.change_time,
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 /// Open one component of `parent` for reading. All kinds share reads and
@@ -358,6 +404,10 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
 
 pub(super) fn open_agent_directory(parent: BorrowedHandle<'_>) -> io::Result<Option<File>> {
     try_open(parent, ".xfer-agent", Operation::ProfileDirectory)
+}
+
+pub(super) fn open_index_directory(parent: BorrowedHandle<'_>) -> io::Result<Option<File>> {
+    try_open(parent, ".xfer", Operation::ProfileDirectory)
 }
 
 fn try_open(
@@ -584,7 +634,7 @@ mod tests {
     use super::{ChildKind, open_child};
     use crate::{
         windows_account::Account,
-        windows_volume::{StageFile, create_private_file, recheck_final},
+        windows_volume::{SourceStamp, StageFile, create_private_file, recheck_final},
     };
     use std::{
         fs::{self, File, OpenOptions},
@@ -857,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_directory_must_exist_and_be_private_under_its_exact_name() {
+    fn agent_and_index_directories_must_exist_and_be_private_independently() {
         use super::super::{ProfileError, ProfileLocation, ProfilePath};
 
         let scratch = Scratch::new("agent-directory");
@@ -865,6 +915,8 @@ mod tests {
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let account = Account::current().unwrap();
         let open = || ProfilePath::open_path(path).unwrap().open_agent(&account);
+        let open_index = || ProfilePath::open_path(path).unwrap().open_index(&account);
+        let index = path.join(".xfer");
         assert!(matches!(open(), Err(ProfileError::MissingAgentDirectory)));
         let leaf = path.join(".xfer-agent");
         assert!(!leaf.try_exists().unwrap());
@@ -915,6 +967,11 @@ mod tests {
         set_acl(&leaf, "");
         let chain = open().unwrap();
         crate::windows_acl::require_private_acl(chain.agent_directory(), &account).unwrap();
+        assert!(matches!(
+            open_index(),
+            Err(ProfileError::MissingIndexDirectory)
+        ));
+        assert!(!index.try_exists().unwrap());
         for directory in [path, &leaf] {
             assert_eq!(
                 open_with(directory, DELETE).unwrap_err().raw_os_error(),
@@ -923,6 +980,32 @@ mod tests {
         }
         drop(chain);
         open_with(&leaf, DELETE).unwrap();
+
+        fs::write(&index, b"occupied").unwrap();
+        assert!(matches!(
+            open_index(),
+            Err(ProfileError::Open(ProfileLocation::IndexDirectory, _))
+        ));
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+        set_acl(&index, "(A;;FR;;;BU)");
+        assert!(
+            matches!(open_index(), Err(ProfileError::Acl(ProfileLocation::IndexDirectory, error))
+            if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        set_acl(&index, "");
+        fs::remove_dir(&leaf).unwrap();
+        let held = open_index().unwrap();
+        crate::windows_acl::require_private_acl(held.index_directory(), &account).unwrap();
+        assert!(matches!(open(), Err(ProfileError::MissingAgentDirectory)));
+        for directory in [path, &index] {
+            assert_eq!(
+                open_with(directory, DELETE).unwrap_err().raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION)
+            );
+        }
+        drop(held);
+        open_with(&index, DELETE).unwrap();
     }
 
     #[test]
@@ -1044,6 +1127,30 @@ mod tests {
         }
         let error = open_child(root.as_handle(), "missing", ChildKind::File).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn source_stamp_tracks_changes_across_reopens() {
+        let scratch = Scratch::new("source-stamp");
+        let root = scratch.open();
+        let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
+        let open_source = || open_child(dir.as_handle(), "file.txt", ChildKind::Source).unwrap();
+        let reopen_stamp = || SourceStamp::read(open_source().as_handle()).unwrap();
+        let source = open_source();
+        let original = SourceStamp::read(source.as_handle()).unwrap();
+        assert_eq!(original.size(), 8);
+        assert_eq!(original, reopen_stamp());
+        drop(source);
+
+        let path = scratch.0.join("dir").join("file.txt");
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        writer.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(writer);
+        assert_ne!(original, reopen_stamp());
+        fs::write(path, b"short").unwrap();
+        assert_eq!(reopen_stamp().size(), 5);
+        let error = SourceStamp::read(dir.as_handle()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
