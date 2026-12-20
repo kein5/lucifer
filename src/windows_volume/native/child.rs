@@ -1357,7 +1357,7 @@ mod tests {
         }
         let mut sent = Vec::new();
         query
-            .resume_over_stdio(&mut replies.as_slice(), &mut sent, || source.plan(None))
+            .resume_over_stdio(&mut replies.as_slice(), &mut sent)
             .unwrap();
         assert_eq!(&sent[54..62], b"\x03in/file");
         drop(job);
