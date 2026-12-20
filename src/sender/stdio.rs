@@ -4,9 +4,14 @@ use super::linux::rooted::RootedSource;
 use super::windows::RootedSource;
 use super::{Attempt, SourceError as Error};
 use crate::{
+    control::initiate_push,
+    job_format::Retry,
     manifest::{Digest, Manifest},
-    plan,
-    recovery::checkpoint::confirmation,
+    plan, push_binding,
+    recovery::{
+        checkpoint::confirmation::{self, QueryResult},
+        journal::header,
+    },
 };
 use std::io::{self, Read, Write};
 
@@ -16,6 +21,66 @@ pub enum StdioError {
     Source(Error),
     /// The receiver may have published. Query it before retrying.
     OutcomeUnknown(io::Error),
+}
+
+/// A started push whose saved plan matches the configured request, with a fresh attempt.
+pub struct StartedPush<'a> {
+    pub(crate) attempt: Attempt,
+    pub(crate) plan: header::Header<'a>,
+    pub(crate) remote: &'a str,
+}
+
+impl StartedPush<'_> {
+    pub fn attempt(&self) -> Attempt {
+        self.attempt
+    }
+    /// Supply fresh SSH streams. Request 1 negotiates push with a result
+    /// query, then SRCE repeats the saved source and PRNT must return the saved
+    /// parent. Manifest 2 resends the saved manifest and result 3 answers.
+    /// Only [`QueryResult::Receipt`] confirms publication. Any error leaves it unknown.
+    pub fn query_over_stdio(
+        self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<QueryResult> {
+        self.query(input, output)
+    }
+
+    /// Request recovery with STRT 4 after STAG 3. Only STAG 4 confirms that the
+    /// receiver holds the lock and has revalidated the stage. Complete with CONF and DONE 5.
+    pub fn resume_over_stdio<'a>(
+        self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+        open_source: impl FnOnce() -> Result<RootedSource<'a>, Error>,
+    ) -> Result<(), StdioError> {
+        if self
+            .query(input, output)
+            .map_err(StdioError::OutcomeUnknown)?
+            == QueryResult::Receipt
+        {
+            return Ok(());
+        }
+        RootedSource::resume_staged_push(
+            self.attempt,
+            &self.plan.manifest,
+            input,
+            output,
+            open_source,
+        )
+    }
+
+    fn query(&self, input: &mut impl Read, output: &mut impl Write) -> io::Result<QueryResult> {
+        initiate_push(
+            input,
+            output,
+            self.attempt,
+            Retry::Query,
+            self.remote,
+            self.plan.binding.expected,
+        )?;
+        push_binding::query_saved_push(self.attempt, &self.plan, input, output)
+    }
 }
 
 impl RootedSource<'_> {

@@ -287,6 +287,30 @@ mod native {
             &self.state
         }
 
+        pub fn started_push<'a>(
+            &'a self,
+            source: &job_format::WindowsPushSource,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &'a str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> io::Result<crate::sender::StartedPush<'a>> {
+            let JobState::Started(bytes) = &self.state else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            if self.index.name != job_name(&source.request(alias, remote)) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let plan = crate::recovery::journal::header::decode(bytes)?;
+            principals.check_saved_push(self.id, &source.source_id(), remote, expected, &plan)?;
+            self.index.recheck()?;
+            Ok(crate::sender::StartedPush {
+                attempt: self.new_attempt()?,
+                plan,
+                remote,
+            })
+        }
+
         /// Supply the authenticated binding. Saving a plan does not authorize a start.
         pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
             self.state

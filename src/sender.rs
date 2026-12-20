@@ -2,6 +2,8 @@
 pub mod linux;
 #[cfg(any(target_os = "linux", windows))]
 mod stdio;
+#[cfg(any(target_os = "linux", windows))]
+pub use stdio::StartedPush;
 #[cfg(windows)]
 pub mod windows;
 

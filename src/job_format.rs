@@ -71,13 +71,17 @@ impl WindowsPushSource {
         crate::sender::windows::RootedSource::plan_local(path, expected)
     }
 
-    pub fn bind(
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn initiate_transfer(
         &self,
         attempt: crate::recovery::checkpoint::batch::Attempt,
         principals: crate::push_binding::Principals<'_>,
+        remote: &str,
+        expected: Option<crate::manifest::Digest>,
         input: &mut impl Read,
         output: &mut impl io::Write,
     ) -> io::Result<crate::push_binding::PushBinding> {
+        crate::control::initiate_push(input, output, attempt, Retry::Transfer, remote, expected)?;
         let source = self.absolute.as_bytes();
         crate::push_binding::initiate(attempt, principals, source, input, output)
     }
@@ -219,29 +223,54 @@ impl JobState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::push_binding::Principals;
-    use crate::recovery::checkpoint::batch::Attempt;
 
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn windows_push_binds_the_requested_absolute_path() {
+    fn windows_push_binds_the_requested_absolute_path_only_after_acceptance() {
+        use crate::{push_binding::Principals, recovery::checkpoint::batch::Attempt};
+
         let push = WindowsPushSource::resolve(r".\猫".as_ref(), r"d:\a".as_ref()).unwrap();
         let request = push.request("h", "in");
         let attempt = Attempt { job: 1, nonce: 2 };
-        let mut reply = Vec::new();
-        reply.extend(60u32.to_be_bytes());
-        reply.extend(1u128.to_be_bytes());
-        reply.extend(2u128.to_be_bytes());
-        reply.extend(1u64.to_be_bytes());
-        reply.extend(b"PRNT");
-        reply.extend([7; 16]);
         let principals = Principals {
             initiator: b"client",
             agent: b"server",
         };
+        let hello = b"\0\0\0\x06XFER\x01\x25";
+        let mut identity = attempt.job.to_be_bytes().to_vec();
+        identity.extend(attempt.nonce.to_be_bytes());
+        identity.extend(1u64.to_be_bytes());
+
+        let mut sent = hello.to_vec();
+        sent.extend(75u32.to_be_bytes());
+        sent.extend(&identity);
+        sent.push(1);
+        sent.extend([9; 32]);
+        sent.extend(b"in");
+
+        let mut reply = hello.to_vec();
+        reply.extend(41u32.to_be_bytes());
+        reply.extend(&identity);
+        reply.push(12);
         let mut output = Vec::new();
-        let binding = push
-            .bind(attempt, principals, &mut &reply[..], &mut output)
-            .unwrap();
+        let exchange = |mut input: &[u8], output: &mut Vec<u8>| {
+            push.initiate_transfer(attempt, principals, "in", Some([9; 32]), &mut input, output)
+        };
+        let Err(error) = exchange(&reply, &mut output) else {
+            panic!("accepted a missing destination parent");
+        };
+        assert!(crate::control::refusal(&error).is_some());
+        assert_eq!(output, sent);
+
+        *reply.last_mut().unwrap() = 0;
+        reply.extend(60u32.to_be_bytes());
+        reply.extend(&identity);
+        reply.extend(b"PRNT");
+        reply.extend([7; 16]);
+        output.clear();
+        let binding = exchange(&reply, &mut output).unwrap();
+        let output = output.strip_prefix(sent.as_slice()).unwrap();
+        assert_eq!(&output[4..44], identity);
         assert_eq!(request[4], 1);
         let len = u64::from_be_bytes(request[5..13].try_into().unwrap()) as usize;
         let requested = &request[13..13 + len];
@@ -274,7 +303,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_push_opens_the_path_under_the_captured_directory() {
-        use crate::sender::windows::Error;
+        use crate::{recovery::checkpoint::batch::Attempt, sender::windows::Error};
         let src = std::env::current_dir().unwrap().join("src");
         let push =
             WindowsPushSource::resolve(r".\job_format.rs".as_ref(), src.as_os_str()).unwrap();
