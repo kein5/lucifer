@@ -213,10 +213,12 @@ impl PendingJob {
 
     /// Compare the saved binding with the authenticated request before using the plan.
     pub fn plan(&self) -> io::Result<Option<header::Header<'_>>> {
-        match &self.state {
-            JobState::Requested => Ok(None),
-            JobState::Planned(plan) | JobState::Started(plan) => header::decode(plan).map(Some),
-        }
+        self.state.plan()
+    }
+
+    /// Route this retry before connecting, as [`JobState::retry`] does.
+    pub fn retry(&self, expected: Option<Digest>) -> io::Result<crate::job_format::Retry> {
+        self.state.retry(expected)
     }
 
     /// Supply the authenticated binding. Saving the plan does not grant permission to start.
