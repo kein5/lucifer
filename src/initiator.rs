@@ -2,7 +2,7 @@
 
 use crate::agent::PushPrincipals;
 use crate::control::{Operation, initiate_push};
-use crate::job_format::{read_id, record};
+use crate::job_format::{JobState, read_id, record, start_record};
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -89,12 +89,6 @@ impl PreparationError {
     }
 }
 
-enum JobState {
-    Requested,
-    Planned(Vec<u8>),
-    Started(Vec<u8>),
-}
-
 /// Open or create `.xfer` for [`PendingJob::open`] before connecting.
 /// Supply an absolute home path with trusted ancestors. Neither the home
 /// directory itself nor `.xfer` may be a symlink.
@@ -149,36 +143,6 @@ fn read_principals(directory: &File, alias: &str) -> io::Result<Option<PushPrinc
         Ok(file) => PushPrincipals::read(file).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
-    }
-}
-
-fn start_record(plan: &[u8]) -> [u8; blake3::OUT_LEN] {
-    blake3::derive_key("lucifer xfer pending job start v1", plan)
-}
-
-impl JobState {
-    fn read(index: &mut File, job: u128) -> io::Result<Self> {
-        let mut bytes = Vec::new();
-        index
-            .take((header::MAX_HEADER + blake3::OUT_LEN + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.is_empty() {
-            return Ok(Self::Requested);
-        }
-        let saved = header::decode(&bytes)?;
-        if saved.binding.job != job {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let len = saved.consumed;
-        let (plan, tail) = bytes.split_at(len);
-        if tail.is_empty() {
-            return Ok(Self::Planned(bytes));
-        }
-        if tail != start_record(plan) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        bytes.truncate(len);
-        Ok(Self::Started(bytes))
     }
 }
 
