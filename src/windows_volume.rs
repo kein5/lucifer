@@ -5,6 +5,8 @@
 mod listing;
 
 #[cfg(windows)]
+pub use native::create_private_file;
+#[cfg(windows)]
 pub use native::{ChildKind, VolumeRoot, open_child, open_private_child};
 
 const FILE_DEVICE_DISK: u32 = 0x7;
@@ -50,7 +52,7 @@ fn ntfs(name: &[u16]) -> bool {
 #[cfg(windows)]
 mod native {
     mod child;
-    pub use child::{ChildKind, open_child, open_private_child};
+    pub use child::{ChildKind, create_private_file, open_child, open_private_child};
 
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use std::{
