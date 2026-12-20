@@ -1318,6 +1318,10 @@ mod tests {
         ));
         let (job, retry) = open("in/file", principals).unwrap();
         assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(
+            job.started_push(&source, "host", principals, "in/file", None),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
         drop(job.record_start().unwrap());
         assert!(matches!(
             add_hash(),
@@ -1330,6 +1334,32 @@ mod tests {
         assert!(
             matches!(chain.lock_job(&account, &request), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
+        assert!(matches!(
+            job.started_push(&source, "host", principals, "out/file", None),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        let query = job
+            .started_push(&source, "host", principals, "in/file", None)
+            .unwrap();
+        let attempt = query.attempt();
+        assert_eq!(attempt.job, id);
+        let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+        for (number, payload) in [
+            (1u64, vec![0]),
+            (1, [b"PRNT".as_slice(), &[7; 16]].concat()),
+            (3, [b"DONE".as_slice(), &[7; 32]].concat()),
+        ] {
+            replies.extend((40 + payload.len() as u32).to_be_bytes());
+            replies.extend(id.to_be_bytes());
+            replies.extend(attempt.nonce.to_be_bytes());
+            replies.extend(number.to_be_bytes());
+            replies.extend(payload);
+        }
+        let mut sent = Vec::new();
+        query
+            .resume_over_stdio(&mut replies.as_slice(), &mut sent, || source.plan(None))
+            .unwrap();
+        assert_eq!(&sent[54..62], b"\x03in/file");
         drop(job);
 
         let changed = Principals {
