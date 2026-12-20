@@ -29,13 +29,58 @@ impl AsHandle for Anchor<'_> {
     }
 }
 
-/// Keep every directory open to deny delete sharing through confirmation.
-pub struct RootedSource<'a> {
+/// Every directory stays open to deny delete sharing.
+struct Opened<'a> {
     root: Anchor<'a>,
     name: String,
     _ancestors: Vec<File>,
     file: File,
     before: SourceStamp,
+    layout: Layout,
+}
+
+impl Opened<'static> {
+    fn local(path: &Path) -> Result<Self, Error> {
+        let (drive, name) =
+            windows_path::local_parts(path.as_os_str()).ok_or(Error::Unsupported)?;
+        let (drive, name) = match drive {
+            Some(drive) => (drive, name.replace('\\', "/")),
+            None => {
+                let cwd = std::env::current_dir().map_err(Error::Io)?;
+                windows_path::under_directory(cwd.as_os_str(), name).ok_or(Error::Unsupported)?
+            }
+        };
+        let root = VolumeRoot::open(drive).map_err(Error::Io)?;
+        Self::open(Anchor::Owned(root), name)
+    }
+}
+
+impl<'a> Opened<'a> {
+    fn wire(root: BorrowedHandle<'a>, name: &str) -> Result<Self, Error> {
+        if !windows_path::wire(name) {
+            return Err(Error::Unsupported);
+        }
+        Self::open(Anchor::Borrowed(root), name.to_owned())
+    }
+
+    fn open(root: Anchor<'a>, name: String) -> Result<Self, Error> {
+        let (ancestors, file) = walk(root.as_handle(), &name).map_err(Error::Io)?;
+        let before = SourceStamp::read(file.as_handle()).map_err(Error::Io)?;
+        let layout = Layout::new(before.size()).ok_or(Error::Unsupported)?;
+        Ok(Self {
+            root,
+            name,
+            _ancestors: ancestors,
+            file,
+            before,
+            layout,
+        })
+    }
+}
+
+/// Keep the opened source and its directories through confirmation.
+pub struct RootedSource<'a> {
+    source: Opened<'a>,
     encoded: Vec<u8>,
 }
 
@@ -62,17 +107,13 @@ fn check(before: &SourceStamp, file: &File) -> Result<(), Error> {
 impl RootedSource<'static> {
     /// Resolve a local push once and keep its volume open through confirmation.
     pub fn plan_local(path: &Path, expected: Option<&Digest>) -> Result<Self, Error> {
-        let (drive, name) =
-            windows_path::local_parts(path.as_os_str()).ok_or(Error::Unsupported)?;
-        let (drive, name) = match drive {
-            Some(drive) => (drive, name.replace('\\', "/")),
-            None => {
-                let cwd = std::env::current_dir().map_err(Error::Io)?;
-                windows_path::under_directory(cwd.as_os_str(), name).ok_or(Error::Unsupported)?
-            }
-        };
-        let root = VolumeRoot::open(drive).map_err(Error::Io)?;
-        Self::resolve(Anchor::Owned(root), name, expected)
+        Self::resolve(Opened::local(path)?, expected)
+    }
+
+    /// Check a local push source like [`Self::plan_local`] without reading it.
+    /// Plan the source again when starting the transfer.
+    pub fn inspect_local(path: &Path) -> Result<Layout, Error> {
+        Ok(Opened::local(path)?.layout)
     }
 }
 
@@ -83,26 +124,18 @@ impl<'a> RootedSource<'a> {
         name: &str,
         expected: Option<&Digest>,
     ) -> Result<Self, Error> {
-        if !windows_path::wire(name) {
-            return Err(Error::Unsupported);
-        }
-        Self::resolve(Anchor::Borrowed(root), name.to_owned(), expected)
+        Self::resolve(Opened::wire(root, name)?, expected)
     }
 
-    fn resolve(root: Anchor<'a>, name: String, expected: Option<&Digest>) -> Result<Self, Error> {
-        let (ancestors, mut file) = walk(root.as_handle(), &name).map_err(Error::Io)?;
-        let before = SourceStamp::read(file.as_handle()).map_err(Error::Io)?;
-        let layout = Layout::new(before.size()).ok_or(Error::Unsupported)?;
-        let encoded = plan::plan(&mut file, layout, expected).map_err(Error::Plan)?;
-        check(&before, &file)?;
-        Ok(Self {
-            root,
-            name,
-            _ancestors: ancestors,
-            file,
-            before,
-            encoded,
-        })
+    /// Authorize the root before inspection. Plan again before transfer.
+    pub fn inspect(root: BorrowedHandle<'_>, name: &str) -> Result<Layout, Error> {
+        Ok(Opened::wire(root, name)?.layout)
+    }
+
+    fn resolve(mut source: Opened<'a>, expected: Option<&Digest>) -> Result<Self, Error> {
+        let encoded = plan::plan(&mut source.file, source.layout, expected).map_err(Error::Plan)?;
+        check(&source.before, &source.file)?;
+        Ok(Self { source, encoded })
     }
 
     pub fn canonical(&self) -> &[u8] {
@@ -114,14 +147,20 @@ impl<'a> RootedSource<'a> {
         attempt: Attempt,
         send: impl FnOnce(&mut Sender<'_, File>) -> Result<(), super::Error>,
     ) -> Result<SourceConfirmation, Error> {
-        super::transfer_planned(&mut self.file, &self.encoded, attempt, send, |file| {
-            check(&self.before, file)?;
-            let (_ancestors, fresh) =
-                walk(self.root.as_handle(), &self.name).map_err(|e| match e.kind() {
-                    io::ErrorKind::NotFound => Error::Changed,
-                    _ => Error::Io(e),
-                })?;
-            check(&self.before, &fresh)
+        let Opened {
+            root,
+            name,
+            file,
+            before,
+            ..
+        } = &mut self.source;
+        super::transfer_planned(file, &self.encoded, attempt, send, |file| {
+            check(before, file)?;
+            let (_ancestors, fresh) = walk(root.as_handle(), name).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => Error::Changed,
+                _ => Error::Io(e),
+            })?;
+            check(before, &fresh)
         })
     }
 }
