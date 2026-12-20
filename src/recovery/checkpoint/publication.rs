@@ -5,7 +5,7 @@ use super::{CheckpointStore, Coordinator, Digest, Manifest, SourceConfirmation, 
 use crate::recovery::reconcile::{Action, Binding, Record, reconcile};
 use std::{fs::File, io};
 
-const PARTIAL_PREFIX: &str = ".lucifer-partial-";
+pub(crate) const PARTIAL_PREFIX: &str = ".lucifer-partial-";
 
 pub fn is_staging_name(part: &str) -> bool {
     part.eq_ignore_ascii_case(".lucifer")
