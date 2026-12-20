@@ -686,6 +686,10 @@ mod tests {
         fn new(test: &str) -> Self {
             let root =
                 std::env::temp_dir().join(format!("lucifer-child-{test}-{}", std::process::id()));
+            Self::at(root)
+        }
+
+        fn at(root: PathBuf) -> Self {
             fs::create_dir(&root).unwrap();
             fs::create_dir(root.join("dir")).unwrap();
             fs::write(root.join("dir").join("file.txt"), b"contents").unwrap();
@@ -709,6 +713,37 @@ mod tests {
             .share_mode(7)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
+    }
+
+    #[test]
+    fn sender_inspection_checks_names_and_size_without_reading_contents() {
+        use crate::sender::windows::{Error, RootedSource};
+
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let scratch = Scratch::at(format!("lucifer-inspect-{}", std::process::id()).into());
+        let root = scratch.open();
+        let path = scratch.0.join("dir/file.txt");
+        let locked = File::open(&path).unwrap();
+        locked.try_lock().unwrap();
+        let mut reader = File::open(&path).unwrap();
+        assert_eq!(
+            reader.read(&mut [0]).unwrap_err().raw_os_error(),
+            Some(ERROR_LOCK_VIOLATION)
+        );
+        assert_eq!(RootedSource::inspect_local(&path).unwrap().size(), 8);
+        let inspect = |name| RootedSource::inspect(root.as_handle(), name);
+        assert_eq!(inspect("dir/file.txt").unwrap().size(), 8);
+        assert!(matches!(inspect(r"dir\file.txt"), Err(Error::Unsupported)));
+        assert!(matches!(
+            RootedSource::inspect_local(&scratch.0.join(r"dir\.\file.txt")),
+            Err(Error::Unsupported)
+        ));
+        drop(locked);
+        let _writer = open_with(&path, FILE_WRITE_DATA).unwrap();
+        assert!(matches!(
+            inspect("dir/file.txt"),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+        ));
     }
 
     #[test]
