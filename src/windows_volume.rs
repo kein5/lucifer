@@ -11,7 +11,7 @@ pub use native::{
     open_child, open_private_child,
 };
 #[cfg(windows)]
-pub use native::{StageFile, create_private_file, recheck_final};
+pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
 pub use native::{create_metadata_directory, open_metadata_directory};
 
@@ -59,7 +59,8 @@ fn ntfs(name: &[u16]) -> bool {
 mod native {
     mod child;
     pub use child::{
-        ChildKind, StageFile, create_private_file, open_child, open_private_child, recheck_final,
+        ChildKind, SourceStamp, StageFile, create_private_file, open_child, open_private_child,
+        recheck_final,
     };
     pub use child::{create_metadata_directory, open_metadata_directory};
 
