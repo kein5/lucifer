@@ -5,7 +5,7 @@
 mod listing;
 
 #[cfg(windows)]
-pub use native::{ChildKind, ParentLock, VolumeRoot, open_child, open_private_child};
+pub use native::{ChildKind, ParentLock, ProfileChain, VolumeRoot, open_child, open_private_child};
 #[cfg(windows)]
 pub use native::{StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
@@ -70,6 +70,7 @@ mod native {
             fs::{MetadataExt, OpenOptionsExt},
             io::{AsHandle, AsRawHandle, BorrowedHandle, RawHandle},
         },
+        path::Path,
         ptr::null_mut,
     };
 
@@ -150,6 +151,51 @@ mod native {
         }
     }
 
+    /// Keeps the resolved profile and its ancestors open without delete sharing.
+    /// Callers must still check ancestor trust and the profile ACL before use.
+    pub struct ProfileChain {
+        root: VolumeRoot,
+        ancestors: Vec<File>,
+        profile: File,
+    }
+
+    impl ProfileChain {
+        pub fn open(account: &Account) -> io::Result<Self> {
+            Self::open_path(account.profile())
+        }
+
+        fn open_path(path: &Path) -> io::Result<Self> {
+            let raw = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+            let [drive, b':', b'\\' | b'/', ..] = raw.as_bytes() else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            let root = VolumeRoot::open_with_access(*drive, child::READ_CONTROL)?;
+            let mut ancestors = Vec::<File>::new();
+            for name in raw[3..].split(['\\', '/']) {
+                let parent = ancestors
+                    .last()
+                    .map_or(root.as_handle(), AsHandle::as_handle);
+                ancestors.push(child::open_profile_directory(parent, name)?);
+            }
+            let profile = ancestors.pop().ok_or(io::ErrorKind::InvalidInput)?;
+            Ok(Self {
+                root,
+                ancestors,
+                profile,
+            })
+        }
+
+        /// Includes the volume root and excludes the profile itself.
+        pub fn ancestors(&self) -> impl Iterator<Item = BorrowedHandle<'_>> {
+            std::iter::once(self.root.as_handle())
+                .chain(self.ancestors.iter().map(AsHandle::as_handle))
+        }
+
+        pub fn profile(&self) -> BorrowedHandle<'_> {
+            self.profile.as_handle()
+        }
+    }
+
     /// The root directory of a local NTFS volume, opened by volume GUID and
     /// held without delete sharing.
     #[derive(Debug)]
@@ -160,6 +206,10 @@ mod native {
         /// Refuse substituted, remote, non-disk and non-NTFS volumes.
         /// Require a case-insensitive root directory.
         pub fn open(drive: u8) -> io::Result<Self> {
+            Self::open_with_access(drive, 0)
+        }
+
+        fn open_with_access(drive: u8, extra_access: u32) -> io::Result<Self> {
             let letter = drive_letter(drive).ok_or(io::ErrorKind::InvalidInput)?;
             let mount = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
             let mut guid = [0; 50];
@@ -181,7 +231,11 @@ mod native {
             }
             let root = OpenOptions::new()
                 .access_mode(
-                    FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_LIST_DIRECTORY
+                        | FILE_TRAVERSE
+                        | FILE_READ_ATTRIBUTES
+                        | SYNCHRONIZE
+                        | extra_access,
                 )
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)

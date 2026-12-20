@@ -12,6 +12,7 @@ const DACL_SECURITY_INFORMATION: u32 = 4;
 const SE_DACL_PROTECTED: u16 = 0x1000;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
 const SDDL_REVISION_1: u32 = 1;
 
 #[repr(C)]
@@ -123,6 +124,20 @@ impl Drop for Descriptor {
 
 /// Requires a file or directory handle opened with READ_CONTROL.
 pub fn require_private_acl(handle: BorrowedHandle<'_>, account: &Account) -> io::Result<()> {
+    require_acl(handle, account, Policy::Private)
+}
+
+/// Checks the ACL of an already resolved profile directory opened with READ_CONTROL.
+pub fn require_profile_acl(handle: BorrowedHandle<'_>, account: &Account) -> io::Result<()> {
+    require_acl(handle, account, Policy::Profile)
+}
+
+enum Policy {
+    Private,
+    Profile,
+}
+
+fn require_acl(handle: BorrowedHandle<'_>, account: &Account, policy: Policy) -> io::Result<()> {
     let mut owner = ptr::null();
     let mut acl = ptr::null();
     let mut descriptor = ptr::null_mut();
@@ -162,33 +177,49 @@ pub fn require_private_acl(handle: BorrowedHandle<'_>, account: &Account) -> io:
         {
             return Err(io::Error::last_os_error());
         }
-        let expected_size = size_of::<AceHeader>() + size_of::<u32>() + sid.len();
-        if control & SE_DACL_PROTECTED == 0
-            || present == 0
-            || acl.is_null()
-            || (*acl).ace_count != 1
-            || usize::from((*acl).size) < size_of::<Acl>() + expected_size
+        if present == 0 || acl.is_null() || usize::from((*acl).size) < size_of::<Acl>() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if matches!(policy, Policy::Private)
+            && (control & SE_DACL_PROTECTED == 0 || (*acl).ace_count != 1)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
 
-        let mut ace = ptr::null();
-        if GetAce(acl, 0, &mut ace) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // An ACCESS_ALLOWED_ACE contains the header, a DWORD mask and the SID.
-        if ace.is_null()
-            || (*ace).kind != ACCESS_ALLOWED_ACE_TYPE
-            || (*ace).flags != 0
-            || usize::from((*ace).size) != expected_size
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mask = ace.add(1).cast::<u32>();
-        if mask.read_unaligned() != FILE_ALL_ACCESS
-            || std::slice::from_raw_parts(mask.add(1).cast::<u8>(), sid.len()) != sid
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        let end = acl.addr() + usize::from((*acl).size);
+        for index in 0..u32::from((*acl).ace_count) {
+            let mut ace = ptr::null();
+            if GetAce(acl, index, &mut ace) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let available = end.saturating_sub(ace.addr());
+            if ace.addr() < acl.addr() + size_of::<Acl>()
+                || !ace.is_aligned()
+                || available < size_of::<AceHeader>()
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let size = usize::from((*ace).size);
+            let prefix = size_of::<AceHeader>() + size_of::<u32>();
+            if (*ace).kind != ACCESS_ALLOWED_ACE_TYPE || size > available || size < prefix + 8 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let mask = ace.add(1).cast::<u32>();
+            let trustee = std::slice::from_raw_parts(mask.add(1).cast::<u8>(), size - prefix);
+            if trustee[0] != 1
+                || trustee[1] > 15
+                || trustee.len() != 8 + 4 * usize::from(trustee[1])
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let rights = mask.read_unaligned();
+            let allowed = match policy {
+                Policy::Private => (*ace).flags == 0 && rights == FILE_ALL_ACCESS && trustee == sid,
+                Policy::Profile => rights & !FILE_GENERIC_READ_EXECUTE == 0 || trustee == sid,
+            };
+            if !allowed {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
         }
     }
     Ok(())
