@@ -5,7 +5,9 @@
 //! The agent answers PRNT with the authorized parent identity only when that digest
 //! matches its own principals. Neither frame grants permission to start.
 
-use crate::recovery::checkpoint::{batch::Attempt, publication::linux::RootedDestination};
+use crate::recovery::checkpoint::batch::Attempt;
+#[cfg(target_os = "linux")]
+use crate::recovery::checkpoint::publication::linux::RootedDestination;
 use std::io::{self, Read, Write};
 
 /// Both authenticated principals of one push, as each side resolved them.
@@ -54,6 +56,7 @@ pub(crate) fn exchange(
 
 /// Keep the same destination for publication. The returned source is opaque to the agent.
 /// A source bound to other principals fails with `InvalidData` before PRNT.
+#[cfg(target_os = "linux")]
 pub fn accept(
     attempt: Attempt,
     principals: Principals<'_>,
