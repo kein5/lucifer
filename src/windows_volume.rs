@@ -1,0 +1,458 @@
+//! Bind a drive letter to its local NTFS volume root by GUID (docs/windows-020.md,
+//! Resolve step 1). Every unrecognized result is a refusal.
+
+#[cfg(windows)]
+pub use native::VolumeRoot;
+
+const FILE_DEVICE_DISK: u32 = 0x7;
+const FILE_REMOTE_DEVICE: u32 = 0x10;
+
+fn drive_letter(drive: u8) -> Option<u8> {
+    drive
+        .is_ascii_alphabetic()
+        .then(|| drive.to_ascii_uppercase())
+}
+
+fn until_nul(buffer: &[u16]) -> Option<&[u16]> {
+    let end = buffer.iter().position(|&unit| unit == 0)?;
+    Some(&buffer[..end])
+}
+
+fn volume_name(path: &[u16]) -> Option<&[u16]> {
+    let text = String::from_utf16(path).ok()?;
+    let guid = text.strip_prefix(r"\\?\Volume{")?.strip_suffix(r"}\")?;
+    let canonical = guid.len() == 36
+        && guid.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
+    canonical.then(|| &path[4..path.len() - 1])
+}
+
+fn same_device(drive: &[u16], volume: &[u16]) -> bool {
+    matches!(
+        (until_nul(drive), until_nul(volume)),
+        (Some(drive), Some(volume)) if !drive.is_empty() && drive == volume
+    )
+}
+
+fn local_disk(device_type: u32, characteristics: u32) -> bool {
+    device_type == FILE_DEVICE_DISK && characteristics & FILE_REMOTE_DEVICE == 0
+}
+
+fn ntfs(name: &[u16]) -> bool {
+    name.iter().copied().eq("NTFS".encode_utf16())
+}
+
+#[cfg(windows)]
+mod native {
+    use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
+    use std::{
+        ffi::{OsString, c_void},
+        fs::{File, OpenOptions},
+        io,
+        os::windows::{
+            ffi::OsStringExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            io::{AsHandle, AsRawHandle, BorrowedHandle, RawHandle},
+        },
+        ptr::null_mut,
+    };
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_TRAVERSE: u32 = 0x0020;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_FS_DEVICE_INFORMATION: i32 = 4;
+    const MAX_PATH: usize = 260;
+    const DOS_TARGETS_CAPACITY: usize = 4096;
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: isize,
+        information: usize,
+    }
+
+    #[repr(C)]
+    struct FsDeviceInformation {
+        device_type: u32,
+        characteristics: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
+        fn QueryDosDeviceW(device: *const u16, targets: *mut u16, len: u32) -> u32;
+        fn GetVolumeInformationByHandleW(
+            file: RawHandle,
+            name: *mut u16,
+            name_len: u32,
+            serial: *mut u32,
+            component_len: *mut u32,
+            flags: *mut u32,
+            file_system: *mut u16,
+            file_system_len: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryVolumeInformationFile(
+            file: RawHandle,
+            status: *mut IoStatusBlock,
+            information: *mut c_void,
+            len: u32,
+            class: i32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    /// The root directory of a local NTFS volume, opened by volume GUID and
+    /// held without delete sharing.
+    #[derive(Debug)]
+    pub struct VolumeRoot(File);
+
+    impl VolumeRoot {
+        /// Open the volume mounted directly at `drive`, an ASCII letter.
+        /// Refuse substituted, remote, non-disk and non-NTFS volumes.
+        pub fn open(drive: u8) -> io::Result<Self> {
+            let letter = drive_letter(drive).ok_or(io::ErrorKind::InvalidInput)?;
+            let mount = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+            let mut guid = [0; 50];
+            // SAFETY: mount is NUL-terminated and len is guid's capacity.
+            let found = unsafe {
+                GetVolumeNameForVolumeMountPointW(
+                    mount.as_ptr(),
+                    guid.as_mut_ptr(),
+                    guid.len() as u32,
+                )
+            };
+            if found == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let guid = until_nul(&guid).ok_or(io::ErrorKind::InvalidData)?;
+            let name = volume_name(guid).ok_or(io::ErrorKind::InvalidData)?;
+            if !same_device(&dos_targets(&mount[..2])?, &dos_targets(name)?) {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let root = OpenOptions::new()
+                .access_mode(
+                    FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                )
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(OsString::from_wide(guid))?;
+            let meta = root.metadata()?;
+            let (device_type, characteristics) = device_information(&root)?;
+            if !meta.is_dir()
+                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || !local_disk(device_type, characteristics)
+                || !ntfs_volume(&root)?
+            {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            Ok(Self(root))
+        }
+    }
+
+    impl AsHandle for VolumeRoot {
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            self.0.as_handle()
+        }
+    }
+
+    fn dos_targets(device: &[u16]) -> io::Result<Vec<u16>> {
+        let device: Vec<u16> = device.iter().copied().chain([0]).collect();
+        let mut targets = vec![0; DOS_TARGETS_CAPACITY];
+        // SAFETY: device is NUL-terminated and len is targets' capacity.
+        let len =
+            unsafe { QueryDosDeviceW(device.as_ptr(), targets.as_mut_ptr(), targets.len() as u32) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        targets.truncate(len as usize);
+        Ok(targets)
+    }
+
+    fn device_information(root: &File) -> io::Result<(u32, u32)> {
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut info = FsDeviceInformation {
+            device_type: 0,
+            characteristics: 0,
+        };
+        let len = size_of::<FsDeviceInformation>();
+        // SAFETY: root stays open, and status and info are live writable
+        // buffers of their declared sizes for this synchronous call.
+        let code = unsafe {
+            NtQueryVolumeInformationFile(
+                root.as_raw_handle(),
+                &mut status,
+                (&raw mut info).cast(),
+                len as u32,
+                FILE_FS_DEVICE_INFORMATION,
+            )
+        };
+        if code != 0 {
+            // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+            let error = unsafe { RtlNtStatusToDosError(code) };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        if status.information != len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((info.device_type, info.characteristics))
+    }
+
+    fn ntfs_volume(root: &File) -> io::Result<bool> {
+        let mut name = [0; MAX_PATH + 1];
+        // SAFETY: root stays open, the unused outputs are null and len is
+        // name's capacity.
+        let found = unsafe {
+            GetVolumeInformationByHandleW(
+                root.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if found == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(until_nul(&name).is_some_and(ntfs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn accept_only_ascii_letters() {
+        for drive in 0..=u8::MAX {
+            let expected = match drive {
+                b'A'..=b'Z' => Some(drive),
+                b'a'..=b'z' => Some(drive - b'a' + b'A'),
+                _ => None,
+            };
+            assert_eq!(drive_letter(drive), expected, "{drive:#x}");
+        }
+    }
+
+    #[test]
+    fn accept_only_canonical_volume_guid_paths() {
+        let path = wide(r"\\?\Volume{4c1b02c1-d990-11dc-99AE-806e6f6e6963}\");
+        assert_eq!(
+            volume_name(&path),
+            Some(&wide("Volume{4c1b02c1-d990-11dc-99AE-806e6f6e6963}")[..])
+        );
+        for bad in [
+            "",
+            r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}",
+            r"\\.\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\",
+            r"\??\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\",
+            r"Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\",
+            r"\\?\volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\",
+            r"\\?\Volume{4c1b02c1d990-11dc-99ae-806e6f6e6963-}\",
+            r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e696}\",
+            r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e69633}\",
+            r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e696g}\",
+            r"\\?\Volume4c1b02c1-d990-11dc-99ae-806e6f6e6963\",
+            r"\\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\x\",
+            r"\\?\C:\",
+            "\\\\?\\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\\\0",
+        ] {
+            assert_eq!(volume_name(&wide(bad)), None, "{bad:?}");
+        }
+        assert_eq!(volume_name(&[0xd800]), None);
+    }
+
+    #[test]
+    fn compare_first_dos_device_targets() {
+        let volume = wide("\\Device\\HarddiskVolume3\0\0");
+        assert!(same_device(&volume, &volume));
+        assert!(same_device(
+            &wide("\\Device\\HarddiskVolume3\0\\??\\D:\\stacked\0\0"),
+            &volume
+        ));
+        for drive in [
+            "\\??\\C:\\subst\0\0",
+            "\\??\\C:\\subst\0\\Device\\HarddiskVolume3\0\0",
+            "\\Device\\HarddiskVolume30\0\0",
+            "\\device\\harddiskvolume3\0\0",
+            "\\Device\\LanmanRedirector\\;Z:0\\server\\share\0\0",
+            "\0\\Device\\HarddiskVolume3\0\0",
+            "\\Device\\HarddiskVolume3",
+            "",
+        ] {
+            assert!(!same_device(&wide(drive), &volume), "{drive:?}");
+        }
+        assert!(!same_device(&wide("\0\0"), &wide("\0\0")));
+        assert!(!same_device(&wide("x"), &wide("x")));
+    }
+
+    #[test]
+    fn accept_only_local_disks() {
+        const REMOVABLE: u32 = 0x1;
+        const REMOTE: u32 = 0x10;
+        assert!(local_disk(0x7, 0));
+        assert!(local_disk(0x7, REMOVABLE));
+        for (device_type, characteristics) in [
+            (0x7, REMOTE),
+            (0x7, REMOTE | REMOVABLE),
+            (0x8, 0),
+            (0x14, 0),
+            (0x14, REMOTE),
+            (0x2, 0),
+            (0x3, 0),
+            (0x24, 0),
+            (0, 0),
+        ] {
+            assert!(
+                !local_disk(device_type, characteristics),
+                "{device_type:#x} {characteristics:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_only_ntfs() {
+        assert!(ntfs(&wide("NTFS")));
+        for name in [
+            "", "ntfs", "NTFS ", "NTFS\0", "FAT32", "exFAT", "ReFS", "CSVFS",
+        ] {
+            assert!(!ntfs(&wide(name)), "{name:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    mod native {
+        use super::super::VolumeRoot;
+        use std::{
+            fs::{File, OpenOptions},
+            io,
+            os::windows::{fs::OpenOptionsExt, io::AsHandle},
+            path::Path,
+            process::Command,
+        };
+
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        fn system_drive() -> u8 {
+            let drive = std::env::var("SystemDrive").unwrap();
+            assert_eq!(drive.len(), 2, "{drive:?}");
+            assert_eq!(drive.as_bytes()[1], b':', "{drive:?}");
+            drive.as_bytes()[0]
+        }
+
+        fn unused_drive() -> Option<u8> {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetLogicalDrives() -> u32;
+            }
+            // SAFETY: GetLogicalDrives takes no arguments or pointers.
+            let assigned = unsafe { GetLogicalDrives() };
+            assert_ne!(assigned, 0, "{}", io::Error::last_os_error());
+            (b'D'..=b'Z')
+                .rev()
+                .find(|&letter| assigned & (1 << (letter - b'A')) == 0)
+        }
+
+        fn open_for_delete(root: &Path) -> io::Result<File> {
+            OpenOptions::new()
+                .access_mode(DELETE)
+                .share_mode(7)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(root)
+        }
+
+        #[test]
+        fn open_system_root_without_delete_sharing() {
+            let drive = system_drive();
+            for letter in [drive.to_ascii_uppercase(), drive.to_ascii_lowercase()] {
+                let root = VolumeRoot::open(letter).unwrap();
+                let file = File::from(root.as_handle().try_clone_to_owned().unwrap());
+                assert!(file.metadata().unwrap().is_dir());
+            }
+
+            let path = format!("{}:\\", drive as char);
+            let root = VolumeRoot::open(drive).unwrap();
+            let held = open_for_delete(path.as_ref());
+            assert!(held.is_err(), "delete access was shared");
+            drop(root);
+            // Without DELETE on the root the share mode cannot be observed.
+            if open_for_delete(path.as_ref()).is_ok() {
+                assert_eq!(
+                    held.unwrap_err().raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION)
+                );
+            }
+        }
+
+        #[test]
+        fn refuse_non_letters() {
+            for drive in [
+                0, b'0', b'9', b':', b'\\', b'/', b'?', b'@', b'[', b'`', b'{', 0x80, 0xff,
+            ] {
+                let error = VolumeRoot::open(drive).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{drive:#x}");
+            }
+        }
+
+        struct Subst(String);
+
+        impl Drop for Subst {
+            fn drop(&mut self) {
+                let result = Command::new("subst").args([&self.0, "/D"]).status();
+                if !result.is_ok_and(|status| status.success()) && !std::thread::panicking() {
+                    panic!("failed to remove SUBST mapping {}", self.0);
+                }
+            }
+        }
+
+        #[test]
+        fn refuse_absent_and_substituted_drives() {
+            let Some(letter) = unused_drive() else {
+                eprintln!("gap: every drive letter is in use");
+                return;
+            };
+            assert!(VolumeRoot::open(letter).is_err());
+
+            let target = std::env::current_dir().unwrap().join("src");
+            let drive = format!("{}:", letter as char);
+            assert!(
+                Command::new("subst")
+                    .arg(&drive)
+                    .arg(&target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mapping = Subst(drive);
+            assert!(
+                std::fs::metadata(format!("{}\\", mapping.0))
+                    .unwrap()
+                    .is_dir()
+            );
+            assert!(VolumeRoot::open(letter).is_err());
+            drop(mapping);
+        }
+    }
+}
