@@ -7,8 +7,8 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    ChildKind, IndexChain, LockedJob, ParentLock, ProfileChain, ProfileError, ProfileLocation,
-    VolumeRoot, open_child, open_private_child,
+    ChildKind, IndexChain, LockedJob, ParentLock, PendingJob, ProfileChain, ProfileError,
+    ProfileLocation, VolumeRoot, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -68,8 +68,9 @@ mod native {
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
         account_format::PushPrincipals,
-        job_format,
+        job_format::{self, JobState},
         layout::Layout,
+        recovery::reconcile::Binding,
         windows_account::{Account, random_bytes},
         windows_acl::{require_ancestor_acl, require_private_acl},
     };
@@ -246,6 +247,40 @@ mod native {
         file: File,
     }
 
+    #[must_use = "dropping the pending job releases the index lock"]
+    pub struct PendingJob<'a> {
+        index: LockedJob<'a>,
+        id: u128,
+        state: JobState,
+    }
+
+    impl PendingJob<'_> {
+        pub fn job(&self) -> u128 {
+            self.id
+        }
+
+        pub fn state(&self) -> &JobState {
+            &self.state
+        }
+
+        /// Supply the authenticated binding. Saving a plan does not authorize a start.
+        pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
+            self.state
+                .save_plan(self.id, binding, canonical, |bytes| match bytes {
+                    Some(bytes) => self.index.append(bytes),
+                    None => self.index.recheck(),
+                })?;
+            Ok(self)
+        }
+
+        /// Keep the returned lock through transfer. Query a started job before retrying.
+        pub fn record_start(mut self) -> io::Result<Self> {
+            self.state
+                .record_start(|marker| self.index.append(marker))?;
+            Ok(self)
+        }
+    }
+
     impl LockedJob<'_> {
         fn recheck(&self) -> io::Result<()> {
             let directory = self.chain.index_directory();
@@ -256,6 +291,11 @@ mod native {
         pub fn io(&mut self) -> io::Result<impl io::Read + io::Write + io::Seek + '_> {
             self.recheck()?;
             Ok(&mut self.file)
+        }
+
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.io()?.write_all(bytes)?;
+            self.sync_all()
         }
 
         pub fn sync_all(&self) -> io::Result<()> {
@@ -356,7 +396,7 @@ mod native {
             Ok((job, u128::from_be_bytes(id)))
         }
 
-        /// Open or create a locked job and leave its cursor after the saved state.
+        /// Open or create a locked job and recover its saved state.
         /// A malformed plan or start record returns `InvalidData` and releases
         /// the lock without replacing the job. Compare the saved binding with
         /// the authenticated request before using the plan.
@@ -364,11 +404,15 @@ mod native {
             &'a self,
             account: &'a Account,
             request: &[u8],
-        ) -> io::Result<(LockedJob<'a>, u128, job_format::JobState)> {
+        ) -> io::Result<PendingJob<'a>> {
             let (mut job, id) = self.open_or_create_job(account, request)?;
-            let state = job_format::JobState::read(&mut job.io()?, id)?;
+            let state = JobState::read(&mut job.io()?, id)?;
             job.recheck()?;
-            Ok((job, id, state))
+            Ok(PendingJob {
+                index: job,
+                id,
+                state,
+            })
         }
 
         /// Check every ancestor before looking for an existing index directory.
