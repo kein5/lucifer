@@ -38,8 +38,8 @@ pub fn windows_absolute_local(
     ))
 }
 
-/// Resolve once before the first attempt. LRQ1, the local open and SRCE then use the
-/// same absolute path on every retry. Nothing opens the source before [`Self::plan`].
+/// Capture the absolute path once per invocation for LRQ1, the local open and SRCE.
+/// Only `plan` opens the source.
 #[cfg(any(windows, test))]
 pub struct WindowsPushSource {
     absolute: String,
@@ -49,6 +49,10 @@ pub struct WindowsPushSource {
 impl WindowsPushSource {
     pub fn resolve(local: &std::ffi::OsStr, cwd: &std::ffi::OsStr) -> io::Result<Self> {
         windows_absolute_local(local, cwd).map(|absolute| Self { absolute })
+    }
+
+    pub fn source_id(&self) -> [u8; 32] {
+        crate::push_binding::source_id(self.absolute.as_bytes())
     }
 
     pub fn request(&self, alias: &str, remote: &str) -> Vec<u8> {
@@ -172,6 +176,7 @@ mod tests {
             blake3::derive_key("lucifer xfer push source v1", requested)
         );
         assert_eq!(binding.parent, [7; 16]);
+        assert_eq!(push.source_id(), binding.source);
         assert_eq!(binding.source, output[48..80]);
     }
 
@@ -192,7 +197,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_push_opens_the_path_resolved_before_retry() {
+    fn windows_push_opens_the_path_under_the_captured_directory() {
         use crate::sender::windows::Error;
         let src = std::env::current_dir().unwrap().join("src");
         let push =
