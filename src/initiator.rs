@@ -2,7 +2,7 @@
 
 use crate::agent::PushPrincipals;
 use crate::control::{Operation, initiate_push};
-use crate::job_format::{JobState, copy_request, read_id, record, start_record};
+use crate::job_format::{JobState, copy_request, read_id, record};
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -207,20 +207,8 @@ impl PendingJob {
             directory: directory.try_clone()?,
             name,
         };
-        pending.validate_index()?;
+        pending.index.validate(&pending.directory, &pending.name)?;
         Ok(pending)
-    }
-
-    fn validate_index(&self) -> io::Result<()> {
-        validate_directory(&self.directory)?;
-        let opened = self.index.0.metadata()?;
-        validate_private(&opened)?;
-        let named = lookup(&self.directory, &self.name, libc::O_PATH)?.metadata()?;
-        validate_private(&named)?;
-        if named.dev() != opened.dev() || named.ino() != opened.ino() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(())
     }
 
     /// Compare the saved binding with the authenticated request before using the plan.
@@ -233,13 +221,6 @@ impl PendingJob {
         self.state.retry(expected)
     }
 
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.validate_index()?;
-        self.index.0.write_all(bytes)?;
-        self.index.0.sync_all()?;
-        self.validate_index()
-    }
-
     /// Supply the authenticated binding. Saving the plan does not grant permission to start.
     pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
         self.save_plan_inner(binding, canonical)?;
@@ -247,23 +228,9 @@ impl PendingJob {
     }
 
     fn save_plan_inner(&mut self, binding: &Binding, canonical: &[u8]) -> io::Result<()> {
-        if binding.job != self.job {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let plan = header::encode(binding, canonical)?;
-        match &self.state {
-            JobState::Requested => {
-                self.append(&plan)?;
-                self.state = JobState::Planned(plan);
-            }
-            JobState::Planned(saved) | JobState::Started(saved) => {
-                self.validate_index()?;
-                if saved != &plan {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-            }
-        }
-        Ok(())
+        self.state.save_plan(self.job, binding, canonical, |bytes| {
+            self.index.persist(&self.directory, &self.name, bytes)
+        })
     }
 
     /// True means the receiver may have acted. Query the saved job before any resend.
@@ -278,14 +245,10 @@ impl PendingJob {
     }
 
     fn record_start_inner(&mut self) -> io::Result<()> {
-        let plan = match &mut self.state {
-            JobState::Requested => return Err(io::ErrorKind::InvalidInput.into()),
-            JobState::Started(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-            JobState::Planned(plan) => std::mem::take(plan),
-        };
-        self.append(&start_record(&plan))?;
-        self.state = JobState::Started(plan);
-        Ok(())
+        self.state.record_start(|marker| {
+            self.index
+                .persist(&self.directory, &self.name, Some(marker))
+        })
     }
 
     fn check_new_attempt(self, attempt: Attempt) -> Result<Self, PreparationError> {
@@ -481,7 +444,7 @@ impl AuthenticatedPull<'_> {
         if plan.binding != binding {
             return Err(FinishError::Io(io::ErrorKind::AlreadyExists.into()));
         }
-        pending.validate_index()?;
+        pending.index.validate(&pending.directory, &pending.name)?;
         Ok(plan)
     }
 
@@ -675,7 +638,7 @@ impl<'r> AuthenticatedPush<'r> {
         if plan.binding != request {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        pending.validate_index()?;
+        pending.index.validate(&pending.directory, &pending.name)?;
         Ok(StartedPush {
             attempt: pending.new_attempt()?,
             source,
@@ -771,6 +734,28 @@ impl LockedIndex {
     fn acquire(file: File) -> io::Result<Self> {
         file.try_lock()?;
         Ok(Self(file))
+    }
+
+    fn validate(&self, directory: &File, name: &CStr) -> io::Result<()> {
+        validate_directory(directory)?;
+        let opened = self.0.metadata()?;
+        validate_private(&opened)?;
+        let named = lookup(directory, name, libc::O_PATH)?.metadata()?;
+        validate_private(&named)?;
+        if named.dev() != opened.dev() || named.ino() != opened.ino() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self, directory: &File, name: &CStr, bytes: Option<&[u8]>) -> io::Result<()> {
+        self.validate(directory, name)?;
+        if let Some(bytes) = bytes {
+            self.0.write_all(bytes)?;
+            self.0.sync_all()?;
+            self.validate(directory, name)?;
+        }
+        Ok(())
     }
 }
 

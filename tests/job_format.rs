@@ -1,4 +1,13 @@
-use lucifer_xfer::job_format::{read_id, record};
+use lucifer_xfer::{
+    job_format::{JobState, read_id, record, start_record},
+    layout::Layout,
+    manifest::{self, Manifest},
+    recovery::{
+        journal::header,
+        reconcile::{Binding, Direction},
+    },
+};
+
 use std::io::ErrorKind;
 
 #[test]
@@ -29,18 +38,7 @@ fn job_id_requires_the_exact_request_and_an_intact_digest() {
     );
 }
 
-#[test]
-fn version_one_start_marker_recovers_the_original_plan() {
-    use lucifer_xfer::{
-        job_format::{JobState, start_record},
-        layout::Layout,
-        manifest::{self, Manifest},
-        recovery::{
-            journal::header,
-            reconcile::{Binding, Direction},
-        },
-    };
-
+fn pending_plan() -> (Binding<'static>, Vec<u8>) {
     let canonical = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
     let binding = Binding {
         job: 42,
@@ -54,6 +52,42 @@ fn version_one_start_marker_recovers_the_original_plan() {
         expected: Some([7; 32]),
         no_replace: true,
     };
+    (binding, canonical)
+}
+
+#[test]
+fn failed_persistence_does_not_advance_the_job() {
+    let (binding, canonical) = pending_plan();
+    let mut state = JobState::Requested;
+    let error = state
+        .save_plan(binding.job, &binding, &canonical, |_| {
+            Err(ErrorKind::StorageFull.into())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageFull);
+    assert!(matches!(state, JobState::Requested));
+
+    let plan = header::encode(&binding, &canonical).unwrap();
+    let mut recovered = JobState::read(&mut plan.as_slice(), binding.job).unwrap();
+    let mut changed = binding;
+    changed.agent = b"other";
+    let error = recovered
+        .save_plan(changed.job, &changed, &canonical, |_| {
+            Err(ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+
+    let error = recovered
+        .record_start(|_| Err(ErrorKind::StorageFull.into()))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageFull);
+    assert!(matches!(recovered, JobState::Planned(saved) if saved == plan));
+}
+
+#[test]
+fn version_one_start_marker_recovers_the_original_plan() {
+    let (binding, canonical) = pending_plan();
     let plan = header::encode(&binding, &canonical).unwrap();
     let marker = blake3::derive_key("lucifer xfer pending job start v1", &plan);
     assert_eq!(start_record(&plan), marker);
@@ -107,7 +141,7 @@ fn version_one_start_marker_recovers_the_original_plan() {
 
 #[test]
 fn push_request_preserves_non_utf8_path_bytes() {
-    use lucifer_xfer::{job_format::copy_request, recovery::reconcile::Direction};
+    use lucifer_xfer::job_format::copy_request;
     assert_eq!(
         copy_request(Direction::Push, b"/\xff", "host", "x"),
         b"LRQ1\x01\0\0\0\0\0\0\0\x02/\xff\0\0\0\0\0\0\0\x04host\0\0\0\0\0\0\0\x01x"
