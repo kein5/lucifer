@@ -1241,7 +1241,7 @@ mod tests {
             .and_then(|()| symlink_file(dir.join("file.txt"), scratch.0.join("file-link")));
         if let Err(error) = links {
             assert_eq!(error.raw_os_error(), Some(1314), "{error}");
-            eprintln!("gap: cannot create symlinks: {error}");
+            writeln!(io::stderr().lock(), "gap: cannot create symlinks: {error}").unwrap();
             return;
         }
         assert_eq!(fs::read(scratch.0.join("file-link")).unwrap(), b"contents");
