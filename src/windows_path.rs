@@ -1,8 +1,9 @@
 //! Lexical checks only. The Windows opener must still verify long names,
 //! case, volume, reparse attributes, ownership and identity by handle.
 
-fn component(part: &str) -> bool {
-    if !crate::valid_name(part)
+pub(crate) fn single_component(part: &str) -> bool {
+    if part.contains(['/', '\\'])
+        || !crate::valid_name(part)
         || part.ends_with(['.', ' '])
         || part.contains(['<', '>', '"', '|'])
         || part.bytes().any(|byte| byte < 32)
@@ -20,7 +21,7 @@ fn component(part: &str) -> bool {
 
 /// Check an incoming wire name when this machine owns the Windows path.
 pub fn wire(name: &str) -> bool {
-    !name.contains('\\') && name.split('/').all(component)
+    name.split('/').all(single_component)
 }
 
 /// Inspect raw spelling before Path components can erase dots or separators.
@@ -33,12 +34,21 @@ pub fn local(path: &std::ffi::OsStr) -> bool {
         [b'.', b'/' | b'\\', ..] => &path[2..],
         _ => path,
     };
-    relative.split(['/', '\\']).all(component)
+    relative.split(['/', '\\']).all(single_component)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_open_cannot_skip_an_intermediate_directory() {
+        for path in ["parent/child", r"parent\child"] {
+            assert!(local(path.as_ref()));
+            assert!(!single_component(path), "{path}");
+        }
+        assert!(single_component("写真.jpg"));
+    }
 
     #[test]
     fn refuse_ambiguous_components_at_every_depth() {
