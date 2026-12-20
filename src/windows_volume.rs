@@ -69,7 +69,7 @@ mod native {
     use crate::{
         layout::Layout,
         windows_account::Account,
-        windows_acl::{require_ancestor_acl, require_profile_acl},
+        windows_acl::{require_ancestor_acl, require_private_acl},
     };
     use std::{
         ffi::{OsString, c_void},
@@ -187,27 +187,35 @@ mod native {
         Root,
         Ancestor(usize),
         Profile,
+        AgentDirectory,
     }
 
     #[derive(Debug)]
     pub enum ProfileError {
+        MissingAgentDirectory,
         Path(io::Error),
         Open(ProfileLocation, io::Error),
         Acl(ProfileLocation, io::Error),
     }
 
-    /// Keeps the resolved profile and its ancestors open without delete sharing.
-    /// Opening checks the ACLs under the deployment assumption of stable OS ancestors.
-    pub struct ProfileChain {
+    struct ProfilePath {
         root: VolumeRoot,
         ancestors: Vec<File>,
         profile: File,
     }
 
+    /// Holds the private agent directory and all ancestors without delete sharing.
+    /// The directory ACL alone cannot establish that setup completed.
+    pub struct ProfileChain {
+        path: ProfilePath,
+        agent: File,
+    }
+
     impl ProfileChain {
+        /// Check every ancestor before looking for an existing agent directory.
         pub fn open(account: &Account) -> Result<Self, ProfileError> {
-            let chain = Self::open_path(account.profile())?;
-            for (depth, ancestor) in chain.ancestors().enumerate() {
+            let path = ProfilePath::open_path(account.profile())?;
+            for (depth, ancestor) in path.ancestors().enumerate() {
                 require_ancestor_acl(ancestor, account).map_err(|error| {
                     let location = match depth {
                         0 => ProfileLocation::Root,
@@ -216,9 +224,29 @@ mod native {
                     ProfileError::Acl(location, error)
                 })?;
             }
-            require_profile_acl(chain.profile(), account)
+            require_ancestor_acl(path.profile(), account)
                 .map_err(|error| ProfileError::Acl(ProfileLocation::Profile, error))?;
-            Ok(chain)
+            path.open_agent(account)
+        }
+
+        pub fn agent_directory(&self) -> BorrowedHandle<'_> {
+            self.agent.as_handle()
+        }
+
+        /// Includes the volume root and the profile.
+        pub fn ancestor_count(&self) -> usize {
+            self.path.ancestors.len() + 2
+        }
+    }
+
+    impl ProfilePath {
+        fn open_agent(self, account: &Account) -> Result<ProfileChain, ProfileError> {
+            let agent = child::open_agent_directory(self.profile())
+                .map_err(|error| ProfileError::Open(ProfileLocation::AgentDirectory, error))?
+                .ok_or(ProfileError::MissingAgentDirectory)?;
+            require_private_acl(agent.as_handle(), account)
+                .map_err(|error| ProfileError::Acl(ProfileLocation::AgentDirectory, error))?;
+            Ok(ProfileChain { path: self, agent })
         }
 
         fn open_path(path: &Path) -> Result<Self, ProfileError> {
@@ -254,12 +282,12 @@ mod native {
         }
 
         /// Includes the volume root and excludes the profile itself.
-        pub fn ancestors(&self) -> impl Iterator<Item = BorrowedHandle<'_>> {
+        fn ancestors(&self) -> impl Iterator<Item = BorrowedHandle<'_>> {
             std::iter::once(self.root.as_handle())
                 .chain(self.ancestors.iter().map(AsHandle::as_handle))
         }
 
-        pub fn profile(&self) -> BorrowedHandle<'_> {
+        fn profile(&self) -> BorrowedHandle<'_> {
             self.profile.as_handle()
         }
     }

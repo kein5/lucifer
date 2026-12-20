@@ -88,16 +88,44 @@ on the handle with OWNER and DACL information, EqualSid, GetSecurityDescriptorCo
 GetSecurityDescriptorDacl and GetAce. Reject absent, null, inherited, extra,
 conditional or unrecognized grants, including explicit SYSTEM and Administrators
 access. An effective-access check for the caller alone cannot exclude other
-writers. Request actual required access on open. Check profile ownership and
-reject untrusted ancestor rights to replace children, change ownership or
-rewrite ACLs. Treat OS-controlled ancestors as trusted only under the stated
-deployment assumption. Leave ordinary read sources subject to root policy
-and read access, as on Linux. Never rewrite the user's profile ACL.
+writers. Request actual required access on open.
+Do not add a privileged-group exception. This rule covers all private data,
+including the agent account directory under the profile. Ordinary read sources
+remain subject to root policy and read access, as on Linux.
 
-Default Windows folders may fail this policy. Provide setup diagnostics naming
-the failing role and recommend a dedicated private directory. If the target
-profile cannot meet the trust conditions, stop deployment for owner review.
-Do not add a privileged-group exception. Check caller-available allocation
+### Trusted SIDs for OS-managed Windows ancestors
+
+Decision of 2026-12-21. Check every directory from the volume root through
+the account profile as a stable ancestor. The observed Windows volume root
+`C:\` had TrustedInstaller as owner and no ACE for TrustedInstaller.
+LocalSystem owned `C:\Users` and the default account profile. Both the volume
+root and the profile granted full control to LocalSystem and BUILTIN
+Administrators. Never change profile ownership or permissions.
+
+Accept the account, LocalSystem, BUILTIN Administrators, or TrustedInstaller
+as ancestor owner. Match TrustedInstaller by its exact SID
+`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`.
+Only the last three owners allow extra control for LocalSystem and BUILTIN
+Administrators. TrustedInstaller gets no such grant. A user-owned profile
+with full control for Administrators still blocks deployment.
+
+Require a DACL of recognized allow entries. Ignore inherit-only grants on
+the ancestor itself. Other trustees may read, execute, or add entries.
+Reject grants that let them delete children, rewrite the ACL, or change
+ownership. Hold every directory without delete sharing.
+
+Open the existing `.xfer-agent` relative to the held profile. Verify the
+exact long name, file ID, directory type, and private ACL before use.
+Reject reparse points and aliases. Report absence only after every ancestor
+passes and the lookup returns STATUS_OBJECT_NAME_NOT_FOUND. Diagnostics
+never create directories. A private empty directory proves no setup state.
+Setup must build and validate `.xfer-agent.setup` and install it by exclusive
+rename. Inspect leftovers before retrying. The initiator uses `.xfer` for
+its index. Each destination parent uses `.lucifer` for transfer metadata.
+
+### Check available space
+
+Check caller-available allocation
 units via NtQueryVolumeInformationFile(FileFsFullSizeInformation) on the held
 volume, with checked arithmetic for logical size plus metadata. Test quotas
 with a constrained account. Fail closed on indeterminate available space.

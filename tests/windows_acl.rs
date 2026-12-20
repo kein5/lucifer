@@ -2,7 +2,7 @@
 
 use lucifer_xfer::{
     windows_account::Account,
-    windows_acl::{require_ancestor_acl, require_private_acl, require_profile_acl},
+    windows_acl::{require_ancestor_acl, require_private_acl},
     windows_volume::{ChildKind, ParentLock, open_child, open_private_child},
 };
 use std::{
@@ -230,7 +230,7 @@ fn parent_lock_requires_a_private_acl_and_contends_until_drop() {
 }
 
 #[test]
-fn profile_and_ancestor_acls_distinguish_creation_from_replacement() {
+fn ancestor_and_private_acls_distinguish_creation_from_replacement() {
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-profile-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -242,21 +242,15 @@ fn profile_and_ancestor_acls_distinguish_creation_from_replacement() {
         .open(&fixture.0)
         .unwrap();
     let ancestor = || require_ancestor_acl(directory.as_handle(), &account);
-    let check = || require_profile_acl(directory.as_handle(), &account);
+    let private = || require_private_acl(directory.as_handle(), &account);
     set_acl(&fixture.0, "D:P(A;OICI;FA;;;USER)(A;;FRFX;;;OTHER)");
-    check().unwrap();
     ancestor().unwrap();
-    assert_eq!(
-        require_private_acl(directory.as_handle(), &account)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::PermissionDenied
-    );
+    assert_eq!(private().unwrap_err().kind(), ErrorKind::PermissionDenied);
     for grant in ["(A;;0x6;;;OTHER)", "(A;OICIIO;FA;;;OTHER)"] {
         set_acl(&fixture.0, &format!("D:P(A;;FA;;;USER){grant}"));
         ancestor().unwrap();
         assert_eq!(
-            check().unwrap_err().kind(),
+            private().unwrap_err().kind(),
             ErrorKind::PermissionDenied,
             "{grant}"
         );
@@ -277,11 +271,11 @@ fn profile_and_ancestor_acls_distinguish_creation_from_replacement() {
             "{grant}"
         );
         assert_eq!(
-            check().unwrap_err().kind(),
+            private().unwrap_err().kind(),
             ErrorKind::PermissionDenied,
             "{grant}"
         );
     }
     set_acl(&fixture.0, PRIVATE);
-    check().unwrap();
+    private().unwrap();
 }
