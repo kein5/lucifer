@@ -641,7 +641,6 @@ impl<'r> AuthenticatedPush<'r> {
         pending.index.validate(&pending.directory, &pending.name)?;
         Ok(StartedPush {
             attempt: pending.new_attempt()?,
-            source,
             plan,
             remote: self.remote,
         })
@@ -651,7 +650,6 @@ impl<'r> AuthenticatedPush<'r> {
 /// A started push whose saved plan matches the configured request, with a fresh attempt.
 pub struct StartedPush<'a> {
     attempt: Attempt,
-    source: [u8; 32],
     plan: header::Header<'a>,
     remote: &'a str,
 }
@@ -705,25 +703,15 @@ impl StartedPush<'_> {
     }
 
     fn query(&self, input: &mut impl Read, output: &mut impl Write) -> io::Result<QueryResult> {
-        let binding = &self.plan.binding;
-        let principals = Principals {
-            initiator: binding.initiator,
-            agent: binding.agent,
-        };
         initiate_push(
             input,
             output,
             self.attempt,
             Operation::QueryPush,
             self.remote,
-            binding.expected,
+            self.plan.binding.expected,
         )?;
-        let parent = push_binding::exchange(self.attempt, principals, self.source, input, output)?;
-        if parent.as_slice() != binding.parent {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        wire::write(output, self.attempt, 2, &self.plan.manifest)?;
-        confirmation::read_result(input, self.attempt, 3, &self.plan.manifest)
+        push_binding::query_saved_push(self.attempt, &self.plan, input, output)
     }
 }
 
