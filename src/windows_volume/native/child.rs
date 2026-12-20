@@ -1175,6 +1175,75 @@ mod tests {
     }
 
     #[test]
+    fn open_pending_job_reads_saved_state_and_keeps_damaged_jobs() {
+        use super::super::ProfilePath;
+        use crate::{
+            job_format::{JobState, start_record},
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                journal::header,
+                reconcile::{Binding, Direction},
+            },
+        };
+
+        let scratch = Scratch::new("job-pending");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let file = path
+            .join(".xfer")
+            .join(format!("job-{}", blake3::hash(b"push")));
+
+        let (mut job, id, state) = chain.open_pending_job(&account, b"push").unwrap();
+        assert!(matches!(state, JobState::Requested));
+        let encoded = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+        let binding = Binding {
+            job: id,
+            initiator: b"alice",
+            agent: b"server",
+            direction: Direction::Push,
+            source: b"data",
+            parent: b"private",
+            final_name: "file",
+            manifest_id: Manifest::parse(&encoded, None).unwrap().id(),
+            expected: None,
+            no_replace: true,
+        };
+        let plan = header::encode(&binding, &encoded).unwrap();
+        job.io().unwrap().write_all(&plan).unwrap();
+        job.sync_all().unwrap();
+        drop(job);
+
+        let (mut job, same, state) = chain.open_pending_job(&account, b"push").unwrap();
+        assert_eq!(same, id);
+        assert!(matches!(state, JobState::Planned(saved) if saved == plan));
+        job.io().unwrap().write_all(&start_record(&plan)).unwrap();
+        job.sync_all().unwrap();
+        drop(job);
+
+        let (job, same, state) = chain.open_pending_job(&account, b"push").unwrap();
+        assert_eq!(same, id);
+        assert!(matches!(state, JobState::Started(saved) if saved == plan));
+        drop(job);
+
+        let mut damaged = fs::read(&file).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&file, &damaged).unwrap();
+        assert!(
+            matches!(chain.open_pending_job(&account, b"push"), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&file).unwrap(), damaged);
+        drop(chain.lock_job(&account, b"push").unwrap().unwrap());
+    }
+
+    #[test]
     fn agent_and_index_directories_must_exist_and_be_private_independently() {
         use super::super::{ProfileError, ProfileLocation, ProfilePath};
 

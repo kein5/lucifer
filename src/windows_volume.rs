@@ -356,6 +356,21 @@ mod native {
             Ok((job, u128::from_be_bytes(id)))
         }
 
+        /// Open or create a locked job and leave its cursor after the saved state.
+        /// A malformed plan or start record returns `InvalidData` and releases
+        /// the lock without replacing the job. Compare the saved binding with
+        /// the authenticated request before using the plan.
+        pub fn open_pending_job<'a>(
+            &'a self,
+            account: &'a Account,
+            request: &[u8],
+        ) -> io::Result<(LockedJob<'a>, u128, job_format::JobState)> {
+            let (mut job, id) = self.open_or_create_job(account, request)?;
+            let state = job_format::JobState::read(&mut job.io()?, id)?;
+            job.recheck()?;
+            Ok((job, id, state))
+        }
+
         /// Check every ancestor before looking for an existing index directory.
         pub fn open(account: &Account) -> Result<Self, ProfileError> {
             ProfilePath::open_verified(account)?.open_index(account)
