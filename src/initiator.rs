@@ -2,6 +2,7 @@
 
 use crate::agent::PushPrincipals;
 use crate::control::{Operation, initiate_push};
+use crate::job_format::{read_id, record};
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -869,30 +870,4 @@ fn create_job(
         });
     }
     Ok((index, id))
-}
-
-const MAGIC: &[u8] = b"XFERJOB\x01";
-
-fn record(id: [u8; 16], request: &[u8]) -> Vec<u8> {
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend(id);
-    bytes.extend((request.len() as u64).to_be_bytes());
-    bytes.extend(request);
-    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
-    bytes
-}
-
-fn read_id(index: &mut File, request: &[u8]) -> io::Result<[u8; 16]> {
-    let mut header = [0; MAGIC.len()];
-    let mut id = [0; 16];
-    index.read_exact(&mut header)?;
-    index.read_exact(&mut id)?;
-    let expected = record(id, request);
-    let mut tail = Vec::new();
-    let body = &expected[header.len() + id.len()..];
-    index.take(body.len() as u64).read_to_end(&mut tail)?;
-    if header != MAGIC || tail != body {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(id)
 }

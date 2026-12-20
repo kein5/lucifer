@@ -1065,14 +1065,14 @@ mod tests {
         );
         let _other = second.lock_job(&account, b"pull").unwrap().unwrap();
         let mut id = [0; 2];
-        held.io().read_exact(&mut id).unwrap();
+        held.io().unwrap().read_exact(&mut id).unwrap();
         assert_eq!(&id, b"id");
-        held.io().write_all(b"plan").unwrap();
+        held.io().unwrap().write_all(b"plan").unwrap();
         held.sync_all().unwrap();
         drop(held);
         let mut reopened = second.lock_job(&account, b"push").unwrap().unwrap();
         let mut bytes = Vec::new();
-        reopened.io().read_to_end(&mut bytes).unwrap();
+        reopened.io().unwrap().read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"idplan");
         drop(reopened);
 
@@ -1207,6 +1207,22 @@ mod tests {
         set_acl(&index, "(A;;FR;;;BU)");
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
         set_acl(&index, "");
+
+        let name = format!("job-{}", blake3::hash(b"push"));
+        drop(create_private_file(held.index_directory(), &name, &account).unwrap());
+        let mut job = held.lock_job(&account, b"push").unwrap().unwrap();
+        for changed in [&index.join(name), &index] {
+            set_acl(changed, "(A;;FR;;;BU)");
+            assert!(matches!(job.io(), Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+            assert_eq!(
+                job.sync_all().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            set_acl(changed, "");
+            job.io().unwrap().write_all(b"ok").unwrap();
+            job.sync_all().unwrap();
+        }
+        drop(job);
         drop(held);
         open_with(&index, DELETE).unwrap();
     }
