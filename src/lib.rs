@@ -8,6 +8,7 @@ pub mod chunk;
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod initiator;
+pub mod job_format;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux;

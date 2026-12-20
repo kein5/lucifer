@@ -26,20 +26,70 @@ pub fn wire(name: &str) -> bool {
 
 /// Inspect raw spelling before Path components can erase dots or separators.
 pub fn local(path: &std::ffi::OsStr) -> bool {
-    let Some(path) = path.to_str() else {
-        return false;
+    local_parts(path).is_some()
+}
+
+fn drive_path(path: &str) -> Option<(u8, &str)> {
+    match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
+            Some((*drive, &path[3..]))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn local_parts(path: &std::ffi::OsStr) -> Option<(Option<u8>, &str)> {
+    let path = path.to_str()?;
+    let (drive, relative) = match drive_path(path) {
+        Some((drive, name)) => (Some(drive), name),
+        None => (
+            None,
+            path.strip_prefix("./")
+                .or_else(|| path.strip_prefix(".\\"))
+                .unwrap_or(path),
+        ),
     };
-    let relative = match path.as_bytes() {
-        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
-        [b'.', b'/' | b'\\', ..] => &path[2..],
-        _ => path,
+    relative
+        .split(['/', '\\'])
+        .all(single_component)
+        .then_some((drive, relative))
+}
+
+pub(crate) fn under_directory(cwd: &std::ffi::OsStr, name: &str) -> Option<(u8, String)> {
+    let (drive, directory) = drive_path(cwd.to_str()?)?;
+    let relative = if directory.is_empty() {
+        name.to_owned()
+    } else {
+        if !directory.split(['/', '\\']).all(single_component) {
+            return None;
+        }
+        format!("{directory}/{name}")
     };
-    relative.split(['/', '\\']).all(single_component)
+    Some((drive, relative.replace('\\', "/")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_relative_names_only_under_a_drive_directory() {
+        for (cwd, expected) in [(r"D:\", "dir/file"), (r"D:\a\b", "a/b/dir/file")] {
+            assert_eq!(
+                under_directory(cwd.as_ref(), r"dir\file"),
+                Some((b'D', expected.to_owned()))
+            );
+        }
+        for cwd in [
+            r"\\server\share",
+            r"C:dir",
+            r"C:\dir\..",
+            r"C:\a\\b",
+            r"C:\aux",
+        ] {
+            assert_eq!(under_directory(cwd.as_ref(), "file"), None);
+        }
+    }
 
     #[test]
     fn one_open_cannot_skip_an_intermediate_directory() {
