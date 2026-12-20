@@ -147,3 +147,47 @@ fn push_request_preserves_non_utf8_path_bytes() {
         b"LRQ1\x01\0\0\0\0\0\0\0\x02/\xff\0\0\0\0\0\0\0\x04host\0\0\0\0\0\0\0\x01x"
     );
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn saved_push_sends_manifest_only_for_the_indexed_parent() {
+    use lucifer_xfer::{
+        push_binding::query_saved_push,
+        recovery::checkpoint::{batch::Attempt, confirmation::QueryResult},
+    };
+
+    let (mut binding, canonical) = pending_plan();
+    binding.source = &[4; 32];
+    binding.parent = &[5; 16];
+    let saved = header::encode(&binding, &canonical).unwrap();
+    let plan = header::decode(&saved).unwrap();
+    let attempt = Attempt { job: 42, nonce: 9 };
+    for parent in [[6; 16], [5; 16]] {
+        let mut reply = Vec::new();
+        for (number, tag, value) in [(1u64, b"PRNT", &parent[..]), (3, b"DONE", &[7; 32][..])] {
+            reply.extend((44 + value.len() as u32).to_be_bytes());
+            reply.extend(attempt.job.to_be_bytes());
+            reply.extend(attempt.nonce.to_be_bytes());
+            reply.extend(number.to_be_bytes());
+            reply.extend(tag);
+            reply.extend(value);
+        }
+        let mut input = reply.as_slice();
+        let mut output = Vec::new();
+        let result = query_saved_push(attempt, &plan, &mut input, &mut output);
+        assert_eq!(&output[44..48], b"SRCE");
+        assert_eq!(&output[48..80], binding.source);
+        if parent != binding.parent {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(output.len(), 112);
+            assert_eq!(input.len(), 80);
+        } else {
+            assert_eq!(result.unwrap(), QueryResult::Receipt);
+            assert_eq!(
+                manifest::wire::read(&mut &output[112..], attempt, 2, None).unwrap(),
+                canonical
+            );
+            assert!(input.is_empty());
+        }
+    }
+}
