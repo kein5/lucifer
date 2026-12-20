@@ -93,6 +93,34 @@ impl RootedSource<'_> {
         self.serve_chunks(attempt, completion_number, digest, input, output)
     }
 
+    /// Resume a staged push with STRT 4. Only STAG 4 confirms that the receiver
+    /// holds the lock and has revalidated the stage. Then open the source, check
+    /// it against `manifest` and complete with CONF and DONE 5.
+    /// Call only after result 3 answered STAG, on the same streams, while the
+    /// caller still holds the job's request lock.
+    pub fn resume_staged_push(
+        attempt: Attempt,
+        manifest: &Manifest<'_>,
+        input: &mut impl Read,
+        output: &mut impl Write,
+        open_source: impl FnOnce() -> Result<Self, Error>,
+    ) -> Result<(), StdioError> {
+        confirmation::write_start(output, attempt, 4, manifest.id())
+            .map_err(StdioError::OutcomeUnknown)?;
+        let ready = confirmation::read_result(input, attempt, 4, manifest)
+            .map_err(StdioError::OutcomeUnknown)?;
+        if ready != confirmation::QueryResult::Staging {
+            return Err(StdioError::OutcomeUnknown(
+                io::ErrorKind::InvalidData.into(),
+            ));
+        }
+        let source = open_source().map_err(StdioError::Source)?;
+        if source.canonical() != manifest.canonical() {
+            return Err(StdioError::Source(Error::Changed));
+        }
+        source.transfer_over_stdio(attempt, 5, input, output)
+    }
+
     /// Serve chunk requests until a matching end frame arrives.
     /// Send `CONF` after final revalidation, then
     /// require `DONE` for the planned file digest.
