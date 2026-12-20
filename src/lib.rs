@@ -21,6 +21,8 @@ pub mod sender;
 pub mod windows_account;
 #[cfg(any(windows, test))]
 pub mod windows_path;
+#[cfg(any(windows, test))]
+pub mod windows_volume;
 
 use recovery::checkpoint::publication::is_staging_name;
 
