@@ -17,8 +17,8 @@ both directions, result queries for push, and the strict permission rules
 explained in the README rather than relaxed.
 
 Three large pieces remain: Windows, multiple files, and a faster path.
-Smaller gaps against the design are `--dry-run`, `--hash blake3:HEX`, and
-`--transport`, which the CLI still rejects as usage errors.
+Smaller gaps in the 0.1.0 release are `--dry-run`, `--hash blake3:HEX`, and
+`--transport`, which that release rejects as usage errors.
 
 ## Decisions (set 404, 2026-12-19)
 

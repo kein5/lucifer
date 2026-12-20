@@ -97,7 +97,7 @@ Check the system clock and keep the journal intact.
 
 ## Transfer details
 
-**Current build.** On Linux, `push` and `pull` save a pending job in
+**Current build.** On Linux, copies save a pending job in
 `$HOME/.xfer` before they start `xfer agent --stdio` over SSH. Use an absolute
 `HOME` path to a directory you own. Disable group and
 other write permissions on the directory. Neither the home directory itself
@@ -124,6 +124,8 @@ older agent refuses this exchange. The agent wraps its subsequent output
 in length-prefixed records, including work counts bound to the job, nonce
 and request number. The following feature bytes describe the inner exchange.
 Import uses a separate `0x09` greeting over the same SSH transport.
+Dry-run requires an imported pair and an exact `0x41` greeting. It skips
+the job index and progress records. An incompatible greeting stops the check.
 
 On Linux, a peer that negotiates feature byte `0x03` can pull a file through
 `xfer agent --stdio`.
@@ -261,6 +263,14 @@ xfer push ./model.gguf lab:incoming/model.gguf
 xfer pull lab:exports/image.raw ./image.raw
 ```
 
+With Linux builds from this branch on both ends, run
+`xfer push --dry-run ./model.gguf lab:incoming/model.gguf` or
+`xfer pull --dry-run lab:exports/image.raw ./image.raw` after setup.
+The check reports the source size in bytes, access, and destination conflicts.
+It creates no transfer records and reserves no names. Reuse stays unknown
+until a real transfer checks saved chunks. Run the command without
+`--dry-run` to copy. Combining `--dry-run` and `--hash` exits with code `2`.
+
 In a Linux build from this branch, add `--hash blake3:HEX` immediately after
 `push` or `pull` to check a digest from an independent source. Replace `HEX`
 with exactly 64 lowercase hexadecimal digits. The 0.1.0 release lacks this
@@ -293,6 +303,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo deny --locked check
 ```
+
+On Linux with Bubblewrap and user namespaces, run `cargo build --locked`
+and `tests/dry-run.sh` to compare both trees after each inspection.
+The SSH fixture starts the real agent with an isolated account home.
 
 On Linux, run the SSH handshake test as a non-root user with OpenSSH
 client and server tools installed. The test starts a private `sshd` over

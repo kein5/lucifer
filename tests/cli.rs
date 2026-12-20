@@ -530,16 +530,23 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert_eq!(rejected.status.code(), Some(5));
     assert!(!hello.exists());
     let hash = format!("blake3:{}", blake3::hash(b"file"));
-    let failed = xfer()
-        .current_dir(&home.0)
-        .env("HOME", &home.0)
-        .env("OLD_AGENT", "1")
-        .args(["push", "--hash", &hash, "source", "configured:file"])
-        .output()
-        .unwrap();
-    assert_eq!(failed.status.code(), Some(8));
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x35");
-    fs::remove_file(&hello).unwrap();
+    for (flags, greeting) in [
+        (&["--dry-run"][..], b"\0\0\0\x06XFER\x01\x41"),
+        (&["--hash", hash.as_str()][..], b"\0\0\0\x06XFER\x01\x35"),
+    ] {
+        let failed = xfer()
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("OLD_AGENT", "1")
+            .arg("push")
+            .args(flags)
+            .args(["source", "configured:file"])
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(8));
+        assert_eq!(fs::read(&hello).unwrap(), greeting);
+        fs::remove_file(&hello).unwrap();
+    }
     let failed = run(push);
     assert_eq!(failed.status.code(), Some(4));
     assert!(failed.stdout.is_empty());
@@ -675,4 +682,25 @@ fn hash_requires_a_lowercase_blake3_digest_before_the_operands() {
         ],
         2,
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dry_run_rejects_combined_flags_and_oversized_requests_before_setup() {
+    use lucifer_xfer::control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME};
+
+    let hash = format!("blake3:{}", "0".repeat(64));
+    for (command, from, to) in [("push", "file", "lab:file"), ("pull", "lab:file", "file")] {
+        check(&[command, "--dry-run", "--hash", &hash, from, to], 2);
+        check(&[command, "--hash", &hash, "--dry-run", from, to], 2);
+        check(&[command, "--dry-run", "--dry-run", from, to], 2);
+    }
+    let mut push = format!("lab:{}", "a".repeat(MAX_PUSH_NAME));
+    let mut pull = format!("lab:{}", "a".repeat(MAX_PULL_NAME));
+    check(&["push", "--dry-run", "file", &push], 8);
+    check(&["pull", "--dry-run", &pull, "file"], 8);
+    push.push('a');
+    pull.push('a');
+    check(&["push", "--dry-run", "file", &push], 2);
+    check(&["pull", "--dry-run", &pull, "file"], 2);
 }
