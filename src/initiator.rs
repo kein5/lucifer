@@ -1,8 +1,8 @@
 //! The initiator's private index of pending transfers.
 
 use crate::agent::PushPrincipals;
-use crate::control::{Operation, initiate_push};
-use crate::job_format::{JobState, copy_request, read_id, record};
+use crate::control::initiate_push;
+use crate::job_format::{JobState, Retry, copy_request, read_id, record};
 use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
@@ -217,7 +217,7 @@ impl PendingJob {
     }
 
     /// Route this retry before connecting, as [`JobState::retry`] does.
-    pub fn retry(&self, expected: Option<Digest>) -> io::Result<crate::job_format::Retry> {
+    pub fn retry(&self, expected: Option<Digest>) -> io::Result<Retry> {
         self.state.retry(expected)
     }
 
@@ -583,7 +583,7 @@ impl<'r> AuthenticatedPush<'r> {
             input,
             output,
             attempt,
-            Operation::Push,
+            Retry::Transfer,
             self.remote,
             self.expected,
         )
@@ -689,7 +689,7 @@ impl StartedPush<'_> {
             input,
             output,
             self.attempt,
-            Operation::QueryPush,
+            Retry::Query,
             self.remote,
             self.plan.binding.expected,
         )?;

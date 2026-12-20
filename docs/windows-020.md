@@ -8,8 +8,9 @@ is a separate proposal. Every 0.2.0 publication here requires full readback.
 
 ## Split at owned handles
 
-The agent, initiator, control and push binding acceptance remain Linux-only.
-Windows can send SRCE and check PRNT through the shared push binding code.
+The agent, initiator, inspect, progress and push binding acceptance remain Linux-only.
+Windows can negotiate push and result queries, send SRCE and check PRNT
+through the shared control and push binding code.
 The Windows CLI returns 8 for a valid copy. A green Windows build currently
 exercises shared primitives without exercising a Windows transfer.
 
