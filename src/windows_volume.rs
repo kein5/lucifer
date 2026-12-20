@@ -1,8 +1,9 @@
-//! Bind a drive letter to its local NTFS volume root by GUID (docs/windows-020.md,
-//! Resolve step 1). Every unrecognized result is a refusal.
+//! Bind a drive letter to a local NTFS root by GUID and open one child at a time.
+//! Callers must retain ancestors and check long names, case and permissions
+//! before using a child for transfer (docs/windows-020.md, Resolve steps 1, 3 and 4).
 
 #[cfg(windows)]
-pub use native::VolumeRoot;
+pub use native::{ChildKind, VolumeRoot, open_child};
 
 const FILE_DEVICE_DISK: u32 = 0x7;
 const FILE_REMOTE_DEVICE: u32 = 0x10;
@@ -46,6 +47,9 @@ fn ntfs(name: &[u16]) -> bool {
 
 #[cfg(windows)]
 mod native {
+    mod child;
+    pub use child::{ChildKind, open_child};
+
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use std::{
         ffi::{OsString, c_void},

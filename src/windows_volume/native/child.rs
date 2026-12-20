@@ -1,0 +1,364 @@
+//! Open one component beneath a held directory handle (docs/windows-020.md,
+//! Resolve step 3). A full-path open would follow intermediate junctions.
+
+use super::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, IoStatusBlock, RtlNtStatusToDosError, SYNCHRONIZE,
+    device_information, local_disk,
+};
+use crate::windows_path::single_component;
+use std::{
+    ffi::c_void,
+    fs::File,
+    io,
+    os::windows::io::{
+        AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
+    },
+    ptr::{null, null_mut},
+};
+
+const FILE_READ_DATA: u32 = 0x0001;
+const FILE_OPEN: u32 = 0x1;
+const FILE_OPENED: usize = 0x1;
+const FILE_DIRECTORY_FILE: u32 = 0x1;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const OBJ_DONT_REPARSE: u32 = 0x1000;
+
+/// The object type a component must name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildKind {
+    Directory,
+    File,
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: RawHandle,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_quality_of_service: *const c_void,
+}
+
+trait HandleInfo: Default {
+    const CLASS: i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct StandardInfo {
+    _sizes: [i64; 2],
+    _links: u32,
+    delete_pending: u8,
+    directory: u8,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct AttributeTagInfo {
+    attributes: u32,
+    _reparse_tag: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IdInfo {
+    volume_serial: u64,
+    _file_id: [u8; 16],
+}
+
+impl HandleInfo for StandardInfo {
+    const CLASS: i32 = 1;
+}
+
+impl HandleInfo for AttributeTagInfo {
+    const CLASS: i32 = 9;
+}
+
+impl HandleInfo for IdInfo {
+    const CLASS: i32 = 18;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        handle: *mut RawHandle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        status: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea_buffer: *const c_void,
+        ea_len: u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandleEx(
+        file: RawHandle,
+        class: i32,
+        info: *mut c_void,
+        len: u32,
+    ) -> i32;
+}
+
+/// Open the single component `name` of `parent` for reading, held without
+/// delete sharing. Refuse reparse points, delete-pending objects, the other
+/// object type, remote or non-disk devices and a different volume.
+pub fn open_child(parent: BorrowedHandle<'_>, name: &str, kind: ChildKind) -> io::Result<File> {
+    if !single_component(name) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    let bytes = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let object_name = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: wide.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle(),
+        object_name: &object_name,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    };
+    let (access, shape) = match kind {
+        ChildKind::Directory => (FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_DIRECTORY_FILE),
+        ChildKind::File => (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE),
+    };
+    let mut handle: RawHandle = null_mut();
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: parent stays borrowed, attributes and the name it points to
+    // outlive this synchronous call, and handle and status are writable.
+    let code = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            shape | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            null(),
+            0,
+        )
+    };
+    if code < 0 {
+        // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+        let error = unsafe { RtlNtStatusToDosError(code) };
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    if handle.is_null() || handle as isize == -1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: a successful NtCreateFile returned this handle, owned by no one.
+    let child = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+    // A nonzero success status such as STATUS_REPARSE is not a plain open.
+    if code != 0 || status.information != FILE_OPENED {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let tag: AttributeTagInfo = query(child.as_handle())?;
+    let standard: StandardInfo = query(child.as_handle())?;
+    let (device_type, characteristics) = device_information(&child)?;
+    let volume = query::<IdInfo>(child.as_handle())?.volume_serial;
+    if tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || standard.delete_pending != 0
+        || (standard.directory != 0) != (kind == ChildKind::Directory)
+        || !local_disk(device_type, characteristics)
+        || volume != query::<IdInfo>(parent)?.volume_serial
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(child)
+}
+
+fn query<T: HandleInfo>(file: BorrowedHandle<'_>) -> io::Result<T> {
+    let mut info = T::default();
+    // SAFETY: file stays borrowed and info is a live writable buffer of the
+    // size passed, laid out as T::CLASS requires.
+    let found = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            T::CLASS,
+            (&raw mut info).cast(),
+            size_of::<T>() as u32,
+        )
+    };
+    if found == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChildKind, open_child};
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::{self, Read, Write},
+        os::windows::{
+            fs::{OpenOptionsExt, symlink_dir, symlink_file},
+            io::AsHandle,
+        },
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    const DIRECTORY_ACCESS: u32 = 0x0001 | 0x0020 | 0x0080 | 0x0010_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(test: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("lucifer-child-{test}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join("dir")).unwrap();
+            fs::write(root.join("dir").join("file.txt"), b"contents").unwrap();
+            Self(root)
+        }
+
+        fn open(&self) -> File {
+            open_with(&self.0, DIRECTORY_ACCESS).unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_with(path: &Path, access: u32) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(access)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    #[test]
+    fn open_one_component_at_a_time_for_reading() {
+        let scratch = Scratch::new("open");
+        let root = scratch.open();
+        let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
+        assert!(dir.metadata().unwrap().is_dir());
+        let mut file = open_child(dir.as_handle(), "file.txt", ChildKind::File).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "contents");
+        assert!(file.write_all(b"x").is_err(), "opened with write access");
+    }
+
+    #[test]
+    fn refuse_anything_but_one_component_before_opening() {
+        let scratch = Scratch::new("names");
+        let root = scratch.open();
+        assert!(open_with(&scratch.0.join("dir").join("file.txt"), 0x80).is_ok());
+        for name in ["", ".", "..", r"dir\file.txt", "dir/file.txt", "dir:x"] {
+            for kind in [ChildKind::Directory, ChildKind::File] {
+                let error = open_child(root.as_handle(), name, kind).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput,
+                    "{name:?} {kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuse_the_other_type_and_missing_names() {
+        let scratch = Scratch::new("type");
+        let root = scratch.open();
+        let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
+        for (parent, name, kind, other) in [
+            (&root, "dir", ChildKind::Directory, ChildKind::File),
+            (&dir, "file.txt", ChildKind::File, ChildKind::Directory),
+        ] {
+            assert!(open_child(parent.as_handle(), name, kind).is_ok());
+            assert!(
+                open_child(parent.as_handle(), name, other).is_err(),
+                "{name}"
+            );
+        }
+        let error = open_child(root.as_handle(), "missing", ChildKind::File).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn hold_children_without_delete_sharing() {
+        let scratch = Scratch::new("share");
+        let root = scratch.open();
+        let dir_path = scratch.0.join("dir");
+        let file_path = dir_path.join("file.txt");
+        let dir = open_child(root.as_handle(), "dir", ChildKind::Directory).unwrap();
+        let file = open_child(dir.as_handle(), "file.txt", ChildKind::File).unwrap();
+        for path in [&dir_path, &file_path] {
+            let error = open_with(path, DELETE).unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION),
+                "{path:?}"
+            );
+        }
+        drop(file);
+        fs::remove_file(&file_path).unwrap();
+        drop(dir);
+        fs::remove_dir(&dir_path).unwrap();
+    }
+
+    #[test]
+    fn refuse_junctions_and_symlinks() {
+        let scratch = Scratch::new("links");
+        let dir = scratch.0.join("dir");
+        let junction = scratch.0.join("junction");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(fs::read(junction.join("file.txt")).unwrap(), b"contents");
+        let root = scratch.open();
+        assert!(open_child(root.as_handle(), "dir", ChildKind::Directory).is_ok());
+        assert!(open_child(root.as_handle(), "junction", ChildKind::Directory).is_err());
+
+        let links = symlink_dir(&dir, scratch.0.join("dir-link"))
+            .and_then(|()| symlink_file(dir.join("file.txt"), scratch.0.join("file-link")));
+        if let Err(error) = links {
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+            eprintln!("gap: cannot create symlinks: {error}");
+            return;
+        }
+        assert_eq!(fs::read(scratch.0.join("file-link")).unwrap(), b"contents");
+        assert!(open_child(root.as_handle(), "dir-link", ChildKind::Directory).is_err());
+        assert!(open_child(root.as_handle(), "file-link", ChildKind::File).is_err());
+    }
+}
