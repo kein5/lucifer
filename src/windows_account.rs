@@ -73,7 +73,7 @@ pub fn generate_push_principals() -> io::Result<PushPrincipals> {
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
-    if status < 0 {
+    if status != 0 {
         return Err(io::Error::other(format!(
             "BCryptGenRandom failed with NTSTATUS {status:#010x}"
         )));
