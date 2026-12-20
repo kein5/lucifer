@@ -59,6 +59,46 @@ fn set_acl(path: &Path, dacl: &str) {
 }
 
 #[test]
+fn metadata_directory_is_exclusive_private_and_reserved() {
+    use lucifer_xfer::windows_volume::{
+        create_metadata_directory, create_private_file, open_metadata_directory,
+    };
+
+    let account = Account::current().unwrap();
+    let dir = std::env::temp_dir().join(format!("lucifer-metadata-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    set_acl(&dir, PRIVATE);
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir)
+        .unwrap();
+    let create = || create_metadata_directory(parent.as_handle(), &account);
+    let reopen = || open_metadata_directory(parent.as_handle(), &account);
+    assert_eq!(reopen().unwrap_err().kind(), ErrorKind::NotFound);
+    let metadata = create().unwrap();
+    let fixture = Fixture(dir.join(".lucifer"), "lock");
+    require_private_acl(metadata.as_handle(), &account).unwrap();
+    create_private_file(metadata.as_handle(), "lock", &account).unwrap();
+    assert_eq!(create().unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(
+        open_child(parent.as_handle(), ".lucifer", ChildKind::Directory)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    drop(metadata);
+    let reopened = reopen().unwrap();
+    drop(ParentLock::try_acquire(reopened.as_handle(), &account).unwrap());
+    drop(reopened);
+    set_acl(&fixture.0, "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
+    assert_eq!(reopen().unwrap_err().kind(), ErrorKind::PermissionDenied);
+    drop(fixture);
+    drop(parent);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn private_acl_rechecks_the_open_file_and_directory_after_changes() {
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-acl-{}", std::process::id()));
