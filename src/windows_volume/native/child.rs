@@ -686,6 +686,10 @@ mod tests {
         fn new(test: &str) -> Self {
             let root =
                 std::env::temp_dir().join(format!("lucifer-child-{test}-{}", std::process::id()));
+            Self::at(root)
+        }
+
+        fn at(root: PathBuf) -> Self {
             fs::create_dir(&root).unwrap();
             fs::create_dir(root.join("dir")).unwrap();
             fs::write(root.join("dir").join("file.txt"), b"contents").unwrap();
@@ -709,6 +713,37 @@ mod tests {
             .share_mode(7)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
+    }
+
+    #[test]
+    fn sender_inspection_checks_names_and_size_without_reading_contents() {
+        use crate::sender::windows::{Error, RootedSource};
+
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let scratch = Scratch::at(format!("lucifer-inspect-{}", std::process::id()).into());
+        let root = scratch.open();
+        let path = scratch.0.join("dir/file.txt");
+        let locked = File::open(&path).unwrap();
+        locked.try_lock().unwrap();
+        let mut reader = File::open(&path).unwrap();
+        assert_eq!(
+            reader.read(&mut [0]).unwrap_err().raw_os_error(),
+            Some(ERROR_LOCK_VIOLATION)
+        );
+        assert_eq!(RootedSource::inspect_local(&path).unwrap().size(), 8);
+        let inspect = |name| RootedSource::inspect(root.as_handle(), name);
+        assert_eq!(inspect("dir/file.txt").unwrap().size(), 8);
+        assert!(matches!(inspect(r"dir\file.txt"), Err(Error::Unsupported)));
+        assert!(matches!(
+            RootedSource::inspect_local(&scratch.0.join(r"dir\.\file.txt")),
+            Err(Error::Unsupported)
+        ));
+        drop(locked);
+        let _writer = open_with(&path, FILE_WRITE_DATA).unwrap();
+        assert!(matches!(
+            inspect("dir/file.txt"),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+        ));
     }
 
     #[test]
@@ -1030,14 +1065,14 @@ mod tests {
         );
         let _other = second.lock_job(&account, b"pull").unwrap().unwrap();
         let mut id = [0; 2];
-        held.io().read_exact(&mut id).unwrap();
+        held.io().unwrap().read_exact(&mut id).unwrap();
         assert_eq!(&id, b"id");
-        held.io().write_all(b"plan").unwrap();
+        held.io().unwrap().write_all(b"plan").unwrap();
         held.sync_all().unwrap();
         drop(held);
         let mut reopened = second.lock_job(&account, b"push").unwrap().unwrap();
         let mut bytes = Vec::new();
-        reopened.io().read_to_end(&mut bytes).unwrap();
+        reopened.io().unwrap().read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"idplan");
         drop(reopened);
 
@@ -1172,6 +1207,22 @@ mod tests {
         set_acl(&index, "(A;;FR;;;BU)");
         assert_eq!(error(), Some(io::ErrorKind::PermissionDenied));
         set_acl(&index, "");
+
+        let name = format!("job-{}", blake3::hash(b"push"));
+        drop(create_private_file(held.index_directory(), &name, &account).unwrap());
+        let mut job = held.lock_job(&account, b"push").unwrap().unwrap();
+        for changed in [&index.join(name), &index] {
+            set_acl(changed, "(A;;FR;;;BU)");
+            assert!(matches!(job.io(), Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+            assert_eq!(
+                job.sync_all().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            set_acl(changed, "");
+            job.io().unwrap().write_all(b"ok").unwrap();
+            job.sync_all().unwrap();
+        }
+        drop(job);
         drop(held);
         open_with(&index, DELETE).unwrap();
     }
