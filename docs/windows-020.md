@@ -9,16 +9,19 @@ is a separate proposal. Every 0.2.0 publication here requires full readback.
 Linux and Windows share the inspect client. It sends a bounded request and
 checks the reply against the nonce and direction. The platform summary
 covers running both ends of `--dry-run` after CLI setup.
-On Windows, `xfer push --dry-run` and `xfer pull --dry-run` can use an
-existing pair. The Windows CLI cannot import it yet. A missing pair or
-index returns 8 before SSH starts. Neither command creates a transfer record.
+On Windows, `xfer setup --import HOST` fetches the remote IDs over system
+OpenSSH. It asks before saving a new pair, accepts a matching pair without
+a prompt and refuses to replace a different pair.
+Both `xfer push --dry-run` and `xfer pull --dry-run` use the imported pair.
+A missing pair or index returns 8 before SSH starts. Neither command creates
+a transfer record.
 
 ## Split at owned handles
 
 On Windows, `xfer agent --stdio` accepts import and inspect over pipes.
 It replies to valid base copy requests with status 8. It returns the base
 hello and exits with code 8 for incompatible versions or features.
-The copy CLI, full `--dry-run` operation and push binding acceptance remain Linux-only.
+The copy CLI and push binding acceptance remain Linux-only.
 Linux and Windows share progress negotiation and record decoding.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
