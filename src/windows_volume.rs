@@ -609,6 +609,16 @@ mod native {
             Self::inspect_directory(self.agent_directory(), account).map(|(config, _root)| config)
         }
 
+        /// Return the verified root for serving a pull, or `PermissionDenied`
+        /// unless the policy allows reads. Keep the chain open while serving.
+        pub fn open_pull_root(&self, account: &Account) -> io::Result<File> {
+            let (config, root) = Self::inspect_directory(self.agent_directory(), account)?;
+            if !matches!(config.access, Access::Read | Access::ReadCreate) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(root)
+        }
+
         /// Answer a dry run beneath the configured root without creating,
         /// locking or reserving anything. Refuse other principals and
         /// directions the policy denies before looking up `name`.
