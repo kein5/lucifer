@@ -3113,7 +3113,8 @@ pub(super) mod tests {
     #[test]
     fn open_pull_locks_equivalent_destinations_and_routes_started_jobs_to_query() {
         use super::super::{
-            OpenPullError, ProfilePath, PullDestinationChain, ResumePullError, StartedPull,
+            OpenPullError, ProfilePath, PullDestinationChain, RecoverPullError, RecoveredPull,
+            ResumePullError, StartedPull,
         };
         use crate::{
             chunk,
@@ -3205,6 +3206,12 @@ pub(super) mod tests {
             started.resume_started_pull(&relative, "host", principals, "out/file", hash),
             Err(ResumePullError::NotStaging(StartedPull::NoJournal))
         ));
+        assert!(matches!(
+            started.recover_started_pull(&relative, "host", principals, "out/file", hash),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::NoJournal
+            )))
+        ));
         let final_path = path.join("destination/file");
         fs::write(&final_path, b"abc").unwrap();
         assert_eq!(
@@ -3213,6 +3220,12 @@ pub(super) mod tests {
                 .unwrap(),
             StartedPull::Publication(Action::Unknown)
         );
+        assert!(matches!(
+            started.recover_started_pull(&absolute, "host", principals, "out/file", hash),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Unknown)
+            )))
+        ));
         fs::remove_file(&final_path).unwrap();
         let held = destination.lock(&account).unwrap();
         drop(held.create_receiver(&binding, &encoded, 42).unwrap());
@@ -3351,9 +3364,10 @@ pub(super) mod tests {
         assert!(output.is_empty());
         assert_eq!(fs::read(&journal).unwrap(), staged);
 
-        let resume = job
-            .resume_started_pull(&absolute, "host", principals, "out/file", hash)
-            .unwrap();
+        let recover = || job.recover_started_pull(&absolute, "host", principals, "out/file", hash);
+        let RecoveredPull::Resume(resume) = recover().unwrap() else {
+            panic!("staging job should resume");
+        };
         let attempt = resume.attempt();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let mut sent = Vec::new();
@@ -3403,6 +3417,24 @@ pub(super) mod tests {
                 .unwrap(),
             Action::FinishSync
         );
+        fs::rename(&final_path, &stage).unwrap();
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::ReverifyStage)
+            )))
+        ));
+        let held = destination.lock(&account).unwrap();
+        drop(create_private_file(held.parent(), "file", &account).unwrap());
+        drop(held);
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Conflict)
+            )))
+        ));
+        fs::remove_file(&final_path).unwrap();
+        fs::rename(&stage, &final_path).unwrap();
         let finish = |who| job.finish_started_pull(&relative, "host", who, "out/file", hash);
         let held = destination.lock(&account).unwrap();
         assert!(
@@ -3418,6 +3450,11 @@ pub(super) mod tests {
         ));
         assert_eq!(fs::read(&journal).unwrap(), &receipt[..intent]);
         for _ in 0..2 {
+            let RecoveredPull::Completed { job, digest: saved } = recover().unwrap() else {
+                panic!("published job should complete");
+            };
+            assert_eq!((job, saved), (id, digest));
+            assert_eq!(fs::read(&journal).unwrap(), receipt);
             assert_eq!(finish(principals).unwrap(), Action::Completed);
             assert_eq!(fs::read(&journal).unwrap(), receipt);
         }
@@ -3438,6 +3475,12 @@ pub(super) mod tests {
             classify().unwrap(),
             StartedPull::Publication(Action::Unknown)
         );
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Unknown)
+            )))
+        ));
         assert_eq!(fs::read(&journal).unwrap(), receipt);
     }
 
@@ -3968,6 +4011,11 @@ pub(super) mod tests {
                 .unwrap(),
             Action::Completed
         );
+        assert!(matches!(
+            job.recover_started_pull(&lost, "host", principals, "out/file", None),
+            Ok(super::super::RecoveredPull::Completed { job, digest: saved })
+                if job == attempt.job && saved == digest
+        ));
         assert_eq!(fs::read(path.join("destination/lost")).unwrap(), b"abc");
     }
 
