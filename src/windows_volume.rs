@@ -13,8 +13,8 @@ pub use native::{
     AgentConfiguration, AgentDirectoryError, ChildKind, IndexChain, InspectError, LockedJob,
     LockedReceiverParent, OpenPullError, OpenPushError, ParentLock, PendingJob, PlanPushError,
     PrepareInspectError, PreparedPush, ProfileChain, ProfileError, ProfileLocation,
-    TransferPushError, VolumeRoot, inspect_local_destination, inspect_over_ssh, open_child,
-    open_private_child,
+    PullDestinationChain, TransferPushError, VolumeRoot, inspect_local_destination,
+    inspect_over_ssh, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -244,14 +244,63 @@ mod native {
         let Some(directory) = parts.next_back() else {
             return child::require_absent(anchor, leaf);
         };
+        let ancestors = open_ancestors(anchor, parts)?;
+        let held = ancestors.last().map_or(anchor, AsHandle::as_handle);
+        let parent = open_private_child(held, directory, ChildKind::Directory, account)?;
+        child::require_absent(parent.as_handle(), leaf)
+    }
+
+    fn open_ancestors<'n>(
+        anchor: BorrowedHandle<'_>,
+        parts: impl Iterator<Item = &'n str>,
+    ) -> io::Result<Vec<File>> {
         let mut ancestors = Vec::<File>::new();
         for part in parts {
             let parent = ancestors.last().map_or(anchor, AsHandle::as_handle);
             ancestors.push(open_child(parent, part, ChildKind::Directory)?);
         }
-        let held = ancestors.last().map_or(anchor, AsHandle::as_handle);
-        let parent = open_private_child(held, directory, ChildKind::Directory, account)?;
-        child::require_absent(parent.as_handle(), leaf)
+        Ok(ancestors)
+    }
+
+    /// The volume root and directories held above a local pull destination's parent.
+    pub struct PullDestinationChain {
+        root: VolumeRoot,
+        ancestors: Vec<File>,
+        parent: String,
+        leaf: String,
+    }
+
+    impl PullDestinationChain {
+        /// Hold every directory above the destination's parent. A file
+        /// directly under the volume root is `InvalidInput`.
+        pub fn open(destination: &job_format::WindowsPullDestination) -> io::Result<Self> {
+            let (drive, name) = crate::windows_path::resolve_local(destination.path())?
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let mut parts = name.split('/');
+            let leaf = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
+            let parent = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
+            let root = VolumeRoot::open(drive)?;
+            let ancestors = open_ancestors(root.as_handle(), parts)?;
+            Ok(Self {
+                root,
+                ancestors,
+                parent: parent.to_owned(),
+                leaf: leaf.to_owned(),
+            })
+        }
+
+        pub fn leaf(&self) -> &str {
+            &self.leaf
+        }
+
+        /// Lock the destination parent without waiting. Contention is `WouldBlock`.
+        pub fn lock<'a>(&'a self, account: &'a Account) -> io::Result<LockedReceiverParent<'a>> {
+            let anchor = self
+                .ancestors
+                .last()
+                .map_or(self.root.as_handle(), AsHandle::as_handle);
+            LockedReceiverParent::open(anchor, &self.parent, account)
+        }
     }
 
     /// An existing private destination parent and its locked metadata directory.

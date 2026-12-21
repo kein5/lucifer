@@ -3140,6 +3140,52 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pull_destination_chain_locks_the_nested_parent_until_drop() -> io::Result<()> {
+        use crate::{
+            job_format::WindowsPullDestination,
+            windows_volume::{LockedReceiverParent, PullDestinationChain},
+        };
+
+        fn blocked<T>(result: io::Result<T>) -> bool {
+            matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        }
+
+        let account = Account::current()?;
+        let (scratch, anchor) =
+            receiver_fixture("pull-chain", "LUCIFER_TEST_PULL_CHAIN", &account)?;
+        let canonical = scratch.as_ref().unwrap().0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let resolve =
+            |local: &Path| WindowsPullDestination::resolve(local.as_os_str(), r"Z:\".as_ref());
+        let root_level = resolve(&path.ancestors().last().unwrap().join("result"))?;
+        assert!(matches!(
+            PullDestinationChain::open(&root_level),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let chain =
+            PullDestinationChain::open(&resolve(&path.join("destination").join("result"))?)?;
+        assert_eq!(chain.leaf(), "result");
+        let held = chain.lock(&account)?;
+        let parent = *held.parent_id();
+        assert!(blocked(chain.lock(&account)));
+        assert!(blocked(LockedReceiverParent::open(
+            anchor.as_handle(),
+            "destination",
+            &account
+        )));
+        drop(held);
+
+        let direct = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        assert_eq!(direct.parent_id(), &parent);
+        assert!(blocked(chain.lock(&account)));
+        drop(direct);
+        assert_eq!(chain.lock(&account)?.parent_id(), &parent);
+        assert!(!path.join("destination").join("result").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_push_keeps_the_lock_and_reopens_for_query() {
         use super::super::{PlanPushError, ProfilePath, TransferPushError};
         use crate::sender::{Error::Transport, SourceError::Send, windows::StdioError};
