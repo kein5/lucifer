@@ -188,6 +188,7 @@ mod tests {
     };
 
     const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x15";
+    const PULL_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x13";
     const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x35";
     const PUSH_SIZE: u64 = 0x01_0203_0405;
 
@@ -235,11 +236,13 @@ mod tests {
                 assert_eq!(stdin.read(&mut [0])?, 0);
                 process::exit(i32::from(inspect == "fail"));
             }
+        } else if mode.starts_with("pull-") {
+            assert_eq!(&request, PULL_HELLO);
         } else {
             assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
         }
         if !mode.ends_with("stall") {
-            stdout.write_all(HELLO)?;
+            stdout.write_all(if mode == "pull-ok" { PULL_HELLO } else { HELLO })?;
         }
         if mode.ends_with("mixed") || mode.ends_with("stall") {
             stdout.flush()?;
@@ -391,8 +394,8 @@ mod tests {
         }
     }
 
-    fn run(mode: &str) -> io::Result<(u8, io::Result<()>)> {
-        run_with(mode, Transfer::Push, |input, output| {
+    fn run(mode: &str, transfer: Transfer) -> io::Result<(u8, io::Result<()>)> {
+        run_with(mode, transfer, |input, output| {
             output.write_all(b"q")?;
             let mut byte = [0];
             input.read_exact(&mut byte)?;
@@ -402,14 +405,16 @@ mod tests {
 
     #[test]
     fn transfer_requires_stdin_eof_and_successful_exit() -> io::Result<()> {
-        let (value, shutdown) = run("ok")?;
-        assert_eq!(value, b'a');
-        shutdown?;
+        for (mode, transfer) in [("ok", Transfer::Push), ("pull-ok", Transfer::Pull)] {
+            let (value, shutdown) = run(mode, transfer)?;
+            assert_eq!(value, b'a');
+            shutdown?;
+        }
         for (mode, kind) in [
             ("fail", io::ErrorKind::Other),
             ("extra", io::ErrorKind::InvalidData),
         ] {
-            let (value, shutdown) = run(mode)?;
+            let (value, shutdown) = run(mode, Transfer::Push)?;
             assert_eq!(value, b'a');
             assert_eq!(shutdown.unwrap_err().kind(), kind);
         }
@@ -418,20 +423,23 @@ mod tests {
 
     #[test]
     fn rejected_or_stalled_greeting_never_runs_operation() {
-        let mut ran = false;
-        let mixed = run_with("mixed", Transfer::HashPush, |_, _| {
-            ran = true;
-            Ok(())
-        });
-        let stall = run_with("stall", Transfer::Push, |_, _| {
-            ran = true;
-            Ok(())
-        });
-        assert!(!ran, "operation ran before an agreed greeting");
-        assert_eq!(mixed.unwrap_err().kind(), io::ErrorKind::Unsupported);
-        let error = stall.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+        fn unexpected(_: &mut dyn Read, _: &mut dyn Write) -> io::Result<()> {
+            panic!("operation ran before an agreed greeting")
+        }
+
+        for (mode, transfer) in [
+            ("mixed", Transfer::HashPush),
+            ("pull-mixed", Transfer::Pull),
+        ] {
+            let error = run_with(mode, transfer, unexpected).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(crate::control::is_unsupported_hello(&error));
+        }
+        for (mode, transfer) in [("stall", Transfer::Push), ("pull-stall", Transfer::Pull)] {
+            let error = run_with(mode, transfer, unexpected).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+        }
     }
 }
 

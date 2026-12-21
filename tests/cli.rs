@@ -587,16 +587,27 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert!(!hello.exists());
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn import_requires_a_host_alias_and_shows_the_syntax() {
+    for alias in ["-bad", "a:b"] {
+        check(&["setup", "--import", alias], 2);
+    }
+    let output = xfer().args(["setup", "--import"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--import HOST")
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn import_requires_explicit_consent_and_never_displays_ids() {
     use std::{fs, io::Write, process::Stdio};
-    for args in [
-        ["setup", "--access", ""],
-        ["setup", "--import", "-bad"],
-        ["setup", "--import", "a:b"],
-        ["setup", "--access", "all"],
-    ] {
+    for args in [["setup", "--access", ""], ["setup", "--access", "all"]] {
         check(&args, 2);
     }
     let home = Home::new();
