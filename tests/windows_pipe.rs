@@ -3,10 +3,11 @@
 use lucifer_xfer::{
     windows_account::Account,
     windows_acl::require_private_acl,
-    windows_pipe::{child_stdin, child_stdout},
+    windows_pipe::{Child, child_stdin, child_stdout},
 };
 use std::{
-    io::{ErrorKind, Read, Write},
+    env,
+    io::{self, ErrorKind, Read, Write},
     os::windows::io::{AsHandle, AsRawHandle, RawHandle},
     sync::mpsc,
     thread,
@@ -14,6 +15,7 @@ use std::{
 };
 
 const WATCHDOG: Duration = Duration::from_secs(5);
+const HELPER_DONE: i32 = 42;
 
 #[test]
 fn child_handles_are_private_and_start_non_inheritable() {
@@ -125,4 +127,110 @@ fn expired_deadlines_leave_ready_pipes_untouched() {
         1
     );
     assert_eq!(byte, *b"x");
+}
+
+fn spawn_helper(name: &str) -> Child {
+    let program = env::current_exe().unwrap();
+    let account = Account::current().unwrap();
+    Child::spawn(
+        &account,
+        &program,
+        &["--ignored", "--exact", name, "--skip", "xfer agent --stdio"],
+    )
+    .unwrap()
+}
+
+fn spawned_as(name: &str) -> bool {
+    env::args()
+        .skip(1)
+        .eq(["--ignored", "--exact", name, "--skip", "xfer agent --stdio"])
+}
+
+#[test]
+#[ignore = "child process for spawned_child_echoes_every_byte"]
+fn echo_helper() {
+    if spawned_as("echo_helper") {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes).unwrap();
+        let mut stdout = io::stdout();
+        stdout.write_all(b"\0").unwrap();
+        stdout.flush().unwrap();
+        io::stderr().write_all(b"diagnostic").unwrap();
+        stdout.write_all(&bytes).unwrap();
+        stdout.flush().unwrap();
+        std::process::exit(HELPER_DONE);
+    }
+}
+
+#[test]
+#[ignore = "child process for wait_terminates_a_child_that_outlives_the_deadline"]
+fn stalled_helper() {
+    if spawned_as("stalled_helper") {
+        thread::sleep(WATCHDOG * 4);
+    }
+}
+
+#[test]
+fn spawned_child_echoes_every_byte() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    let (mut probe, spare) = child_stdout(&Account::current().unwrap()).unwrap();
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    // SAFETY: The spare file owns this handle until after spawn.
+    assert_ne!(
+        unsafe {
+            SetHandleInformation(
+                spare.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        },
+        0
+    );
+    let mut child = spawn_helper("echo_helper");
+    drop(spare);
+    let deadline = Instant::now() + WATCHDOG;
+    assert_eq!(probe.read(&mut [0], deadline).unwrap(), 0);
+    let bytes: Vec<u8> = (0..=255).chain(*b"\r\n\x1a\n\r").collect();
+    let stdin = child.stdin.as_mut().unwrap();
+    assert_eq!(stdin.write(&bytes, deadline).unwrap(), bytes.len());
+    child.stdin = None;
+    let mut received = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match child.stdout.read(&mut buffer, deadline).unwrap() {
+            0 => break,
+            n => received.extend_from_slice(&buffer[..n]),
+        }
+    }
+    let start = received.iter().position(|&byte| byte == 0).unwrap();
+    assert_eq!(&received[start + 1..], bytes);
+    assert_eq!(child.wait(deadline).unwrap(), HELPER_DONE as u32);
+}
+
+#[test]
+fn wait_terminates_a_child_that_outlives_the_deadline() {
+    const WAIT_OBJECT_0: u32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
+    }
+
+    let child = spawn_helper("stalled_helper");
+    let process = child.as_handle().try_clone_to_owned().unwrap();
+    let (send, recv) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        send.send(child.wait(deadline)).unwrap();
+    });
+    let result = recv.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    // SAFETY: The duplicate process handle is owned and live.
+    assert_eq!(
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
+        WAIT_OBJECT_0
+    );
+    worker.join().unwrap();
 }
