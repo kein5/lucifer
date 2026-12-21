@@ -427,7 +427,11 @@ impl PublicationStore for ResumedStore<'_> {
 
     fn sync_publication(&mut self) -> io::Result<()> {
         self.check_published()?;
-        self.stage.file().sync_all()
+        #[cfg(test)]
+        let sync = SYNC_PUBLICATION.get().copied().unwrap_or(File::sync_all);
+        #[cfg(not(test))]
+        let sync = File::sync_all;
+        sync(self.stage.file())
     }
 
     fn sync_receipt(&mut self) -> io::Result<()> {
@@ -438,3 +442,7 @@ impl PublicationStore for ResumedStore<'_> {
         self.check_published()
     }
 }
+
+#[cfg(test)]
+pub(super) static SYNC_PUBLICATION: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
+    std::sync::OnceLock::new();
