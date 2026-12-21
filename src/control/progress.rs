@@ -5,7 +5,6 @@
 use super::*;
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
-#[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
 const PULL_RECORDS: &[u8; 6] = b"XFER\x01\x13";
@@ -36,7 +35,6 @@ impl Transfer {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub(super) fn offered(hello: &[u8]) -> Option<Self> {
         [Self::Pull, Self::Push, Self::HashPush]
             .into_iter()
@@ -50,7 +48,6 @@ pub fn start(input: &mut impl Read, output: &mut impl Write, transfer: Transfer)
     check_hello(&read_frame(input)?, feature)
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn accept<W: Write>(
     input: &mut impl Read,
     mut output: W,
@@ -64,9 +61,7 @@ fn accept<W: Write>(
     Ok((records, inner))
 }
 
-#[cfg(any(target_os = "linux", test))]
 struct Records<W>(W);
-#[cfg(any(target_os = "linux", test))]
 impl<W: Write> Write for Records<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = data.len().min(LIMIT);
@@ -81,14 +76,12 @@ impl<W: Write> Write for Records<W> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 struct Meter {
     attempt: Attempt,
     total: u64,
     last: Option<Instant>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl Meter {
     fn worked(
         &mut self,
@@ -149,7 +142,13 @@ pub fn serve_cli() -> Result<(), AgentError> {
     result
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
+pub fn serve_cli() -> Result<(), AgentError> {
+    let (input, output) = crate::windows_pipe::agent_stdio()?;
+    windows::serve_from(input, output, windows::open_profile)
+}
+
+#[cfg(windows)]
 pub(super) fn serve_pull(
     mut input: impl Read,
     output: impl Write,
