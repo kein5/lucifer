@@ -41,6 +41,12 @@ jobs:
         env:
           XFER_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test --locked --test windows_dry_run -- --ignored --exact configured_agent_inspects_without_transfer_records --nocapture
+      - name: Retry a completed pull with the imported Windows setup
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          XFER_TEST_RUNNER: ${{ runner.environment }}
+        run: cargo test --locked --bin xfer -- --ignored --exact pull_retry_reports_the_published_job --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest
