@@ -1470,6 +1470,27 @@ fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
 }
 
 #[cfg(all(windows, test))]
+fn write_new_pull(
+    output: &mut impl Write,
+    pull: Result<lucifer_xfer::windows_volume::NewPull<'_, '_>, NewPullError>,
+) -> ExitCode {
+    let (_index, result) = match pull {
+        Ok(pull) => {
+            let job = pull.attempt().job;
+            let _ = writeln!(output, "xfer: job {job:032x}");
+            let (index, result) = pull.transfer_over_ssh();
+            (Some(index), write_new_pull_completion(output, job, result))
+        }
+        Err(error) => (None, Err(error)),
+    };
+    result.unwrap_or_else(|error| {
+        let (code, message) = new_pull_diagnostic(&error);
+        let _ = writeln!(output, "xfer: {message}");
+        ExitCode::from(code)
+    })
+}
+
+#[cfg(all(windows, test))]
 fn write_new_pull_completion(
     output: &mut impl Write,
     job: u128,
@@ -1612,6 +1633,18 @@ fn pull_completion_reports_confirmed_publication_and_returns_other_errors() {
         let returned = pull_completion(Err(result)).expect_err("not completed");
         assert_eq!(format!("{returned:?}"), expected);
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_reports_index_failure_before_any_job_line() {
+    let mut output = Vec::new();
+    let error = NewPullError::Index(std::io::ErrorKind::AlreadyExists.into());
+    assert_eq!(write_new_pull(&mut output, Err(error)), ExitCode::from(6));
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "xfer: pull conflicts with saved plan\n"
+    );
 }
 
 #[cfg(all(windows, test))]
