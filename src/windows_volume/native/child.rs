@@ -462,7 +462,7 @@ enum Operation<'a> {
     ProfileDirectory,
     Existing(ChildKind, Option<&'a Account>),
     OpenJob(&'a Account),
-    OpenJournal(&'a Account),
+    OpenForSync(&'a Account),
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
     OpenStage(&'a Account),
@@ -478,7 +478,7 @@ pub(super) fn open_journal(
     name: &str,
     account: &Account,
 ) -> io::Result<File> {
-    open(parent, name, Operation::OpenJournal(account))
+    open(parent, name, Operation::OpenForSync(account))
 }
 
 pub(super) fn open_job(
@@ -521,6 +521,14 @@ pub(super) fn inspect_stage(
     account: &Account,
 ) -> io::Result<Option<File>> {
     try_open(parent, name, Operation::InspectStage(account))
+}
+
+pub(super) fn open_final_for_sync(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<Option<File>> {
+    try_open(parent, name, Operation::OpenForSync(account))
 }
 
 pub(super) fn inspect_final(
@@ -569,7 +577,7 @@ fn try_open(
         Operation::OpenJob(account) | Operation::OpenStage(account) => {
             (ChildKind::File, Some(account), None, None)
         }
-        Operation::InspectStage(account) | Operation::OpenJournal(account) => {
+        Operation::InspectStage(account) | Operation::OpenForSync(account) => {
             (ChildKind::Source, Some(account), None, None)
         }
         Operation::Existing(kind, account) => (kind, account, None, None),
@@ -593,7 +601,7 @@ fn try_open(
     let (disposition, expected, write_access) = match descriptor {
         Some(_) if kind == ChildKind::Directory => (FILE_CREATE, FILE_CREATED, 0),
         Some(_) => (FILE_CREATE, FILE_CREATED, FILE_WRITE_DATA),
-        None if stage || matches!(operation, Operation::OpenJob(_) | Operation::OpenJournal(_)) => {
+        None if stage || matches!(operation, Operation::OpenJob(_) | Operation::OpenForSync(_)) => {
             (FILE_OPEN, FILE_OPENED, FILE_WRITE_DATA)
         }
         None => (FILE_OPEN, FILE_OPENED, 0),

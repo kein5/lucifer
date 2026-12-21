@@ -82,7 +82,7 @@ mod native {
             checkpoint::{
                 batch::Attempt,
                 publication::{
-                    journal_io,
+                    self, journal_io,
                     stage_record::{self, ReceiverHeader},
                 },
             },
@@ -226,6 +226,27 @@ mod native {
     enum PublicationCheck {
         Recovery,
         Query,
+        FinishPull,
+    }
+
+    fn append_receipt(mut journal: &File, prefix: &[u8], torn: bool) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        let checksum = blake3::Hasher::new()
+            .update(prefix)
+            .update(b"LCR1")
+            .finalize();
+        let receipt = [b"LCR1".as_slice(), checksum.as_bytes()].concat();
+        let end = prefix.len() as u64;
+        if end + receipt.len() as u64 > journal_io::max_journal_bytes() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        if torn {
+            journal.set_len(end)?;
+            journal.sync_all()?;
+        }
+        journal.seek(SeekFrom::Start(end))?;
+        journal.write_all(&receipt)
     }
 
     impl<'a> LockedReceiverParent<'a> {
@@ -341,6 +362,7 @@ mod native {
                 request,
                 PublicationCheck::Recovery,
             )
+            .map(|(action, _)| action)
         }
 
         /// Read the bound job under this lock. Expired and future journals and
@@ -359,6 +381,65 @@ mod native {
                 request,
                 PublicationCheck::Query,
             )
+            .map(|(action, _)| action)
+        }
+
+        /// Verify a published pull and sync its receipt before returning Completed.
+        /// PublishedUncertain means the final file verified but sync or revalidation failed.
+        pub fn finish_pull(&self, request: &Binding<'_>) -> Result<Action, publication::Error> {
+            use publication::Error::{PublishedUncertain, Unknown, Verification};
+
+            if request.direction != Direction::Pull {
+                return Err(Unknown(io::ErrorKind::InvalidInput.into()));
+            }
+            self.recheck().map_err(Unknown)?;
+            let name = format!("job-{:032x}", request.job);
+            let journal =
+                child::open_journal(self.metadata(), &name, self.account).map_err(Unknown)?;
+            let bytes = journal_io::read_journal(&journal).map_err(Unknown)?;
+            if !journal_io::current_journal(&journal).map_err(Unknown)? {
+                return Ok(Action::Unknown);
+            }
+            let (header, replay) = self.replay(&bytes, request).map_err(Unknown)?;
+            let (action, file) = self
+                .inspect_publication(
+                    &header,
+                    replay.publication,
+                    request,
+                    PublicationCheck::FinishPull,
+                )
+                .map_err(Verification)?;
+            let Some(file) = file else { return Ok(action) };
+            let recheck = || {
+                recheck_final(self.metadata(), &name, &journal, self.account)?;
+                if !self.check_published(&header, &file)? {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                Ok(())
+            };
+            recheck().map_err(PublishedUncertain)?;
+            if action == Action::FinishSync {
+                file.sync_all().map_err(PublishedUncertain)?;
+                recheck().map_err(PublishedUncertain)?;
+                append_receipt(
+                    &journal,
+                    &bytes[..replay.valid_end],
+                    replay.valid_end < bytes.len(),
+                )
+                .map_err(PublishedUncertain)?;
+            }
+            journal.sync_all().map_err(PublishedUncertain)?;
+            recheck().map_err(PublishedUncertain)?;
+            Ok(Action::Completed)
+        }
+
+        fn check_published(&self, header: &ReceiverHeader<'_>, file: &File) -> io::Result<bool> {
+            self.recheck()?;
+            if child::inspect_stage(self.parent(), header.name, self.account)?.is_some() {
+                return Ok(false);
+            }
+            recheck_final(self.parent(), header.binding.final_name, file, self.account)?;
+            Ok(true)
         }
 
         fn inspect_publication(
@@ -367,16 +448,16 @@ mod native {
             publication: receiver::Publication,
             request: &Binding<'_>,
             check: PublicationCheck,
-        ) -> Result<Action, readback::Error> {
+        ) -> Result<(Action, Option<File>), readback::Error> {
             use readback::Error::Io;
             let digest = *header.manifest.file_digest();
             let record = match publication {
-                receiver::Publication::Staging => return Ok(Action::Unknown),
+                receiver::Publication::Staging => return Ok((Action::Unknown, None)),
                 receiver::Publication::Intent
                     if matches!(check, PublicationCheck::Query)
                         && request.direction == Direction::Push =>
                 {
-                    return Ok(Action::Unknown);
+                    return Ok((Action::Unknown, None));
                 }
                 receiver::Publication::Intent => {
                     Record::Intent(header.identity, digest, &header.binding)
@@ -385,14 +466,19 @@ mod native {
                     Record::Receipt(header.identity, digest, &header.binding)
                 }
             };
+            let open_final = match check {
+                PublicationCheck::FinishPull if publication == receiver::Publication::Intent => {
+                    child::open_final_for_sync
+                }
+                _ => child::inspect_final,
+            };
             let mut destination =
-                child::inspect_final(self.parent(), request.final_name, self.account)
-                    .map_err(Io)?;
-            if matches!(check, PublicationCheck::Query)
+                open_final(self.parent(), request.final_name, self.account).map_err(Io)?;
+            if !matches!(check, PublicationCheck::Recovery)
                 && publication == receiver::Publication::Intent
                 && destination.is_none()
             {
-                return Ok(Action::Unknown);
+                return Ok((Action::Unknown, None));
             }
             let stage =
                 child::inspect_stage(self.parent(), header.name, self.account).map_err(Io)?;
@@ -407,25 +493,16 @@ mod native {
                 .transpose()
                 .map_err(Io)?;
             let action = reconcile(record, stage_id, published, &header.manifest, request)?;
-            if matches!(action, Action::Completed | Action::FinishSync) {
-                self.recheck_parent().map_err(Io)?;
-                child::recheck_metadata_directory(self.parent(), &self.metadata, self.account)
-                    .map_err(Io)?;
-                self.lock
-                    .recheck(self.metadata(), self.account)
-                    .map_err(Io)?;
-                if child::inspect_stage(self.parent(), header.name, self.account)
-                    .map_err(Io)?
-                    .is_some()
-                {
-                    return Ok(Action::Conflict);
-                }
-                let file = destination
-                    .as_ref()
-                    .ok_or_else(|| Io(io::ErrorKind::InvalidData.into()))?;
-                recheck_final(self.parent(), request.final_name, file, self.account).map_err(Io)?;
+            if !matches!(action, Action::Completed | Action::FinishSync) {
+                return Ok((action, None));
             }
-            Ok(action)
+            let file = destination.ok_or_else(|| Io(io::ErrorKind::InvalidData.into()))?;
+            if !matches!(check, PublicationCheck::FinishPull)
+                && !self.check_published(header, &file).map_err(Io)?
+            {
+                return Ok((Action::Conflict, None));
+            }
+            Ok((action, Some(file)))
         }
     }
 
