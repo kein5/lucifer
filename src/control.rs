@@ -466,6 +466,16 @@ mod pull_tests {
     }
 
     #[test]
+    fn invalid_root_refusal_explains_permissions_for_both_hosts() {
+        let error = pull_from(PULL_HELLO, &reply(ATTEMPT, 11)).unwrap_err();
+        let message = refusal(&error).unwrap();
+        assert!(message.contains("SSH user"));
+        assert!(message.contains("Linux") && message.contains("mode 0700"));
+        assert!(message.contains("Windows") && message.contains("protected DACL"));
+        assert!(message.contains("non-inheriting") && message.contains("full control"));
+    }
+
+    #[test]
     fn invalid_remote_names_fail_before_the_first_byte() {
         for name in ["../file", &"x".repeat(MAX_NAME + 1)] {
             let mut sent = Vec::new();
@@ -610,16 +620,6 @@ mod tests {
         };
         write_frame(&mut input, &request.encode()).unwrap();
         input
-    }
-
-    #[test]
-    fn invalid_root_refusal_explains_permissions_for_both_hosts() {
-        let error = pull_from(PULL_HELLO, &reply(ATTEMPT, 11)).unwrap_err();
-        let message = refusal(&error).unwrap();
-        assert!(message.contains("SSH user"));
-        assert!(message.contains("Linux") && message.contains("mode 0700"));
-        assert!(message.contains("Windows") && message.contains("protected DACL"));
-        assert!(message.contains("non-inheriting") && message.contains("full control"));
     }
 
     #[test]
