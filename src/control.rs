@@ -151,6 +151,39 @@ pub(crate) fn import_response(
     Ok((access, PushPrincipals::decode(raw)?))
 }
 
+fn answer_import(
+    output: &mut impl Write,
+    configuration: impl FnOnce() -> io::Result<(crate::account_format::Access, PushPrincipals)>,
+) -> io::Result<()> {
+    use crate::account_format::Access;
+    write_frame(output, IMPORT)?;
+    let (access, ids) = configuration()?;
+    let mut frame = vec![match access {
+        Access::Read => 1,
+        Access::Create => 2,
+        Access::ReadCreate => 3,
+    }];
+    frame.extend(ids.initiator);
+    frame.extend(ids.agent);
+    write_frame(output, &frame)
+}
+
+/// Serve setup import for a Windows account. Any hello other than exact import
+/// fails before a reply.
+#[cfg(windows)]
+pub fn serve_import(
+    mut input: impl Read,
+    mut output: impl Write,
+    profile: &crate::windows_volume::ProfileChain,
+    account: &crate::windows_account::Account,
+) -> io::Result<()> {
+    check_hello(&read_frame(&mut input)?, IMPORT)?;
+    answer_import(&mut output, || {
+        let config = profile.inspect(account)?;
+        Ok((config.access, config.ids))
+    })
+}
+
 const NO_ACCOUNT: u8 = 10;
 const INVALID_ROOT: u8 = 11;
 const NO_PARENT: u8 = 12;
@@ -356,6 +389,24 @@ mod import_tests {
         let (access, ids) = response(&[&[3][..], &ids].concat()).unwrap();
         assert_eq!(access, Access::ReadCreate);
         assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+    }
+
+    #[test]
+    fn import_answer_sends_only_the_hello_when_configuration_fails() {
+        let mut output = Vec::new();
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        answer_import(&mut output, || Ok((Access::Create, ids))).unwrap();
+        let mut expected = b"\0\0\0\x06XFER\x01\x09\0\0\0\x21\x02".to_vec();
+        expected.extend([[1; 16], [2; 16]].concat());
+        assert_eq!(output, expected);
+
+        output.clear();
+        let error = answer_import(&mut output, || Err(ErrorKind::NotFound.into())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(output, b"\0\0\0\x06XFER\x01\x09");
     }
 }
 
