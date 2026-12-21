@@ -1110,6 +1110,68 @@ mod tests {
         Ok((scratch, anchor))
     }
 
+    const RECEIVER_READY: &str = "lucifer-receiver-ready";
+
+    fn wait_for_kill() -> ! {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "\n{RECEIVER_READY}").unwrap();
+        stdout.flush().unwrap();
+        drop(stdout);
+        let _ = io::stdin().read(&mut [0]);
+        std::process::exit(73);
+    }
+
+    fn kill_locked_receiver(
+        test: &str,
+        variable: &str,
+        anchor: &File,
+        account: &Account,
+    ) -> io::Result<()> {
+        use crate::windows_volume::LockedReceiverParent;
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Child, Stdio},
+        };
+
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = Reap(
+            Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg(format!("windows_volume::native::child::tests::{test}"))
+                .arg("--nocapture")
+                .env(variable, std::process::id().to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        let stdout = child.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            match lines.next().transpose()? {
+                Some(line) if line == RECEIVER_READY => break,
+                Some(_) => {}
+                None => return Err(io::ErrorKind::UnexpectedEof.into()),
+            }
+        }
+        assert!(child.0.try_wait()?.is_none());
+        assert!(matches!(
+            LockedReceiverParent::open(anchor.as_handle(), "destination", account),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        child.0.kill()?;
+        let status = child.0.wait()?;
+        assert!(!status.success());
+        assert_ne!(status.code(), Some(73));
+        Ok(())
+    }
+
     #[test]
     fn repaired_chunk_survives_exit_after_ack_and_publishes_after_restart() -> io::Result<()> {
         restart_repaired_chunk(RepairExit::Ack)
@@ -1120,8 +1182,14 @@ mod tests {
         restart_repaired_chunk(RepairExit::FailedIntentSync)
     }
 
+    #[test]
+    fn repaired_push_recovers_after_kill_between_intent_sync_and_rename() -> io::Result<()> {
+        restart_repaired_chunk(RepairExit::KillAfterIntentSync)
+    }
+
     #[derive(Clone, Copy)]
     enum RepairExit {
+        KillAfterIntentSync,
         Ack = 75,
         FailedIntentSync = 77,
     }
@@ -1147,6 +1215,11 @@ mod tests {
                 "repaired_chunk_survives_exit_after_ack_and_publishes_after_restart",
                 4,
             ),
+            RepairExit::KillAfterIntentSync => (
+                "repair-kill-intent",
+                "repaired_push_recovers_after_kill_between_intent_sync_and_rename",
+                3,
+            ),
             RepairExit::FailedIntentSync => (
                 "repair-intent",
                 "failed_new_intent_sync_leaves_the_repaired_stage_for_retry",
@@ -1155,7 +1228,9 @@ mod tests {
         };
         let account = Account::current()?;
         let (scratch, anchor) = receiver_fixture(label, CHILD, &account)?;
-        if scratch.is_some() {
+        if scratch.is_some() && matches!(stop, RepairExit::KillAfterIntentSync) {
+            kill_locked_receiver(test, CHILD, &anchor, &account)?;
+        } else if scratch.is_some() {
             let status = Command::new(std::env::current_exe()?)
                 .arg("--exact")
                 .arg(format!("windows_volume::native::child::tests::{test}"))
@@ -1206,20 +1281,34 @@ mod tests {
             let ack = batch.finish()?;
             assert_eq!(ack.generation(), 3);
             assert_eq!(ack.indices(), [0]);
-            if let RepairExit::FailedIntentSync = stop {
-                super::super::staging::SYNC_NEW_INTENT
-                    .set(|_| Err(io::ErrorKind::StorageFull.into()))
-                    .unwrap();
-                let confirmed = SourceConfirmation {
-                    attempt,
-                    manifest_id: manifest.id(),
-                };
-                assert!(matches!(
-                    receiver.commit(&manifest, Some(confirmed), None),
-                    Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::StorageFull
-                ));
+            use super::super::staging::SYNC_NEW_INTENT;
+            let confirmed = SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            };
+            match stop {
+                RepairExit::Ack => std::process::exit(stop as i32),
+                RepairExit::KillAfterIntentSync => {
+                    SYNC_NEW_INTENT
+                        .set(|file| {
+                            file.sync_all()?;
+                            wait_for_kill()
+                        })
+                        .unwrap();
+                    receiver.commit(&manifest, Some(confirmed), None).unwrap();
+                    panic!("commit returned before the parent killed the receiver");
+                }
+                RepairExit::FailedIntentSync => {
+                    SYNC_NEW_INTENT
+                        .set(|_| Err(io::ErrorKind::StorageFull.into()))
+                        .unwrap();
+                    assert!(matches!(
+                        receiver.commit(&manifest, Some(confirmed), None),
+                        Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::StorageFull
+                    ));
+                    std::process::exit(stop as i32);
+                }
             }
-            std::process::exit(stop as i32);
         }
 
         let saved = held.read_journal(request.job)?;
@@ -1243,7 +1332,7 @@ mod tests {
                 super::require_absent(held.parent(), request.final_name)?;
                 receiver.commit(&manifest, Some(confirmed), None).unwrap()
             }
-            RepairExit::FailedIntentSync => {
+            RepairExit::FailedIntentSync | RepairExit::KillAfterIntentSync => {
                 assert_eq!(replay.publication, Publication::Intent);
                 super::require_absent(held.parent(), request.final_name)?;
                 assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
@@ -1428,21 +1517,7 @@ mod tests {
             windows_volume::LockedReceiverParent,
         };
 
-        use std::{
-            io::{BufRead, BufReader},
-            process::{Child, Stdio},
-        };
-
-        struct Reap(Child);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
         const CHILD: &str = "LUCIFER_TEST_PULL_RENAME";
-        const READY: &str = "lucifer-pull-renamed";
         let account = Account::current()?;
         use super::super::staging::{SYNC_PUBLICATION, SYNC_RECEIPT};
         let (label, failure) = match interruption {
@@ -1471,32 +1546,12 @@ mod tests {
                 .status()?;
             assert_eq!(status.code(), Some(76));
         } else if scratch.is_some() {
-            let mut child = Reap(Command::new(std::env::current_exe()?)
-                .arg("--exact")
-                .arg("windows_volume::native::child::tests::pull_retries_failed_flushes_after_exit_at_rename")
-                .arg("--nocapture")
-                .env(CHILD, std::process::id().to_string())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?);
-            let stdout = child.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-            let mut lines = BufReader::new(stdout).lines();
-            loop {
-                match lines.next().transpose()? {
-                    Some(line) if line == READY => break,
-                    Some(_) => {}
-                    None => return Err(io::ErrorKind::UnexpectedEof.into()),
-                }
-            }
-            assert!(child.0.try_wait()?.is_none());
-            assert!(matches!(
-                LockedReceiverParent::open(anchor.as_handle(), "destination", &account),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock
-            ));
-            child.0.kill()?;
-            let status = child.0.wait()?;
-            assert!(!status.success());
-            assert_ne!(status.code(), Some(73));
+            kill_locked_receiver(
+                "pull_retries_failed_flushes_after_exit_at_rename",
+                CHILD,
+                &anchor,
+                &account,
+            )?;
         }
         let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
         let layout = Layout::new(1).unwrap();
@@ -1557,14 +1612,7 @@ mod tests {
                 std::process::exit(76);
             }
             super::super::staging::AFTER_RENAME
-                .set(|| {
-                    let mut stdout = io::stdout().lock();
-                    writeln!(stdout, "\n{READY}").unwrap();
-                    stdout.flush().unwrap();
-                    drop(stdout);
-                    let _ = io::stdin().read(&mut [0]);
-                    std::process::exit(73);
-                })
+                .set(wait_for_kill)
                 .unwrap();
             receiver.commit(&manifest, Some(confirmed), None).unwrap();
             panic!("commit returned before the parent killed the receiver");
