@@ -15,7 +15,9 @@ use lucifer_xfer::{
 use lucifer_xfer::{
     job_format::{Retry, WindowsPullDestination},
     manifest::Digest,
-    windows_volume::{NewPullError, OpenPullError, ResumePullError as PullReceiveError},
+    windows_volume::{
+        LockedJob, NewPull, NewPullError, OpenPullError, ResumePullError as PullReceiveError,
+    },
 };
 use lucifer_xfer::{valid_alias, valid_name};
 #[cfg(target_os = "linux")]
@@ -1573,6 +1575,7 @@ fn write_pull(
         Retry::Transfer => write_new_pull(
             output,
             job.new_pull(destination, alias, principals, remote, expected),
+            NewPull::transfer_over_ssh,
         ),
         Retry::Query => write_recovered_pull(
             output,
@@ -1598,15 +1601,21 @@ fn write_pull_open_error(output: &mut impl Write, error: OpenPullError) -> ExitC
 }
 
 #[cfg(all(windows, test))]
-fn write_new_pull(
+fn write_new_pull<'j, 'r>(
     output: &mut impl Write,
-    pull: Result<lucifer_xfer::windows_volume::NewPull<'_, '_>, NewPullError>,
+    pull: Result<NewPull<'j, 'r>, NewPullError>,
+    transfer: impl FnOnce(
+        NewPull<'j, 'r>,
+    ) -> (
+        LockedJob<'j>,
+        Result<(Digest, std::io::Result<()>), NewPullError>,
+    ),
 ) -> ExitCode {
     let (_index, result) = match pull {
         Ok(pull) => {
             let job = pull.attempt().job;
             let _ = writeln!(output, "xfer: job {job:032x}");
-            let (index, result) = pull.transfer_over_ssh();
+            let (index, result) = transfer(pull);
             (Some(index), write_new_pull_completion(output, job, result))
         }
         Err(error) => (None, Err(error)),
@@ -1862,12 +1871,24 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
             manifest_id: manifest.id(),
         },
     )?;
-    let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut sink());
-    assert_eq!(result.unwrap(), *digest.as_bytes());
-    drop(lock);
+    let hash_arg = format!("blake3:{digest}");
+    let mut output = Vec::new();
+    let code = write_new_pull(&mut output, Ok(pull), |pull| {
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut sink());
+        assert_eq!(result.as_ref().unwrap(), digest.as_bytes());
+        (lock, result.map(|digest| (digest, Ok(()))))
+    });
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        output,
+        format!(
+            "xfer: job {0:032x}\nxfer: completed: job {0:032x} {hash_arg}\n",
+            attempt.job
+        )
+        .as_bytes()
+    );
     drop(chain);
 
-    let hash_arg = format!("blake3:{digest}");
     let args = [
         "pull",
         "--hash",
@@ -1954,7 +1975,10 @@ fn pull_open_failure_keeps_started_conflicts_unknown() {
 fn new_pull_reports_index_failure_before_any_job_line() {
     let mut output = Vec::new();
     let error = NewPullError::Index(std::io::ErrorKind::AlreadyExists.into());
-    assert_eq!(write_new_pull(&mut output, Err(error)), ExitCode::from(6));
+    assert_eq!(
+        write_new_pull(&mut output, Err(error), NewPull::transfer_over_ssh),
+        ExitCode::from(6)
+    );
     assert_eq!(
         String::from_utf8(output).unwrap(),
         "xfer: pull conflicts with saved plan\n"
