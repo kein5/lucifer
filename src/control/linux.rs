@@ -45,7 +45,13 @@ pub(super) fn serve_hello(
     hello: &[u8],
 ) -> Result<(), AgentError> {
     let feature = match hello {
-        h if h == IMPORT => IMPORT,
+        h if h == IMPORT => {
+            return answer_import(&mut output, || {
+                let config = crate::agent::setup::inspect(&account()?)?;
+                Ok((config.access, config.ids))
+            })
+            .map_err(AgentError::Exchange);
+        }
         h if h == inspect::HELLO => inspect::HELLO,
         h if h == PULL_HELLO => PULL_HELLO,
         h if h == PUSH_HELLO => PUSH_HELLO,
@@ -54,19 +60,6 @@ pub(super) fn serve_hello(
     };
     write_frame(&mut output, feature)?;
     check_hello(hello, feature)?;
-    if feature == IMPORT {
-        use crate::agent::{Access, setup};
-        let config = setup::inspect(&account()?)?;
-        let mut frame = vec![match config.access {
-            Access::Read => 1,
-            Access::Create => 2,
-            Access::ReadCreate => 3,
-        }];
-        frame.extend(config.ids.initiator);
-        frame.extend(config.ids.agent);
-        write_frame(&mut output, &frame)?;
-        return Ok(());
-    }
     let request = read_frame(&mut input)?;
     if feature == inspect::HELLO {
         return Ok(inspect::serve(&request, &mut output, account)?);
