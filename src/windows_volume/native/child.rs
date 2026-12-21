@@ -1188,6 +1188,90 @@ mod tests {
     }
 
     #[test]
+    fn initial_flush_failure_blocks_fresh_receiver() -> io::Result<()> {
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                journal::receiver::Publication,
+                reconcile::{Binding, Direction},
+            },
+            windows_volume::LockedReceiverParent,
+        };
+
+        const CHILD: &str = "LUCIFER_TEST_INITIAL_FLUSH";
+        const POINT: &str = "LUCIFER_TEST_INITIAL_POINT";
+        let account = Account::current()?;
+        for point in ["stage", "header"] {
+            if std::env::var_os(CHILD).is_some() && std::env::var(POINT).unwrap() != point {
+                continue;
+            }
+            let (scratch, anchor) = receiver_fixture(&format!("initial-{point}"), CHILD, &account)?;
+            if scratch.is_some() {
+                let status = Command::new(std::env::current_exe()?)
+                    .arg("--exact")
+                    .arg("windows_volume::native::child::tests::initial_flush_failure_blocks_fresh_receiver")
+                    .env(CHILD, std::process::id().to_string())
+                    .env(POINT, point)
+                    .status()?;
+                assert_eq!(status.code(), Some(78));
+            }
+            let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+            let digest = *blake3::hash(b"a").as_bytes();
+            let canonical = manifest::encode(Layout::new(1).unwrap(), &digest, &[digest]).unwrap();
+            let request = Binding {
+                job: 1,
+                initiator: b"alice",
+                agent: b"bob",
+                direction: Direction::Push,
+                source: b"source",
+                parent: held.parent_id(),
+                final_name: "result",
+                manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+                expected: Some(digest),
+                no_replace: true,
+            };
+            let Some(scratch) = scratch else {
+                let mut stage_synced = false;
+                let result = held.create_with_sync(&request, &canonical, 42, |file| {
+                    if file.metadata()?.len() == 0 && point == "header" {
+                        file.sync_all()?;
+                        stage_synced = true;
+                        return Ok(());
+                    }
+                    assert_eq!(file.metadata()?.len() == 0, point == "stage");
+                    Err(io::ErrorKind::StorageFull.into())
+                });
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
+                assert_eq!(stage_synced, point == "header");
+                std::process::exit(78);
+            };
+            let path = scratch.0.join("destination");
+            assert!(!path.join(request.final_name).try_exists()?);
+            assert_eq!(fs::read_dir(&path)?.count(), 2);
+            if point == "stage" {
+                assert!(
+                    !path
+                        .join(".lucifer")
+                        .join(format!("job-{:032x}", request.job))
+                        .try_exists()?
+                );
+                continue;
+            }
+            let saved = held.read_journal(request.job)?;
+            let (header, replay) = held.replay(&saved, &request)?;
+            assert_eq!(header.consumed, saved.len());
+            assert_eq!(replay.publication, Publication::Staging);
+            assert_eq!(replay.checkpoints.generation, 0);
+            assert!(replay.checkpoints.recorded.is_empty());
+            assert!(fs::read(path.join(header.name))?.is_empty());
+            let receiver = held.resume_receiver(&request, 43).unwrap();
+            assert_eq!(receiver.bitmap().missing().collect::<Vec<_>>(), [0]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fresh_receiver_resumes_after_exit_at_first_ack() -> io::Result<()> {
         use crate::{
             layout::Layout,
