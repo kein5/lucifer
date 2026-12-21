@@ -523,6 +523,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn push_greeting_follows_the_expected_digest_and_fails_before_the_operation() -> io::Result<()>
+    {
+        type Pushed<T> = io::Result<(T, Result<(), StdioError>)>;
+        fn push<T>(
+            mode: &str,
+            expected: Option<Digest>,
+            operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Pushed<T>,
+        ) -> io::Result<(T, PushStatus)> {
+            with_peer(mode, |child, greeting| {
+                push_exchange(child, greeting, expected, ATTEMPT, operation)
+            })
+        }
+        fn unexpected(_: &mut dyn Read, _: &mut dyn Write) -> Pushed<()> {
+            panic!("operation ran before an agreed greeting")
+        }
+
+        let (value, status) = push("ok", None, |input, output| {
+            output.write_all(b"q")?;
+            let mut byte = [0];
+            input.read_exact(&mut byte)?;
+            Ok((byte[0], Ok(())))
+        })?;
+        assert_eq!(value, b'a');
+        assert!(matches!(status, PushStatus::Complete(Ok(()))), "{status:?}");
+
+        let error = push("mixed", Some([1; 32]), unexpected).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(crate::control::is_unsupported_hello(&error));
+
+        let error = push("stall", None, unexpected).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+        Ok(())
+    }
+
+    #[test]
     fn pull_agent_rejects_a_split_push_hello_after_a_pipe_timeout() -> io::Result<()> {
         with_peer("pull-agent-mixed", |mut child, deadline| {
             let stdin = child.stdin.as_mut().unwrap();
