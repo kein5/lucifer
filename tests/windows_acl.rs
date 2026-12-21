@@ -445,14 +445,20 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         let mut expected = pull_intent.clone();
         expected.extend(b"LCR1");
         expected.extend(blake3::hash(&expected).as_bytes());
+        assert_eq!(finish().unwrap(), Action::Completed);
+        assert_eq!(fs::read(&journal)?, expected);
         let torn = &expected[..expected.len() - 1];
         fs::write(&journal, torn)?;
-        let writer = File::options().write(true).open(&journal)?;
         let now = SystemTime::now();
-        writer.set_modified(now - Duration::from_secs(8 * 24 * 60 * 60))?;
-        drop(writer);
-        assert_eq!(finish().unwrap(), Action::Unknown);
-        assert_eq!(fs::read(&journal)?, torn);
+        let day = Duration::from_secs(24 * 60 * 60);
+        for modified in [now - 8 * day, now + day] {
+            File::options()
+                .write(true)
+                .open(&journal)?
+                .set_modified(modified)?;
+            assert_eq!(finish().unwrap(), Action::Unknown);
+            assert_eq!(fs::read(&journal)?, torn);
+        }
         File::options()
             .write(true)
             .open(&journal)?
@@ -467,8 +473,13 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         assert_eq!(finish().unwrap(), Action::Completed);
         assert_eq!(fs::read(&journal)?, expected);
         assert_eq!(held.query_publication(&pull).unwrap(), Action::Completed);
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path.join("result"))?;
         assert_eq!(finish().unwrap(), Action::Completed);
         assert_eq!(fs::read(&journal)?, expected);
+        drop(reader);
         fs::rename(path.join("result"), path.join("saved"))?;
         assert_eq!(check(&intent).unwrap(), Action::Unknown);
         drop(StageFile::create(held.parent(), 42, &account)?);

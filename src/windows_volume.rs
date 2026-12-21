@@ -397,10 +397,10 @@ mod native {
             let journal =
                 child::open_journal(self.metadata(), &name, self.account).map_err(Unknown)?;
             let bytes = journal_io::read_journal(&journal).map_err(Unknown)?;
-            let (header, replay) = self.replay(&bytes, request).map_err(Unknown)?;
             if !journal_io::current_journal(&journal).map_err(Unknown)? {
                 return Ok(Action::Unknown);
             }
+            let (header, replay) = self.replay(&bytes, request).map_err(Unknown)?;
             let (action, file) = self
                 .inspect_publication(
                     &header,
@@ -412,15 +412,15 @@ mod native {
             let Some(file) = file else { return Ok(action) };
             let recheck = || {
                 recheck_final(self.metadata(), &name, &journal, self.account)?;
-                self.check_published(&header, &file)
+                if !self.check_published(&header, &file)? {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                Ok(())
             };
-            recheck_final(self.metadata(), &name, &journal, self.account)
-                .map_err(PublishedUncertain)?;
+            recheck().map_err(PublishedUncertain)?;
             if action == Action::FinishSync {
                 file.sync_all().map_err(PublishedUncertain)?;
-                if !recheck().map_err(PublishedUncertain)? {
-                    return Ok(Action::Conflict);
-                }
+                recheck().map_err(PublishedUncertain)?;
                 append_receipt(
                     &journal,
                     &bytes[..replay.valid_end],
@@ -429,9 +429,7 @@ mod native {
                 .map_err(PublishedUncertain)?;
             }
             journal.sync_all().map_err(PublishedUncertain)?;
-            if !recheck().map_err(PublishedUncertain)? {
-                return Ok(Action::Conflict);
-            }
+            recheck().map_err(PublishedUncertain)?;
             Ok(Action::Completed)
         }
 
@@ -469,7 +467,9 @@ mod native {
                 }
             };
             let open_final = match check {
-                PublicationCheck::FinishPull => child::open_final_for_sync,
+                PublicationCheck::FinishPull if publication == receiver::Publication::Intent => {
+                    child::open_final_for_sync
+                }
                 _ => child::inspect_final,
             };
             let mut destination =
@@ -497,7 +497,9 @@ mod native {
                 return Ok((action, None));
             }
             let file = destination.ok_or_else(|| Io(io::ErrorKind::InvalidData.into()))?;
-            if !self.check_published(header, &file).map_err(Io)? {
+            if !matches!(check, PublicationCheck::FinishPull)
+                && !self.check_published(header, &file).map_err(Io)?
+            {
                 return Ok((Action::Conflict, None));
             }
             Ok((action, Some(file)))
