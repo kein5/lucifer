@@ -3676,8 +3676,9 @@ pub(super) mod tests {
 
     #[test]
     fn new_pull_retries_failed_greetings_and_publishes_over_pipes() -> io::Result<()> {
-        use super::super::{NewPullError, ProfilePath};
+        use super::super::{NewPullError, ProfilePath, RecoveredPull};
         use crate::{
+            account_format::PushPrincipals,
             control::progress::Transfer,
             job_format::{JobState, Retry, WindowsPullDestination},
             push_binding::Principals,
@@ -3686,28 +3687,27 @@ pub(super) mod tests {
         };
 
         let account = Account::current()?;
-        let (scratch, anchor) = new_receiver_fixture("new-pull-pipes", &account)?;
+        let (scratch, _) = new_receiver_fixture("new-pull-pipes", &account)?;
         let canonical = scratch.0.canonicalize()?;
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let metadata = path.join("destination/.lucifer");
         fs::remove_file(metadata.join("lock"))?;
         fs::remove_dir(&metadata)?;
-        drop(super::create_metadata_directory(
-            anchor.as_handle(),
-            &account,
-        )?);
-        fs::rename(path.join(".lucifer"), path.join(".xfer"))?;
-        let chain = ProfilePath::open_path(path)
-            .unwrap()
-            .open_index(&account)
-            .unwrap();
+        let profile = || ProfilePath::open_path(path).unwrap();
+        let pair = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        profile().import(&account, "host", &pair, || Ok(()))?;
+        let chain = profile().open_index(&account).unwrap();
         let destination =
             WindowsPullDestination::resolve(r"destination\file".as_ref(), path.as_os_str())
                 .unwrap();
         let file = path.join("destination/file");
+        let ids = chain.push_principals(&account, "host")?.unwrap();
         let principals = Principals {
-            initiator: b"alice",
-            agent: b"server",
+            initiator: &ids.initiator,
+            agent: &ids.agent,
         };
         let data = b"\0\r\n\x1a\xff";
         let digest = *blake3::hash(data).as_bytes();
@@ -3750,13 +3750,26 @@ pub(super) mod tests {
         shutdown?;
         assert_eq!(received, digest);
         assert_eq!(fs::read(file)?, data);
-        let (job, retry) = open();
+        drop(chain);
+        let chain = profile().open_index(&account).unwrap();
+        let ids = chain.push_principals(&account, "host")?.unwrap();
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let (job, retry) = chain
+            .open_pull(&account, &destination, "host", "data", hash)
+            .unwrap();
         assert_eq!((job.job(), retry), (id, Retry::Query));
         assert_eq!(
             job.query_started_pull(&destination, "host", principals, "data", hash)
                 .unwrap(),
             Action::Completed
         );
+        assert!(matches!(
+            job.recover_started_pull(&destination, "host", principals, "data", hash),
+            Ok(RecoveredPull::Completed { job, digest: saved }) if job == id && saved == digest
+        ));
         Ok(())
     }
 
