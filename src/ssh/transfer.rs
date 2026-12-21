@@ -203,6 +203,14 @@ mod tests {
         let (mut stdin, mut stdout) = (io::stdin(), io::stdout());
         stdout.write_all(&[0])?;
         stdout.flush()?;
+        if mode == "pull-agent-mixed" {
+            let (input, output) = crate::windows_pipe::agent_stdio()?;
+            let error = crate::control::serve_from(input, output, || panic!("opened profile"))
+                .unwrap_err()
+                .into_exchange();
+            assert!(crate::control::is_unsupported_hello(&error));
+            process::exit(0);
+        }
         if mode == "pull-agent" {
             crate::windows_volume::serve_test_pull(PULL_DATA)?;
             process::exit(0);
@@ -457,6 +465,28 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
         }
+    }
+
+    #[test]
+    fn pull_agent_rejects_a_split_push_hello_after_a_pipe_timeout() -> io::Result<()> {
+        with_peer("pull-agent-mixed", |mut child, deadline| {
+            let stdin = child.stdin.as_mut().unwrap();
+            assert_eq!(stdin.write(PULL_HELLO, deadline)?, PULL_HELLO.len());
+            let mut byte = [0];
+            for &expected in PULL_HELLO {
+                assert_eq!(child.stdout.read(&mut byte, deadline)?, 1);
+                assert_eq!(byte, [expected]);
+            }
+            let prefix = b"\0\0\0\x06XFER\x01";
+            assert_eq!(stdin.write(prefix, deadline)?, prefix.len());
+            let timeout = Instant::now() + Duration::from_millis(20);
+            let error = child.stdout.read(&mut byte, timeout).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(stdin.write(&[0x05], deadline)?, 1);
+            assert_eq!(child.stdout.read(&mut byte, deadline)?, 0);
+            assert_eq!(child.wait(deadline)?, 0);
+            Ok(())
+        })
     }
 
     #[test]
