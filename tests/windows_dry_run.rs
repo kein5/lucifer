@@ -67,6 +67,18 @@ fn configured_agent_inspects_without_transfer_records() -> io::Result<()> {
         Ok(files)
     };
     let before = snapshot()?;
+    let rejected = Command::new(XFER)
+        .current_dir(&index)
+        .args(["pull", "unregistered:source", "new"])
+        .output()?;
+    assert_eq!(rejected.status.code(), Some(8), "{rejected:?}");
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        rejected.stderr,
+        b"xfer: no setup for unregistered; run xfer setup --import unregistered first\n"
+    );
+    assert_eq!(snapshot()?, before);
+
     for (direction, local, name, expected) in [
         (Push, "local", "new", Ok(Layout::new(5).unwrap())),
         (Pull, "new", "source", Ok(Layout::new(6).unwrap())),
@@ -165,7 +177,21 @@ fn binary_pull_checks_the_saved_hash_before_reporting_completion() -> io::Result
         conflict.stderr,
         b"xfer: unknown: --hash conflicts with saved plan\n"
     );
-    let completed = pull(&["--hash", &format!("blake3:{digest}")])?;
+    let hash = format!("blake3:{digest}");
+    let pair = file.with_file_name(format!("principals-{}", blake3::hash(b"lab")));
+    let saved = file.with_file_name("saved-pair");
+    fs::rename(&pair, &saved)?;
+    let unknown = pull(&["--hash", &hash]);
+    fs::rename(&saved, &pair)?;
+    let unknown = unknown?;
+    assert_eq!(unknown.status.code(), Some(4), "{unknown:?}");
+    assert!(unknown.stdout.is_empty());
+    assert_eq!(
+        unknown.stderr,
+        b"xfer: unknown: pull completion unconfirmed\n"
+    );
+
+    let completed = pull(&["--hash", &hash])?;
     assert!(completed.status.success(), "{completed:?}");
     assert!(completed.stdout.is_empty());
     assert_eq!(
