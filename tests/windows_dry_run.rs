@@ -1,0 +1,123 @@
+#![cfg(windows)]
+
+use lucifer_xfer::{
+    control::inspect::{Refusal, request},
+    layout::Layout,
+    recovery::reconcile::Direction::{Pull, Push},
+    windows_account::Account,
+    windows_volume::{IndexChain, ProfileChain},
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    process::{Command, Stdio},
+};
+
+const XFER: &str = env!("CARGO_BIN_EXE_xfer");
+
+#[test]
+#[ignore = "creates setup in the disposable Windows runner profile"]
+fn configured_agent_inspects_without_transfer_records() -> io::Result<()> {
+    assert_eq!(
+        std::env::var("XFER_TEST_RUNNER").as_deref(),
+        Ok("github-hosted")
+    );
+    let account = Account::current()?;
+    let index = account.profile().join(".xfer");
+    let agent = account.profile().join(".xfer-agent");
+    let root = agent.join("root");
+    for path in [&index, &agent] {
+        assert_eq!(
+            path.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    let mut setup = Command::new(XFER)
+        .args(["setup", "--access", "read-create"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    setup.stdin.take().unwrap().write_all(b"yes\r\n")?;
+    assert!(setup.wait()?.success());
+    assert!(
+        Command::new(XFER)
+            .args(["setup", "--check"])
+            .status()?
+            .success()
+    );
+    let ids = ProfileChain::open(&account).unwrap().inspect(&account)?.ids;
+    IndexChain::import(&account, "lab", &ids, || Ok(())).unwrap();
+    fs::write(index.join("local"), b"local")?;
+    fs::write(root.join("source"), b"remote")?;
+
+    let snapshot = || -> io::Result<_> {
+        let mut files = BTreeMap::new();
+        for dir in [&index, &agent, &root] {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                let bytes = if path == root {
+                    None
+                } else {
+                    Some(fs::read(&path)?)
+                };
+                files.insert(path, bytes);
+            }
+        }
+        Ok(files)
+    };
+    let before = snapshot()?;
+    for (direction, local, name, expected) in [
+        (Push, "local", "new", Ok(Layout::new(5).unwrap())),
+        (Pull, "new", "source", Ok(Layout::new(6).unwrap())),
+        (Push, "local", "source", Err(Refusal::Collision)),
+        (Pull, "new", "missing", Err(Refusal::Missing)),
+    ] {
+        let (pair, remote) = IndexChain::open(&account)
+            .unwrap()
+            .prepare_inspect(&account, "lab", direction, &index.join(local))
+            .unwrap();
+        let mut child = Command::new(XFER)
+            .args(["agent", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let reply = request(
+            child.stdout.as_mut().unwrap(),
+            &mut child.stdin.take().unwrap(),
+            &pair,
+            remote,
+            name,
+        );
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert_eq!(reply?, expected);
+        assert_eq!(snapshot()?, before);
+    }
+
+    for (args, code, diagnostic) in [
+        (
+            ["push", "--dry-run", "missing", "lab:new"],
+            9,
+            "cannot read push source",
+        ),
+        (
+            ["pull", "--dry-run", "lab:source", "local"],
+            6,
+            "pull destination conflict",
+        ),
+    ] {
+        let output = Command::new(XFER).current_dir(&index).args(args).output()?;
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+        assert_eq!(snapshot()?, before);
+    }
+    Ok(())
+}
