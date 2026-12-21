@@ -43,8 +43,9 @@ establish interoperability over SSH.
 Only the Windows test binary routes `xfer push [--hash blake3:HEX] LOCAL HOST:FILE`.
 A push for an alias without an imported pair creates no job. A fresh push
 prints its job before SSH starts. A retry of a started push sends a result
-query for the same job and opens the source only after the receiver reports
-a staged file. Without the pair, a started push stays unknown with code 4.
+query for the same job. When the receiver confirms a staged file with STAG 4,
+the retry prints the job and then opens the source. Without the pair, a
+started push stays unknown with code 4.
 
 Run the Windows CLI argument tests in a clean profile without `.xfer`.
 They check for a missing index before running valid pull commands so

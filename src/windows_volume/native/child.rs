@@ -3140,7 +3140,9 @@ pub(super) mod tests {
             let attempt = query.attempt();
             let mut sent = Vec::new();
             let mut input = replies.as_slice();
-            let result = query.resume_over_stdio(&mut input, &mut sent);
+            let mut announced = 0;
+            let result = query.resume_over_stdio(&mut input, &mut sent, || announced += 1);
+            assert_eq!(announced, usize::from(staged));
             assert_eq!(&sent[54..62], b"\x03in/file");
             if staged && result.is_ok() {
                 assert!(input.is_empty());
@@ -3168,7 +3170,9 @@ pub(super) mod tests {
         use crate::ssh::PushFailure;
         let (query, replies, _) = peer(None, false);
         assert!(matches!(
-            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink()),
+            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink(), || panic!(
+                "staged without a reply"
+            )),
             Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
         let (query, mut replies, _) = peer(None, false);
@@ -3177,7 +3181,9 @@ pub(super) mod tests {
         confirmation::write_staging(&mut replies, attempt, 3, &manifest).unwrap();
         let mut sent = Vec::new();
         assert!(matches!(
-            query.resume_for_ssh(&mut replies.as_slice(), &mut sent),
+            query.resume_for_ssh(&mut replies.as_slice(), &mut sent, || panic!(
+                "staged before STAG 4"
+            )),
             Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
         let mut start = Vec::new();
@@ -3193,11 +3199,13 @@ pub(super) mod tests {
         ));
         fs::write(path.join("missing"), b"old").unwrap();
         let (query, replies, _) = peer(Some(Staging), false);
+        let mut announced = 0;
         assert!(matches!(
-            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink()),
+            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink(), || announced += 1),
             Err(PushFailure::Transfer(crate::sender::StdioError::OutcomeUnknown(e)))
                 if e.kind() == io::ErrorKind::UnexpectedEof
         ));
+        assert_eq!(announced, 1);
         resume(Some(Staging)).unwrap();
         drop(job);
 

@@ -61,7 +61,7 @@ fn main() -> ExitCode {
                 name,
                 expected,
                 |push| push.transfer_over_ssh(),
-                |push| push.resume_over_ssh(),
+                |push, staged| push.resume_over_ssh(staged),
             )
         },
     )
@@ -1738,7 +1738,7 @@ fn write_push(
     start: impl for<'j, 'r> FnOnce(
         PreparedPush<'j, 'r>,
     ) -> Result<(PendingJob<'j>, PushStatus), TransferPushError>,
-    resume: impl for<'a> FnOnce(StartedPush<'a>) -> std::io::Result<PushStatus>,
+    resume: impl for<'a> FnOnce(StartedPush<'a>, &mut dyn FnMut()) -> std::io::Result<PushStatus>,
 ) -> ExitCode {
     use lucifer_xfer::{
         control::{MAX_HASH_NAME, MAX_NAME},
@@ -1876,14 +1876,16 @@ fn push_index_diagnostic(kind: std::io::ErrorKind) -> (u8, &'static str) {
 fn write_recovered_push<'a>(
     output: &mut impl Write,
     push: StartedPush<'a>,
-    resume: impl FnOnce(StartedPush<'a>) -> std::io::Result<PushStatus>,
+    resume: impl FnOnce(StartedPush<'a>, &mut dyn FnMut()) -> std::io::Result<PushStatus>,
 ) -> ExitCode {
     use lucifer_xfer::sender::StdioError;
 
     let job = push.attempt().job;
     let digest = *push.file_digest();
-    let status =
-        resume(push).unwrap_or_else(|error| PushStatus::Failed(StdioError::OutcomeUnknown(error)));
+    let status = resume(push, &mut || {
+        let _ = writeln!(output, "xfer: job {job:032x}");
+    })
+    .unwrap_or_else(|error| PushStatus::Failed(StdioError::OutcomeUnknown(error)));
     write_push_status(output, job, Some(digest), status)
 }
 
@@ -2718,7 +2720,7 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
     assert_eq!(retry, Retry::Query);
     let query = || job.started_push(&source, "lab", principals, "file", None);
     let mut output = Vec::new();
-    let code = write_recovered_push(&mut output, query()?, |_| {
+    let code = write_recovered_push(&mut output, query()?, |_, _| {
         Ok(PushStatus::RecoveryInsufficientSpace)
     });
     assert_eq!(code, ExitCode::from(7));
@@ -2728,7 +2730,7 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
     );
 
     output.clear();
-    let code = write_recovered_push(&mut output, query()?, |_| {
+    let code = write_recovered_push(&mut output, query()?, |_, _| {
         use lucifer_xfer::sender::{SourceError, StdioError};
         Ok(PushStatus::Failed(StdioError::Source(SourceError::Changed)))
     });
@@ -2744,8 +2746,10 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
         (&[][..], 4, "push completion unconfirmed"),
     ] {
         output.clear();
-        let code = write_recovered_push(&mut output, query()?, |push| {
-            let error = push.resume_over_stdio(&mut hello, &mut sink()).unwrap_err();
+        let code = write_recovered_push(&mut output, query()?, |push, staged| {
+            let error = push
+                .resume_over_stdio(&mut hello, &mut sink(), staged)
+                .unwrap_err();
             Ok(PushStatus::Failed(error))
         });
         assert_eq!(code, ExitCode::from(status));
@@ -2761,7 +2765,7 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
         ),
     ] {
         output.clear();
-        let returned = write_recovered_push(&mut output, query()?, |push| {
+        let returned = write_recovered_push(&mut output, query()?, |push, staged| {
             let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
             let mut frame = |number: u64, payload: &[u8]| {
                 replies.extend((40 + payload.len() as u32).to_be_bytes());
@@ -2773,7 +2777,7 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
             frame(1, &[0]);
             frame(1, &[b"PRNT".as_slice(), binding.parent].concat());
             frame(3, &[b"DONE".as_slice(), digest.as_bytes()].concat());
-            push.resume_over_stdio(&mut replies.as_slice(), &mut sink())
+            push.resume_over_stdio(&mut replies.as_slice(), &mut sink(), staged)
                 .unwrap();
             Ok(PushStatus::Complete(shutdown))
         });
@@ -2909,7 +2913,7 @@ fn push_arguments_forward_the_expected_hash_and_absolute_source() {
                     name,
                     expected,
                     |_| panic!("unexpected new push"),
-                    |_| panic!("unexpected query"),
+                    |_, _| panic!("unexpected query"),
                 )
             },
         );
@@ -2944,6 +2948,8 @@ fn push_rejects_invalid_arguments_before_opening_the_index() {
 fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
     use lucifer_xfer::{
         chunk,
+        layout::Layout,
+        manifest::{self, Manifest},
         recovery::checkpoint::batch::{Attempt, Request},
         windows_account::Account,
         windows_volume::IndexChain,
@@ -2976,7 +2982,7 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
             PreparedPush<'j, 'r>,
         )
             -> Result<(PendingJob<'j>, PushStatus), TransferPushError>,
-        resume: impl for<'a> FnOnce(StartedPush<'a>) -> std::io::Result<PushStatus>,
+        resume: impl for<'a> FnOnce(StartedPush<'a>, &mut dyn FnMut()) -> std::io::Result<PushStatus>,
     ) -> ExitCode {
         run(
             args.iter().copied().map(Into::into),
@@ -2993,7 +2999,7 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
             args,
             &mut output,
             |_| panic!("unexpected new push"),
-            |_| panic!("unexpected query"),
+            |_, _| panic!("unexpected query"),
         );
         (code, String::from_utf8(output).unwrap())
     }
@@ -3068,7 +3074,7 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
                 transfer.unwrap();
                 Ok((pending, PushStatus::Complete(Ok(()))))
             },
-            |_| panic!("unstarted push must start"),
+            |_, _| panic!("unstarted push must start"),
         );
         let job = started.expect("push did not start");
         (code, String::from_utf8(output).unwrap(), job, sent)
@@ -3089,48 +3095,90 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
     assert_eq!(sent[14..30], job.to_be_bytes());
     assert_eq!(&sent[54..61], b"\x01pushed");
 
-    let mut output = Vec::new();
-    let mut sent = Vec::new();
+    let done = [b"DONE".as_slice(), digest.as_bytes()].concat();
+    let encoded = manifest::encode(
+        Layout::new(data.len() as u64).unwrap(),
+        digest.as_bytes(),
+        &[*digest.as_bytes()],
+    )
+    .unwrap();
+    assert!(sent.windows(encoded.len()).any(|frame| frame == encoded));
+    let stage = [
+        b"STAG".as_slice(),
+        &Manifest::parse(&encoded, None).unwrap().id(),
+    ]
+    .concat();
+    let retry = |reply: &dyn Fn(&mut Vec<u8>, Attempt)| {
+        let mut output = Vec::new();
+        let mut sent = Vec::new();
+        let code = run_push(
+            &args,
+            &mut output,
+            |_| panic!("started push must query"),
+            |push, staged| {
+                let attempt = push.attempt();
+                let mut replies = accepted(attempt);
+                reply(&mut replies, attempt);
+                Ok(push
+                    .resume_over_stdio(&mut replies.as_slice(), &mut sent, staged)
+                    .map_or_else(PushStatus::Failed, |_| PushStatus::Complete(Ok(()))))
+            },
+        );
+        (code, String::from_utf8(output).unwrap(), sent)
+    };
+    let staging = |replies: &mut Vec<u8>, attempt: Attempt| {
+        frame(replies, attempt, 3, &stage);
+        frame(replies, attempt, 4, &stage);
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        chunk::request(&mut *replies, request).unwrap();
+        chunk::finish(&mut *replies, attempt, 1).unwrap();
+        frame(replies, attempt, 5, &done);
+    };
+
     let hidden = index.join("hidden-local");
     std::fs::rename(local, &hidden)?;
-    let code = run_push(
-        &args,
-        &mut output,
-        |_| panic!("started push must query"),
-        |push| {
-            let attempt = push.attempt();
-            let mut replies = accepted(attempt);
-            frame(
-                &mut replies,
-                attempt,
-                3,
-                &[b"DONE".as_slice(), digest.as_bytes()].concat(),
-            );
-            Ok(push
-                .resume_over_stdio(&mut replies.as_slice(), &mut sent)
-                .map_or_else(PushStatus::Failed, |_| PushStatus::Complete(Ok(()))))
-        },
-    );
+    let queried = retry(&|replies, attempt| frame(replies, attempt, 3, &done));
+    let unreadable = retry(&staging);
     std::fs::rename(&hidden, local)?;
-    assert_eq!(String::from_utf8(output).unwrap(), completed);
+    let (code, output, sent) = queried;
+    assert_eq!(output, completed);
     assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(sent[14..30], job.to_be_bytes());
     assert_eq!(&sent[54..61], b"\x03pushed");
+    let announced = format!("xfer: job {job:032x}\n");
+    assert_eq!(
+        (unreadable.0, unreadable.1),
+        (
+            ExitCode::from(9),
+            format!("{announced}xfer: cannot read push source\n")
+        )
+    );
+
+    let unconfirmed = (
+        ExitCode::from(4),
+        "xfer: unknown: push completion unconfirmed\n".to_owned(),
+    );
+    let (code, output, _) = retry(&|replies, attempt| frame(replies, attempt, 3, &stage));
+    assert_eq!((code, output), unconfirmed);
+
+    let (code, output, _) = retry(&staging);
+    assert_eq!(
+        (code, output),
+        (ExitCode::SUCCESS, format!("{announced}{completed}"))
+    );
 
     let mut output = Vec::new();
     let code = run_push(
         &args,
         &mut output,
         |_| panic!("started push must query"),
-        |_| Err(std::io::ErrorKind::BrokenPipe.into()),
+        |_, _| Err(std::io::ErrorKind::BrokenPipe.into()),
     );
-    assert_eq!(
-        (code, String::from_utf8(output).unwrap()),
-        (
-            ExitCode::from(4),
-            "xfer: unknown: push completion unconfirmed\n".to_owned()
-        )
-    );
+    assert_eq!((code, String::from_utf8(output).unwrap()), unconfirmed);
 
     let hash = format!("blake3:{digest}");
     assert_eq!(
