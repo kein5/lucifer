@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "linux", windows))]
 use lucifer_xfer::recovery::reconcile::Direction;
+#[cfg(all(windows, test))]
+use lucifer_xfer::windows_volume::ResumePullError as PullReceiveError;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
     control::{self, Operation, progress::Transfer},
@@ -8,7 +10,7 @@ use lucifer_xfer::{
     manifest::Digest,
     recovery::checkpoint::{
         batch::Attempt,
-        publication::linux::{FinishError, receiver::ReceiveNewError},
+        publication::linux::{FinishError, receiver::ReceiveNewError as PullReceiveError},
     },
 };
 use lucifer_xfer::{valid_alias, valid_name};
@@ -1011,20 +1013,28 @@ fn recover_pull(
 #[cfg(target_os = "linux")]
 fn pull_result(
     pending: &PendingJob,
-    transfer: Result<(), ReceiveNewError>,
+    transfer: Result<(), PullReceiveError>,
     status: std::io::Result<()>,
 ) -> ExitCode {
+    match pull_completion(transfer.map(|()| status)) {
+        Ok(failure) => complete(pending, failure),
+        Err(error) => receive_failure(error, "pull"),
+    }
+}
+
+#[cfg(any(target_os = "linux", all(windows, test)))]
+fn pull_completion(
+    result: Result<std::io::Result<()>, PullReceiveError>,
+) -> Result<Option<&'static str>, PullReceiveError> {
     use lucifer_xfer::recovery::checkpoint::publication::StdioError;
 
-    match transfer {
-        Err(ReceiveNewError::Commit(StdioError::Published(_))) => {
-            complete(pending, Some("cannot send pull completion"))
+    match result {
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(_)) => Ok(Some("SSH shutdown failed after completion")),
+        Err(PullReceiveError::Commit(StdioError::Published(_))) => {
+            Ok(Some("cannot send pull completion"))
         }
-        Err(error) => receive_failure(error, "pull"),
-        Ok(()) => complete(
-            pending,
-            status.err().map(|_| "SSH shutdown failed after completion"),
-        ),
+        Err(error) => Err(error),
     }
 }
 
@@ -1048,14 +1058,25 @@ fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
         let _ = writeln!(std::io::stderr(), "xfer: completed: cannot read saved plan");
         return ExitCode::from(9);
     };
-    let digest = blake3::Hash::from(*plan.manifest.file_digest());
-    let _ = writeln!(
-        std::io::stderr(),
-        "xfer: completed: job {:032x} blake3:{digest}",
-        pending.job()
-    );
+    write_completion(
+        &mut std::io::stderr(),
+        pending.job(),
+        plan.manifest.file_digest(),
+        failure,
+    )
+}
+
+#[cfg(any(target_os = "linux", all(windows, test)))]
+fn write_completion(
+    output: &mut impl Write,
+    job: u128,
+    digest: &lucifer_xfer::manifest::Digest,
+    failure: Option<&str>,
+) -> ExitCode {
+    let digest = blake3::Hash::from(*digest);
+    let _ = writeln!(output, "xfer: completed: job {job:032x} blake3:{digest}");
     if let Some(message) = failure {
-        let _ = writeln!(std::io::stderr(), "xfer: {message}");
+        let _ = writeln!(output, "xfer: {message}");
         return ExitCode::from(4);
     }
     ExitCode::SUCCESS
@@ -1077,4 +1098,56 @@ fn pull_sender_distinguishes_source_change_from_unconfirmed_completion() {
         ),
         ExitCode::from(4)
     );
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn pull_completion_reports_confirmed_publication_and_returns_other_errors() {
+    use lucifer_xfer::recovery::checkpoint::publication::{Error, StdioError};
+    use std::io::{self, ErrorKind};
+
+    let line = format!(
+        "xfer: completed: job {:032x} blake3:{}\n",
+        7,
+        "ab".repeat(32)
+    );
+    for (result, warning, code) in [
+        (Ok(Ok(())), "", 0),
+        (
+            Ok(Err(ErrorKind::BrokenPipe.into())),
+            "xfer: SSH shutdown failed after completion\n",
+            4,
+        ),
+        (
+            Err(PullReceiveError::Commit(StdioError::Published(
+                ErrorKind::BrokenPipe.into(),
+            ))),
+            "xfer: cannot send pull completion\n",
+            4,
+        ),
+    ] {
+        let failure = pull_completion(result).expect("confirmed publication");
+        let mut output = Vec::new();
+        assert_eq!(
+            write_completion(&mut output, 7, &[0xab; 32], failure),
+            ExitCode::from(code)
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("{line}{warning}")
+        );
+    }
+
+    let error = || io::Error::other("cause");
+    for result in [
+        StdioError::Publication(Error::PublishedUncertain(error())),
+        StdioError::Publication(Error::Unknown(error())),
+        StdioError::Publication(Error::Conflict(error())),
+        StdioError::Confirmation(error()),
+    ] {
+        let result = PullReceiveError::Commit(result);
+        let expected = format!("{result:?}");
+        let returned = pull_completion(Err(result)).expect_err("not completed");
+        assert_eq!(format!("{returned:?}"), expected);
+    }
 }
