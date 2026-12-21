@@ -3606,6 +3606,78 @@ mod tests {
     }
 
     #[test]
+    fn pull_root_requires_read_access_and_serves_the_configured_file() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{
+            account_format::Access,
+            chunk,
+            manifest::{Manifest, wire},
+            recovery::checkpoint::{
+                batch::{Attempt, Request},
+                confirmation,
+            },
+            sender::windows::RootedSource,
+        };
+
+        let scratch = Scratch::new("agent-pull-root");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        ProfilePath::open_path(path).unwrap().configure(
+            &Account::current()?,
+            Some(Access::Create),
+            || Ok(()),
+        )?;
+        let agent = path.join(".xfer-agent");
+        let data = agent.join("root").join("data");
+        fs::write(&data, b"abc")?;
+        set_acl(&data, "");
+        let (account, chain) = open_test_agent(path)?;
+        assert_eq!(
+            chain.open_pull_root(&account).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        let digest = blake3::hash(b"abc");
+        let mut input = Vec::new();
+        chunk::request(&mut input, request)?;
+        chunk::finish(&mut input, attempt, 1)?;
+        input.extend(76u32.to_be_bytes());
+        input.extend(attempt.job.to_be_bytes());
+        input.extend(attempt.nonce.to_be_bytes());
+        input.extend(3u64.to_be_bytes());
+        input.extend(b"DONE");
+        input.extend(digest.as_bytes());
+        for policy in [&b"read\n"[..], b"read-create\n"] {
+            fs::write(agent.join("access"), policy)?;
+            let root = chain.open_pull_root(&account)?;
+            let source = RootedSource::plan(root.as_handle(), "data", None).unwrap();
+            let mut output = Vec::new();
+            let mut requests = &input[..];
+            source
+                .serve_pull_over_stdio(attempt, 2, 3, &mut requests, &mut output)
+                .unwrap();
+            assert!(requests.is_empty());
+            let mut replies = &output[..];
+            let canonical = wire::read(&mut replies, attempt, 2, None).unwrap();
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            assert_eq!(manifest.file_digest(), digest.as_bytes());
+            assert_eq!(
+                chunk::read_reply(&mut replies, request, manifest.layout())?,
+                b"abc"
+            );
+            confirmation::read(&mut replies, attempt, 3, manifest.id())?;
+            assert!(replies.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inspect_wire_answers_one_exact_hello_from_the_profile() -> io::Result<()> {
         use super::super::ProfilePath;
         use crate::{account_format::Access, control::serve_from};
