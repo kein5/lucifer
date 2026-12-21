@@ -2937,6 +2937,75 @@ mod tests {
         );
     }
 
+    fn set_acl(path: &Path, extra: &str) {
+        let status = Command::new("pwsh.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                $ErrorActionPreference = 'Stop'
+                $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $acl = Get-Acl -LiteralPath $env:XFER_TEST_PATH
+                $acl.SetOwner($user)
+                $acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$user)" + $env:XFER_TEST_EXTRA, 'Access')
+                Set-Acl -LiteralPath $env:XFER_TEST_PATH -AclObject $acl
+            "#])
+            .env("XFER_TEST_PATH", path)
+            .env("XFER_TEST_EXTRA", extra)
+            .status().unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn inspect_requires_a_complete_private_agent_configuration() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::account_format::Access;
+
+        let scratch = Scratch::new("agent-inspect");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let leaf = path.join(".xfer-agent");
+        fs::create_dir(&leaf)?;
+        set_acl(&leaf, "");
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_agent(&account)
+            .unwrap();
+        let inspect = || chain.inspect(&account);
+        let error = || inspect().err().unwrap();
+        assert_eq!(error().kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_dir(&leaf)?.count(), 0);
+
+        let root = leaf.join("root");
+        fs::create_dir(&root)?;
+        set_acl(&root, "");
+        let pair = [[1; 16], [2; 16]].concat();
+        create_private_file(chain.agent_directory(), "principals", &account)?.write_all(&pair)?;
+        assert_eq!(error().kind(), io::ErrorKind::NotFound);
+        let mut writer = create_private_file(chain.agent_directory(), "access", &account)?;
+        writer.write_all(b"read-create\n")?;
+        assert_eq!(error().raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        drop(writer);
+        let config = inspect()?;
+        assert_eq!(config.access, Access::ReadCreate);
+        assert_eq!((config.ids.initiator, config.ids.agent), ([1; 16], [2; 16]));
+
+        let policy = leaf.join("access");
+        fs::write(&policy, b"read\ncreate\n")?;
+        assert_eq!(error().kind(), io::ErrorKind::InvalidData);
+        fs::write(&policy, b"read\n")?;
+        let ids = leaf.join("principals");
+        fs::write(&ids, [1; 32])?;
+        assert_eq!(error().kind(), io::ErrorKind::InvalidData);
+        fs::write(&ids, pair)?;
+        assert_eq!(inspect()?.access, Access::Read);
+        for changed in [&root, &ids, &policy, &leaf] {
+            set_acl(changed, "(A;;FR;;;BU)");
+            assert_eq!(error().kind(), io::ErrorKind::PermissionDenied);
+            set_acl(changed, "");
+            assert_eq!(inspect()?.access, Access::Read);
+        }
+        Ok(())
+    }
+
     #[test]
     fn agent_and_index_directories_must_exist_and_be_private_independently() {
         use super::super::{ProfileError, ProfileLocation, ProfilePath};
@@ -2966,21 +3035,6 @@ mod tests {
 
         let alias = path.join(".XFER-AGENT");
         fs::create_dir(&alias).unwrap();
-        let set_acl = |path: &Path, extra: &str| {
-            let status = Command::new("pwsh.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", r#"
-                    $ErrorActionPreference = 'Stop'
-                    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-                    $acl = Get-Acl -LiteralPath $env:XFER_TEST_PATH
-                    $acl.SetOwner($user)
-                    $acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$user)" + $env:XFER_TEST_EXTRA, 'Access')
-                    Set-Acl -LiteralPath $env:XFER_TEST_PATH -AclObject $acl
-                "#])
-                .env("XFER_TEST_PATH", path)
-                .env("XFER_TEST_EXTRA", extra)
-                .status().unwrap();
-            assert!(status.success());
-        };
         set_acl(&alias, "");
         assert!(
             matches!(open(), Err(ProfileError::Open(ProfileLocation::AgentDirectory, error))
