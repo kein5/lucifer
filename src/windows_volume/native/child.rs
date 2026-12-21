@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_commit_reports_a_late_final_name_as_conflict() -> io::Result<()> {
+    fn late_conflict_preserves_intent_for_retry_after_failed_resync() -> io::Result<()> {
         use crate::{
             layout::Layout,
             manifest::{self, Manifest},
@@ -1229,26 +1229,48 @@ mod tests {
             windows_volume::LockedReceiverParent,
         };
 
+        const CHILD: &str = "LUCIFER_TEST_INTENT_RESYNC";
+        const FAILED_SYNC: i32 = 76;
         let account = Account::current()?;
-        let (scratch, anchor) =
-            receiver_fixture("publish-conflict", "LUCIFER_TEST_NO_CHILD", &account)?;
+        let (scratch, anchor) = receiver_fixture("publish-conflict", CHILD, &account)?;
         let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
         let layout = Layout::new(1).unwrap();
         let digest = *blake3::hash(b"a").as_bytes();
         let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
         let manifest = Manifest::parse(&canonical, None).unwrap();
+        let parent = *held.parent_id();
         let request = Binding {
             job: 1,
             initiator: b"alice",
             agent: b"bob",
             direction: Direction::Push,
             source: b"source",
-            parent: held.parent_id(),
+            parent: &parent,
             final_name: "result",
             manifest_id: manifest.id(),
             expected: None,
             no_replace: true,
         };
+        let retry = |held: &LockedReceiverParent<'_>, nonce| {
+            let proof = SourceConfirmation {
+                attempt: Attempt {
+                    job: request.job,
+                    nonce,
+                },
+                manifest_id: manifest.id(),
+            };
+            held.commit_intent(&request, nonce, Some(proof))
+        };
+        if scratch.is_none() {
+            super::super::staging::RESYNC_INTENT
+                .set(|_| Err(io::ErrorKind::StorageFull.into()))
+                .unwrap();
+            assert!(matches!(
+                retry(&held, 43),
+                Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::StorageFull
+            ));
+            std::process::exit(FAILED_SYNC);
+        }
         {
             let stage = StageFile::create(held.parent(), 0xab, &account)?;
             stage.file().write_all(b"a")?;
@@ -1281,6 +1303,26 @@ mod tests {
         let (_, replay) = held.replay(&saved, &request)?;
         assert_eq!(replay.publication, Publication::Intent);
         assert_eq!(replay.valid_end, saved.len());
+        fs::remove_file(path.join(request.final_name))?;
+        drop(held);
+        let status = Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("windows_volume::native::child::tests::late_conflict_preserves_intent_for_retry_after_failed_resync")
+            .env(CHILD, std::process::id().to_string())
+            .status()?;
+        assert_eq!(status.code(), Some(FAILED_SYNC));
+
+        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        assert!(!path.join(request.final_name).try_exists()?);
+        assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
+        assert_eq!(held.read_journal(request.job)?, saved);
+        retry(&held, 44).unwrap();
+        let mut receipt = saved;
+        receipt.extend(b"LCR1");
+        receipt.extend(blake3::hash(&receipt).as_bytes());
+        assert_eq!(held.read_journal(request.job)?, receipt);
+        assert!(!path.join(STAGE_NAME).try_exists()?);
+        assert_eq!(fs::read(path.join(request.final_name))?, b"a");
         Ok(())
     }
 

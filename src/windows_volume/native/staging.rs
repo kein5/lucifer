@@ -351,6 +351,10 @@ impl CheckpointStore for ResumedStore<'_> {
 }
 
 #[cfg(test)]
+pub(super) static RESYNC_INTENT: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
 pub(super) static AFTER_RENAME: std::sync::OnceLock<fn() -> !> = std::sync::OnceLock::new();
 
 impl PublicationStore for ResumedStore<'_> {
@@ -369,7 +373,10 @@ impl PublicationStore for ResumedStore<'_> {
             if end < bytes.len() {
                 self.journal.set_len(end as u64)?;
             }
-            self.journal.sync_all()?;
+            let sync = File::sync_all;
+            #[cfg(test)]
+            let sync = RESYNC_INTENT.get().copied().unwrap_or(sync);
+            sync(&self.journal)?;
             return self.check_locked();
         }
         let (mut bytes, end) = self.read_replayed(&digest, Publication::Staging)?;
