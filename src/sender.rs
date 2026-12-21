@@ -3,7 +3,7 @@ pub mod linux;
 #[cfg(any(target_os = "linux", windows))]
 mod stdio;
 #[cfg(any(target_os = "linux", windows))]
-pub use stdio::StartedPush;
+pub use stdio::{StartedPush, StdioError};
 #[cfg(windows)]
 pub mod windows;
 

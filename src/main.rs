@@ -399,18 +399,25 @@ fn remote(value: &OsStr) -> Option<(&str, &str)> {
 #[cfg(target_os = "linux")]
 fn agent_failure(error: control::AgentError) -> ExitCode {
     use control::AgentError::{Exchange, Prepare, Transfer};
-    use lucifer_xfer::{agent::PrepareError, sender::linux::rooted::StdioError};
-    let source = match error {
-        Exchange(error) => return failure(error),
-        control::AgentError::Push(error) => return push_failure(error),
-        Prepare(PrepareError::Denied) => return diagnostic(3, "transfer denied"),
-        Prepare(PrepareError::Io(_)) => return diagnostic(9, "cannot prepare transfer"),
-        Transfer(StdioError::OutcomeUnknown(_)) => {
-            return unknown(4, "pull completion unconfirmed");
-        }
-        Prepare(PrepareError::Sender(error)) | Transfer(StdioError::Source(error)) => error,
-    };
-    source_failure(source, "pull")
+    use lucifer_xfer::agent::PrepareError;
+    match error {
+        Exchange(error) => failure(error),
+        control::AgentError::Push(error) => push_failure(error),
+        Prepare(PrepareError::Denied) => diagnostic(3, "transfer denied"),
+        Prepare(PrepareError::Io(_)) => diagnostic(9, "cannot prepare transfer"),
+        Prepare(PrepareError::Sender(error)) => source_failure(error, "pull"),
+        Transfer(error) => sender_failure(error, "pull"),
+    }
+}
+
+#[cfg(any(target_os = "linux", all(windows, test)))]
+fn sender_failure(error: lucifer_xfer::sender::StdioError, operation: &str) -> ExitCode {
+    use lucifer_xfer::sender::StdioError;
+
+    match error {
+        StdioError::Source(error) => source_failure(error, operation),
+        StdioError::OutcomeUnknown(_) => unknown(4, &format!("{operation} completion unconfirmed")),
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -519,7 +526,7 @@ fn failure(error: std::io::Error) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, test)))]
 fn unknown(code: u8, message: &str) -> ExitCode {
     let _ = writeln!(std::io::stderr(), "xfer: unknown: {message}");
     ExitCode::from(code)
@@ -801,8 +808,7 @@ fn push_result(
     }
     let status = finish(child, input, transfer.is_ok());
     match transfer {
-        Err(StdioError::Source(error)) => source_failure(error, "push"),
-        Err(StdioError::OutcomeUnknown(_)) => unknown(4, "push completion unconfirmed"),
+        Err(error) => sender_failure(error, "push"),
         Ok(()) => complete(
             pending,
             status.err().map(|_| "SSH shutdown failed after completion"),
@@ -1053,4 +1059,22 @@ fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
         return ExitCode::from(4);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn pull_sender_distinguishes_source_change_from_unconfirmed_completion() {
+    use lucifer_xfer::sender::{SourceError, StdioError};
+
+    assert_eq!(
+        sender_failure(StdioError::Source(SourceError::Changed), "pull"),
+        ExitCode::from(10)
+    );
+    assert_eq!(
+        sender_failure(
+            StdioError::OutcomeUnknown(std::io::ErrorKind::UnexpectedEof.into()),
+            "pull"
+        ),
+        ExitCode::from(4)
+    );
 }
