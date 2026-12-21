@@ -178,7 +178,7 @@ fn run<T, E: From<io::Error>, F>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         env,
@@ -293,15 +293,24 @@ mod tests {
         transfer: Transfer,
         operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<T>,
     ) -> io::Result<(T, io::Result<()>)> {
+        run_with_attempt(mode, transfer, ATTEMPT, operation)
+    }
+
+    pub(crate) fn run_with_attempt<T, E: From<io::Error>>(
+        mode: &str,
+        transfer: Transfer,
+        attempt: Attempt,
+        operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
+    ) -> Result<(T, io::Result<()>), E> {
         with_peer(mode, |child, greeting| {
-            exchange(child, greeting, Some((transfer, ATTEMPT)), operation)
+            exchange(child, greeting, Some((transfer, attempt)), operation)
         })
     }
 
-    fn with_peer<T>(
+    fn with_peer<T, E: From<io::Error>>(
         mode: &str,
-        operation: impl FnOnce(Child, Instant) -> io::Result<T>,
-    ) -> io::Result<T> {
+        operation: impl FnOnce(Child, Instant) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut child = Child::spawn(
             &Account::current()?,
             &env::current_exe()?,
