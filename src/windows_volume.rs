@@ -296,11 +296,22 @@ mod native {
         /// Lock the private destination parent without waiting. Its `.lucifer/lock`
         /// must already exist. Contention is `WouldBlock`.
         pub fn lock<'a>(&'a self, account: &'a Account) -> io::Result<LockedReceiverParent<'a>> {
-            let anchor = self
-                .ancestors
+            LockedReceiverParent::open(self.anchor(), &self.parent, account)
+        }
+
+        /// Lock the existing private parent for a new pull. Create missing
+        /// `.lucifer/lock` metadata as needed. Contention is `WouldBlock`.
+        pub fn lock_for_new_pull<'a>(
+            &'a self,
+            account: &'a Account,
+        ) -> io::Result<LockedReceiverParent<'a>> {
+            LockedReceiverParent::open_or_create(self.anchor(), &self.parent, account)
+        }
+
+        fn anchor(&self) -> BorrowedHandle<'_> {
+            self.ancestors
                 .last()
-                .map_or(self.root.as_handle(), AsHandle::as_handle);
-            LockedReceiverParent::open(anchor, &self.parent, account)
+                .map_or(self.root.as_handle(), AsHandle::as_handle)
         }
     }
 
