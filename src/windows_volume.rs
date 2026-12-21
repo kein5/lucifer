@@ -91,7 +91,7 @@ mod native {
             reconcile::{Action, Binding, Direction, Record, reconcile},
         },
         sender::windows::{RootedSource, StdioError},
-        windows_account::{Account, random_bytes},
+        windows_account::{Account, generate_push_principals, random_bytes},
         windows_acl::{require_ancestor_acl, require_private_acl},
     };
     use std::{
@@ -533,6 +533,7 @@ mod native {
     pub enum ProfileError {
         MissingAgentDirectory,
         MissingIndexDirectory,
+        Setup(io::Error),
         Path(io::Error),
         Open(ProfileLocation, io::Error),
         Acl(ProfileLocation, io::Error),
@@ -568,7 +569,23 @@ mod native {
 
         /// Read the current setup without creating or repairing missing entries.
         pub fn inspect(&self, account: &Account) -> io::Result<AgentConfiguration> {
-            let dir = self.agent_directory();
+            Self::inspect_directory(self.agent_directory(), account)
+        }
+
+        pub fn configure(
+            account: &Account,
+            request: Option<Access>,
+            confirm: impl FnOnce() -> io::Result<()>,
+        ) -> Result<AgentConfiguration, ProfileError> {
+            ProfilePath::open_verified(account)?
+                .configure(account, request, confirm)
+                .map_err(ProfileError::Setup)
+        }
+
+        fn inspect_directory(
+            dir: BorrowedHandle<'_>,
+            account: &Account,
+        ) -> io::Result<AgentConfiguration> {
             require_private_acl(dir, account)?;
             let _root = open_private_child(dir, "root", ChildKind::Directory, account)?;
             let principals = open_private_child(dir, "principals", ChildKind::Source, account)?;
@@ -1019,6 +1036,50 @@ mod native {
             require_ancestor_acl(path.profile(), account)
                 .map_err(|error| ProfileError::Acl(ProfileLocation::Profile, error))?;
             Ok(path)
+        }
+
+        fn configure(
+            &self,
+            account: &Account,
+            request: Option<Access>,
+            confirm: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<AgentConfiguration> {
+            let profile = self.profile();
+            child::require_absent(profile, child::SETUP).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("inspect {} before retrying setup: {error}", child::SETUP),
+                )
+            })?;
+            if let Some(dir) = child::open_agent_directory(profile)? {
+                let config = ProfileChain::inspect_directory(dir.as_handle(), account)?;
+                if request.is_some_and(|access| access != config.access) {
+                    return Err(io::Error::other("access differs, refusing to replace"));
+                }
+                return Ok(config);
+            }
+            let access = request.ok_or(io::ErrorKind::NotFound)?;
+            confirm()?;
+            let ids = generate_push_principals()?;
+            let dir = child::create_setup(profile, account)?;
+            let mut principals = create_private_file(dir.as_handle(), "principals", account)?;
+            principals.write_all(&ids.initiator)?;
+            principals.write_all(&ids.agent)?;
+            principals.sync_all()?;
+            drop(principals);
+            let mut policy = create_private_file(dir.as_handle(), "access", account)?;
+            writeln!(policy, "{}", access.label())?;
+            policy.sync_all()?;
+            drop(policy);
+            let config = ProfileChain::inspect_directory(dir.as_handle(), account)?;
+            if config.access != access
+                || config.ids.initiator != ids.initiator
+                || config.ids.agent != ids.agent
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            child::rename_noreplace(profile, &dir, ".xfer-agent")?;
+            Ok(config)
         }
 
         fn open_agent(self, account: &Account) -> Result<ProfileChain, ProfileError> {
