@@ -116,6 +116,9 @@ mod tests {
         stdout.write_all(&[2; 16])?;
         stdout.flush()?;
         assert_eq!(io::stdin().read(&mut [0])?, 0);
+        if mode == "hold-stdout" {
+            thread::sleep(Duration::from_secs(10));
+        }
         if mode == "extra" {
             stdout.write_all(b"!")?;
             stdout.flush()?;
@@ -181,6 +184,13 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
         Ok(())
+    }
+
+    #[test]
+    fn import_times_out_when_the_peer_keeps_stdout_open_after_configuration() {
+        let error = run("hold-stdout").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "SSH shutdown timeout after 5s");
     }
 
     #[test]
