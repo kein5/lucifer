@@ -15,7 +15,10 @@ index returns 8 before SSH starts. Neither command creates a transfer record.
 
 ## Split at owned handles
 
-The agent, copy CLI, inspect and push binding acceptance remain Linux-only.
+On Windows, `xfer agent --stdio` accepts import and inspect over pipes.
+It replies to valid base copy requests with status 8. It returns the base
+hello and exits with code 8 for incompatible versions or features.
+The copy CLI, full `--dry-run` operation and push binding acceptance remain Linux-only.
 Linux and Windows share progress negotiation and record decoding.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT

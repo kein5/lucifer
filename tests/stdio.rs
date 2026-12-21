@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -56,6 +56,7 @@ fn agent_rejects_incompatible_hello_before_reading_a_request() {
     assert_eq!(output.stdout, HELLO);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn hashed_push_requires_a_matching_greeting_and_a_complete_digest() {
     let hash = b"\0\0\0\x06XFER\x01\x25";
