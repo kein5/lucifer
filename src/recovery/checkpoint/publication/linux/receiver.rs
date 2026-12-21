@@ -11,17 +11,14 @@ use crate::recovery::{
     checkpoint::{
         batch::{ReceiveError, STREAM_BATCH},
         confirmation,
-        publication::{PARTIAL_PREFIX, StdioError},
+        publication::{StdioError, stage_record},
     },
     journal::{self, header},
     reconcile::Direction,
 };
 use std::io;
 
-const MAGIC: &[u8; 4] = b"LST1";
-const NAME: usize = PARTIAL_PREFIX.len() + 32;
-const BODY: usize = MAGIC.len() + NAME + 8 + 8;
-pub const STAGE_BYTES: usize = BODY + 32;
+pub use stage_record::STAGE_BYTES;
 
 #[derive(Debug)]
 pub enum ReceiveNewError {
@@ -332,46 +329,29 @@ pub struct ReceiverHeader<'a> {
 
 /// Append the Linux stage identity to LJB1. The checksum covers both records.
 pub fn encode(request: &Binding, canonical: &[u8], name: &str, file: &File) -> io::Result<Vec<u8>> {
-    stage::partial_name(name)?;
-    let identity = StageIdentity::from(&file.metadata()?);
-    let mut bytes = header::encode(request, canonical)?;
-    bytes.reserve_exact(STAGE_BYTES);
-    bytes.extend(MAGIC);
-    bytes.extend_from_slice(name.as_bytes());
-    bytes.extend(identity.device.to_be_bytes());
-    bytes.extend(identity.inode.to_be_bytes());
-    bytes.extend(blake3::hash(&bytes).as_bytes());
-    Ok(bytes)
+    stage_record::encode(request, canonical, name, || {
+        let identity = StageIdentity::from(&file.metadata()?);
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&identity.device.to_be_bytes());
+        bytes[8..].copy_from_slice(&identity.inode.to_be_bytes());
+        Ok(bytes)
+    })
 }
 
 /// Return the saved binding for LinuxStore to compare with the authenticated request
 /// before reopening the stage and checking its identity.
 pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
-    let invalid = io::ErrorKind::InvalidData;
-    let job = header::decode(bytes)?;
-    let consumed = job.consumed + STAGE_BYTES;
-    let (body, checksum) = bytes
-        .get(..consumed)
-        .ok_or(invalid)?
-        .split_last_chunk::<32>()
-        .ok_or(invalid)?;
-    if blake3::hash(body).as_bytes() != checksum {
-        return Err(invalid.into());
-    }
-    let fields = body[job.consumed..].strip_prefix(MAGIC).ok_or(invalid)?;
-    let (fields, inode) = fields.split_last_chunk::<8>().ok_or(invalid)?;
-    let (name, device) = fields.split_last_chunk::<8>().ok_or(invalid)?;
-    let name = std::str::from_utf8(name).map_err(|_| invalid)?;
-    stage::partial_name(name).map_err(|_| invalid)?;
+    let saved = stage_record::decode(bytes)?;
+    let (device, inode) = saved.identity.split_at(8);
     Ok(ReceiverHeader {
-        binding: job.binding,
-        manifest: job.manifest,
-        name,
+        binding: saved.binding,
+        manifest: saved.manifest,
+        name: saved.name,
         identity: StageIdentity {
-            device: u64::from_be_bytes(*device),
-            inode: u64::from_be_bytes(*inode),
+            device: u64::from_be_bytes(device.try_into().unwrap()),
+            inode: u64::from_be_bytes(inode.try_into().unwrap()),
         },
-        consumed,
+        consumed: saved.consumed,
     })
 }
 
@@ -379,6 +359,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
 mod tests {
     use super::super::tests::{LocalDir, Log, create_fixture, fixture_binding};
     use super::*;
+    use crate::recovery::checkpoint::publication::PARTIAL_PREFIX;
     use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
 
@@ -1022,6 +1003,12 @@ mod tests {
         assert!(saved.binding == request);
         assert_eq!(saved.name, name);
         assert!(saved.identity == identity);
+        let start = header::decode(&bytes)?.consumed;
+        let mut expected = b"LST1".to_vec();
+        expected.extend(name.as_bytes());
+        expected.extend(identity.device.to_be_bytes());
+        expected.extend(identity.inode.to_be_bytes());
+        assert_eq!(&bytes[start..saved.consumed - 32], expected);
         assert_eq!(
             journal::replay(saved.manifest.layout(), 0, &bytes[saved.consumed..])?.recorded,
             [0]
@@ -1051,7 +1038,7 @@ mod tests {
         assert!(decode(&spliced).is_err());
         let mut invalid = bytes.to_vec();
         let (body, checksum) = invalid.split_last_chunk_mut::<32>().unwrap();
-        body[header_len + MAGIC.len()] = b'/';
+        body[header_len + b"LST1".len()] = b'/';
         *checksum = *blake3::hash(body).as_bytes();
         assert!(matches!(decode(&invalid), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         Ok(())
