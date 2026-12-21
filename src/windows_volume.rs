@@ -7,8 +7,8 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    ChildKind, IndexChain, LockedJob, OpenPushError, ParentLock, PendingJob, ProfileChain,
-    ProfileError, ProfileLocation, VolumeRoot, open_child, open_private_child,
+    ChildKind, IndexChain, LockedJob, OpenPushError, ParentLock, PendingJob, PlanPushError,
+    ProfileChain, ProfileError, ProfileLocation, VolumeRoot, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -265,6 +265,12 @@ mod native {
         SavedPushMismatch,
     }
 
+    #[derive(Debug)]
+    pub enum PlanPushError {
+        Index(io::Error),
+        Source(crate::sender::SourceError),
+    }
+
     impl PendingJob<'_> {
         pub fn job(&self) -> u128 {
             self.id
@@ -320,6 +326,27 @@ mod native {
             self.state
                 .record_start(|marker| self.index.append(marker))?;
             Ok(self)
+        }
+
+        pub fn plan_push(
+            &self,
+            source: &job_format::WindowsPushSource,
+            alias: &str,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<RootedSource<'static>, PlanPushError> {
+            if self.index.name != job_name(&source.request(alias, remote)) {
+                return Err(PlanPushError::Index(io::ErrorKind::InvalidInput.into()));
+            }
+            if self.state.retry(expected).map_err(PlanPushError::Index)?
+                != job_format::Retry::Transfer
+            {
+                return Err(PlanPushError::Index(io::ErrorKind::AlreadyExists.into()));
+            }
+            self.index.recheck().map_err(PlanPushError::Index)?;
+            source
+                .plan(expected.as_ref())
+                .map_err(PlanPushError::Source)
         }
 
         /// Supply the authenticated binding and attempt from request 1.

@@ -1380,7 +1380,7 @@ mod tests {
 
     #[test]
     fn interrupted_push_keeps_the_lock_and_reopens_for_query() {
-        use super::super::ProfilePath;
+        use super::super::{PlanPushError, ProfilePath};
         use crate::sender::{Error::Transport, SourceError::Send, windows::StdioError};
         use crate::{
             job_format::{JobState, Retry, WindowsPushSource},
@@ -1411,7 +1411,17 @@ mod tests {
         let open = || chain.open_push(&account, &source, "host", "in/file", None, principals);
         let (job, _) = open().unwrap();
         let attempt = job.new_attempt().unwrap();
-        let file = source.plan(None).unwrap();
+        assert!(matches!(
+            job.plan_push(&source, "host", "out/file", None),
+            Err(PlanPushError::Index(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            job.plan_push(&source, "host", "in/file", Some([0; 32])),
+            Err(PlanPushError::Source(crate::sender::SourceError::Plan(
+                crate::plan::Error::ExpectationMismatch
+            )))
+        ));
+        let file = job.plan_push(&source, "host", "in/file", None).unwrap();
         let binding = Binding {
             job: job.job(),
             initiator: principals.initiator,
@@ -1433,14 +1443,9 @@ mod tests {
 
         let (job, _) = open().unwrap();
         assert!(matches!(job.state(), JobState::Requested));
+        let file = job.plan_push(&source, "host", "in/file", None).unwrap();
         let (locked, transfer) = job
-            .push_over_stdio(
-                &binding,
-                attempt,
-                source.plan(None).unwrap(),
-                &mut io::empty(),
-                &mut output,
-            )
+            .push_over_stdio(&binding, attempt, file, &mut io::empty(), &mut output)
             .unwrap();
         assert!(
             matches!(transfer, Err(StdioError::Source(Send(Transport(e)))) if e.kind() == io::ErrorKind::UnexpectedEof)
@@ -1456,6 +1461,10 @@ mod tests {
         fs::remove_file(path.join("dir/file.txt")).unwrap();
         let (job, retry) = open().unwrap();
         assert_eq!(retry, Retry::Query);
+        assert!(matches!(
+            job.plan_push(&source, "host", "in/file", None),
+            Err(PlanPushError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
         let saved = job.state().plan().unwrap().unwrap();
         assert!(saved.binding == binding);
         assert_eq!(
