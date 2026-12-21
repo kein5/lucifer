@@ -1,12 +1,20 @@
 use super::{
-    LockedReceiverParent, ReceiverHeader, StageFile, child, full_size_information, journal_io,
-    receiver,
+    LockedReceiverParent, ReceiverHeader, StageFile, append_receipt, child, full_size_information,
+    journal_io, receiver, stage_record,
 };
-use crate::recovery::checkpoint::{CheckpointStore, Coordinator, batch::StageStore};
+use crate::manifest::Digest;
+use crate::recovery::checkpoint::{
+    CheckpointStore, Coordinator,
+    batch::StageStore,
+    publication::{PublicationStore, RenameError, RenamePermit},
+};
 use crate::recovery::{
     self, Bitmap, RecoveryError, journal::receiver::Publication, readback, reconcile::Binding,
 };
-use std::{fs::File, io};
+use std::{
+    fs::File,
+    io::{self, Seek, SeekFrom, Write},
+};
 
 impl LockedReceiverParent<'_> {
     /// Reopen and flush the stage for an unexpired intent, then verify all bytes.
@@ -41,11 +49,12 @@ impl LockedReceiverParent<'_> {
 
     /// Resume a staging job with a fresh authenticated attempt nonce.
     /// Keep the journal and stage open until the coordinator drops.
+    /// Commit publishes under this lock. A later name collision is a conflict.
     pub fn resume_receiver(
         &self,
         request: &Binding<'_>,
         nonce: u128,
-    ) -> Result<Coordinator<impl StageStore + '_>, RecoveryError> {
+    ) -> Result<Coordinator<impl StageStore + PublicationStore + '_>, RecoveryError> {
         let (store, map, generation) = self.resume_with_sync(request, File::sync_all)?;
         Ok(Coordinator::new(store, map, generation, nonce))
     }
@@ -60,6 +69,7 @@ impl LockedReceiverParent<'_> {
         let file = child::open_journal(self.metadata(), &name, self.account)?;
         let bytes = journal_io::read_journal(&file)?;
         let (header, replay) = self.replay_bound(&bytes, request)?;
+        let saved = bytes[..header.consumed].to_vec();
         if !journal_io::current_journal(&file)? {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
@@ -100,6 +110,8 @@ impl LockedReceiverParent<'_> {
             name,
             layout,
             final_name: request.final_name.to_owned(),
+            header: saved,
+            intent: None,
         };
         Ok((store, map, generation))
     }
@@ -173,17 +185,57 @@ pub(super) struct ResumedStore<'a> {
     name: String,
     layout: crate::layout::Layout,
     final_name: String,
+    header: Vec<u8>,
+    intent: Option<Vec<u8>>,
 }
 
 impl ResumedStore<'_> {
     fn recheck(&self) -> io::Result<()> {
-        self.parent.check_staging(&self.stage, &self.final_name)?;
+        self.check_locked()?;
+        child::require_absent(self.parent.parent(), &self.final_name)
+    }
+
+    fn check_locked(&self) -> io::Result<()> {
+        self.parent.recheck()?;
+        self.stage.recheck(self.parent.account)?;
+        self.check_journal()
+    }
+
+    fn check_published(&self) -> io::Result<()> {
+        self.parent.recheck()?;
+        self.stage
+            .recheck_renamed(&self.final_name, self.parent.account)?;
+        self.check_journal()
+    }
+
+    fn check_journal(&self) -> io::Result<()> {
         child::recheck_final(
             self.parent.metadata(),
             &self.name,
             &self.journal,
             self.parent.account,
         )
+    }
+
+    fn read_complete(&self, digest: &Digest) -> io::Result<Vec<u8>> {
+        (&self.journal).rewind()?;
+        let bytes = journal_io::read_journal(&self.journal)?;
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        if !bytes.starts_with(&self.header) {
+            return Err(invalid());
+        }
+        let header = stage_record::decode(&bytes)?;
+        let replay = receiver::replay(&bytes, header.consumed, &header.manifest)?;
+        if header.consumed != self.header.len()
+            || replay.publication != Publication::Staging
+            || replay.valid_end != bytes.len()
+            || replay.checkpoints.recorded.len() != self.layout.count() as usize
+            || header.manifest.file_digest() != digest
+            || header.identity != self.stage.identity()?
+        {
+            return Err(invalid());
+        }
+        Ok(bytes)
     }
 }
 
@@ -210,5 +262,59 @@ impl CheckpointStore for ResumedStore<'_> {
     fn sync_journal(&mut self) -> io::Result<()> {
         self.journal.sync_all()?;
         self.recheck()
+    }
+}
+
+impl PublicationStore for ResumedStore<'_> {
+    fn finish_writes(&mut self) -> io::Result<&mut File> {
+        self.check_locked()?;
+        Ok(self.stage.file_mut())
+    }
+
+    fn sync_intent(&mut self, digest: Digest) -> io::Result<()> {
+        self.check_locked()?;
+        let mut bytes = self.read_complete(&digest)?;
+        let end = bytes.len() as u64;
+        if end + journal_io::remaining_journal_bytes(0) > journal_io::max_journal_bytes() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let checksum = blake3::Hasher::new()
+            .update(&bytes)
+            .update(b"LCI1")
+            .update(&digest)
+            .finalize();
+        let intent = [b"LCI1".as_slice(), &digest, checksum.as_bytes()].concat();
+        let mut journal = &self.journal;
+        journal.seek(SeekFrom::Start(end))?;
+        journal.write_all(&intent)?;
+        journal.sync_all()?;
+        self.check_locked()?;
+        bytes.extend(intent);
+        self.intent = Some(bytes);
+        Ok(())
+    }
+
+    fn rename_noreplace(&mut self, _: RenamePermit) -> Result<(), RenameError> {
+        self.check_locked().map_err(RenameError::Unpublished)?;
+        let Err(error) = self.stage.rename_held(&self.final_name) else {
+            return Ok(());
+        };
+        match self.check_locked() {
+            Ok(()) => Err(RenameError::Unpublished(error)),
+            Err(_) => Err(RenameError::Unknown(error)),
+        }
+    }
+
+    fn sync_publication(&mut self) -> io::Result<()> {
+        self.check_published()?;
+        self.stage.file().sync_all()
+    }
+
+    fn sync_receipt(&mut self) -> io::Result<()> {
+        let prefix = self.intent.take().ok_or(io::ErrorKind::InvalidInput)?;
+        self.check_published()?;
+        append_receipt(&self.journal, &prefix, false, File::sync_all)?;
+        self.journal.sync_all()?;
+        self.check_published()
     }
 }
