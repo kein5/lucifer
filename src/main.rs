@@ -2089,7 +2089,13 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
                 )
             },
         );
-        (code, output, job.unwrap())
+        let job = job.unwrap_or_else(|| {
+            panic!(
+                "pull did not start ({code:?}): {}",
+                String::from_utf8_lossy(&output)
+            )
+        });
+        (code, output, job)
     };
 
     let (code, output, job) = run_start(true);
