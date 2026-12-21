@@ -20,13 +20,13 @@ fn agent_stdio_rejects_nul_on_either_side() {
         (Stdio::null(), Stdio::piped()),
         (Stdio::piped(), Stdio::null()),
     ] {
-        let status = Command::new(env::current_exe().unwrap())
+        let output = Command::new(env::current_exe().unwrap())
             .args(["--exact", "agent_stdio_rejects_nul_on_either_side"])
             .env(PROBE, "1")
             .stdin(stdin)
             .stdout(stdout)
-            .status()
+            .output()
             .unwrap();
-        assert_eq!(status.code(), Some(CHILD_VERIFIED));
+        assert_eq!(output.status.code(), Some(CHILD_VERIFIED), "{output:?}");
     }
 }
