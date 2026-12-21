@@ -900,7 +900,7 @@ fn query<T: HandleInfo>(file: BorrowedHandle<'_>) -> io::Result<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{ChildKind, open_child};
     use crate::{
         windows_account::Account,
@@ -3389,6 +3389,25 @@ mod tests {
         assert_eq!(fs::read(agent.join("principals"))?, pair);
         assert_eq!(fs::read(agent.join("access"))?, b"read-create\n");
         Ok(())
+    }
+
+    pub(crate) fn serve_test_pull(payload: &[u8]) -> io::Result<()> {
+        let scratch = Scratch::new("pipe-pull");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        super::super::ProfilePath::open_path(path)
+            .unwrap()
+            .configure(
+                &Account::current()?,
+                Some(crate::account_format::Access::Read),
+                || Ok(()),
+            )?;
+        let (account, chain) = open_test_agent(path)?;
+        let root = chain.open_pull_root(&account)?.unwrap();
+        create_private_file(root.as_handle(), "data", &account)?.write_all(payload)?;
+        drop(root);
+        let (input, output) = crate::windows_pipe::agent_stdio()?;
+        crate::control::serve_from(input, output, || Ok((account, chain)))
     }
 
     fn open_test_agent(path: &Path) -> io::Result<(Account, super::super::ProfileChain)> {
