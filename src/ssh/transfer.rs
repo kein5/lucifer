@@ -71,26 +71,40 @@ pub enum PushStatus {
     Complete(io::Result<()>),
     Conflict,
     InsufficientSpace,
+    /// The receiver ran out of space during recovery. Publication is still unknown.
+    RecoveryInsufficientSpace,
     Failed(StdioError),
 }
 
-pub(crate) fn push<T, E: From<io::Error>>(
+#[derive(Debug)]
+pub(crate) enum PushFailure {
+    Recovery(io::Error),
+    Transfer(StdioError),
+}
+
+impl From<StdioError> for PushFailure {
+    fn from(error: StdioError) -> Self {
+        Self::Transfer(error)
+    }
+}
+
+pub(crate) fn push<T, E: From<io::Error>, F: Into<PushFailure>>(
     account: &Account,
     alias: &str,
     expected: Option<Digest>,
     attempt: Attempt,
-    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
 ) -> Result<(T, PushStatus), E> {
     let (child, greeting) = connect(account, alias)?;
     push_exchange(child, greeting, expected, attempt, operation)
 }
 
-fn push_exchange<T, E: From<io::Error>>(
+fn push_exchange<T, E: From<io::Error>, F: Into<PushFailure>>(
     child: Child,
     greeting: Instant,
     expected: Option<Digest>,
     attempt: Attempt,
-    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
 ) -> Result<(T, PushStatus), E> {
     use crate::sender::{Error::Transport, SourceError::Send};
     let (job, result) = run(
@@ -101,18 +115,30 @@ fn push_exchange<T, E: From<io::Error>>(
     )?;
     let (child, error) = match result {
         Exchange::Complete(shutdown) => return Ok((job, PushStatus::Complete(shutdown))),
-        Exchange::Failed(child, error) => (child, error),
+        Exchange::Failed(child, error) => (child, error.into()),
     };
-    let status = if matches!(&error, StdioError::Source(Send(Transport(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
-    {
-        match child.wait(Instant::now() + std::time::Duration::from_secs(1)) {
-            Ok(6) => PushStatus::Conflict,
-            Ok(7) => PushStatus::InsufficientSpace,
-            _ => PushStatus::Failed(error),
+    let wait = |child: Child| child.wait(Instant::now() + std::time::Duration::from_secs(1));
+    let status = match error {
+        PushFailure::Recovery(e) if e.kind() == io::ErrorKind::UnexpectedEof => match wait(child) {
+            Ok(7) => PushStatus::RecoveryInsufficientSpace,
+            _ => PushStatus::Failed(StdioError::OutcomeUnknown(e)),
+        },
+        PushFailure::Transfer(StdioError::Source(Send(Transport(e))))
+            if e.kind() == io::ErrorKind::UnexpectedEof =>
+        {
+            match wait(child) {
+                Ok(6) => PushStatus::Conflict,
+                Ok(7) => PushStatus::InsufficientSpace,
+                _ => PushStatus::Failed(StdioError::Source(Send(Transport(e)))),
+            }
         }
-    } else {
-        let _ = child.terminate();
-        PushStatus::Failed(error)
+        other => {
+            let _ = child.terminate();
+            PushStatus::Failed(match other {
+                PushFailure::Recovery(e) => StdioError::OutcomeUnknown(e),
+                PushFailure::Transfer(e) => e,
+            })
+        }
     };
     Ok((job, status))
 }

@@ -61,6 +61,17 @@ impl StartedPush<'_> {
         output: &mut impl Write,
         #[cfg(target_os = "linux")] open_source: impl FnOnce() -> Result<RootedSource<'a>, Error>,
     ) -> Result<(), StdioError> {
+        #[cfg(windows)]
+        let open_source = || self.source.plan(None);
+        self.resume(input, output, open_source)
+    }
+
+    fn resume<'a>(
+        &self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+        open_source: impl FnOnce() -> Result<RootedSource<'a>, Error>,
+    ) -> Result<(), StdioError> {
         if self
             .query(input, output)
             .map_err(StdioError::OutcomeUnknown)?
@@ -68,8 +79,6 @@ impl StartedPush<'_> {
         {
             return Ok(());
         }
-        #[cfg(windows)]
-        let open_source = || self.source.plan(None);
         RootedSource::resume_staged_push(
             self.attempt,
             &self.plan.manifest,
@@ -79,9 +88,27 @@ impl StartedPush<'_> {
         )
     }
 
+    #[cfg(windows)]
+    pub(crate) fn resume_for_ssh(
+        self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), crate::ssh::PushFailure> {
+        use crate::ssh::PushFailure;
+        let mut recovering = true;
+        self.resume(input, output, || {
+            recovering = false;
+            self.source.plan(None)
+        })
+        .map_err(|error| match error {
+            StdioError::OutcomeUnknown(e) if recovering => PushFailure::Recovery(e),
+            other => PushFailure::Transfer(other),
+        })
+    }
+
     /// Start SSH with the account and alias of the locked request, then
     /// resume over its streams. Request 1 carries the saved expected digest.
-    /// [`StdioError::OutcomeUnknown`] stays in [`crate::ssh::PushStatus::Failed`].
+    /// Receiver exit 7 during recovery leaves publication unconfirmed.
     #[cfg(windows)]
     pub fn resume_over_ssh(self) -> io::Result<crate::ssh::PushStatus> {
         let (account, alias) = (self.account, self.alias);
@@ -92,7 +119,7 @@ impl StartedPush<'_> {
             expected,
             attempt,
             |mut input, mut output| {
-                Ok::<_, io::Error>(((), self.resume_over_stdio(&mut input, &mut output)))
+                Ok::<_, io::Error>(((), self.resume_for_ssh(&mut input, &mut output)))
             },
         )
         .map(|((), status)| status)
