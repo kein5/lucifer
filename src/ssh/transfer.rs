@@ -238,6 +238,18 @@ mod tests {
             }
         } else if mode.starts_with("pull-") {
             assert_eq!(&request, PULL_HELLO);
+            if mode == "pull-inner-mixed" {
+                stdout.write_all(PULL_HELLO)?;
+                stdout.flush()?;
+                let mut inner = [0; 10];
+                stdin.read_exact(&mut inner)?;
+                assert_eq!(&inner, b"\0\0\0\x06XFER\x01\x03");
+                stdout.write_all(&10u32.to_be_bytes())?;
+                stdout.write_all(b"\0\0\0\x06XFER\x01\x05")?;
+                stdout.flush()?;
+                assert_eq!(stdin.read(&mut [0])?, 0);
+                process::exit(0);
+            }
         } else {
             assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
         }
@@ -440,6 +452,27 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
         }
+    }
+
+    #[test]
+    fn pull_rejects_mixed_inner_hello_after_agreed_records() -> io::Result<()> {
+        let (pulled, shutdown) = run_with(
+            "pull-inner-mixed",
+            Transfer::Pull,
+            |mut input, mut output| {
+                Ok(crate::control::initiate_pull(
+                    &mut input,
+                    &mut output,
+                    Attempt { job: 1, nonce: 2 },
+                    "data",
+                ))
+            },
+        )?;
+        shutdown?;
+        let error = pulled.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(crate::control::is_unsupported_hello(&error));
+        Ok(())
     }
 }
 
