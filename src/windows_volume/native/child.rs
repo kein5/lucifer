@@ -462,6 +462,7 @@ enum Operation<'a> {
     ProfileDirectory,
     Existing(ChildKind, Option<&'a Account>),
     OpenJob(&'a Account),
+    OpenJournal(&'a Account),
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
     OpenStage(&'a Account),
@@ -470,6 +471,14 @@ enum Operation<'a> {
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
+}
+
+pub(super) fn open_journal(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<File> {
+    open(parent, name, Operation::OpenJournal(account))
 }
 
 pub(super) fn open_job(
@@ -560,7 +569,9 @@ fn try_open(
         Operation::OpenJob(account) | Operation::OpenStage(account) => {
             (ChildKind::File, Some(account), None, None)
         }
-        Operation::InspectStage(account) => (ChildKind::Source, Some(account), None, None),
+        Operation::InspectStage(account) | Operation::OpenJournal(account) => {
+            (ChildKind::Source, Some(account), None, None)
+        }
         Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
@@ -582,7 +593,7 @@ fn try_open(
     let (disposition, expected, write_access) = match descriptor {
         Some(_) if kind == ChildKind::Directory => (FILE_CREATE, FILE_CREATED, 0),
         Some(_) => (FILE_CREATE, FILE_CREATED, FILE_WRITE_DATA),
-        None if stage || matches!(operation, Operation::OpenJob(_)) => {
+        None if stage || matches!(operation, Operation::OpenJob(_) | Operation::OpenJournal(_)) => {
             (FILE_OPEN, FILE_OPENED, FILE_WRITE_DATA)
         }
         None => (FILE_OPEN, FILE_OPENED, 0),

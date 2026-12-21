@@ -44,3 +44,45 @@ pub(crate) fn read_journal(file: &File) -> io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+#[cfg(windows)]
+pub(crate) fn sync_correction(
+    mut file: &File,
+    prefix: &[u8],
+    layout: crate::layout::Layout,
+    request: &crate::recovery::reconcile::Binding<'_>,
+    generation: u64,
+    good: &mut dyn Iterator<Item = u32>,
+) -> io::Result<()> {
+    use crate::recovery::Bitmap;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut verified = Bitmap::new(layout.count(), request.job, request.manifest_id);
+    let mut missing = layout.count();
+    for index in good {
+        verified.set(index, true);
+        missing -= 1;
+    }
+    let end = prefix.len() as u64;
+    if end + correction_bytes(layout) + remaining_journal_bytes(missing) > max_journal_bytes() {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    let mut record = [
+        b"LCS1".as_slice(),
+        &generation.to_be_bytes(),
+        &verified.bits,
+    ]
+    .concat();
+    let checksum = blake3::Hasher::new()
+        .update(prefix)
+        .update(&record)
+        .finalize();
+    record.extend(checksum.as_bytes());
+    if file.stream_position()? != end {
+        file.set_len(end)?;
+        file.sync_all()?;
+        file.seek(SeekFrom::Start(end))?;
+    }
+    file.write_all(&record)?;
+    file.sync_all()
+}
