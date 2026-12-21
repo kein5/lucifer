@@ -3640,7 +3640,11 @@ pub(super) mod tests {
             manifest::{self, Manifest, wire},
             push_binding::Principals,
             recovery::{
-                checkpoint::{SourceConfirmation, batch::Request, confirmation},
+                checkpoint::{
+                    SourceConfirmation,
+                    batch::{Attempt, Request},
+                    confirmation,
+                },
                 reconcile::Action,
             },
         };
@@ -3667,6 +3671,24 @@ pub(super) mod tests {
         };
         let digest = *blake3::hash(b"abc").as_bytes();
         let hash = Some(digest);
+        let invalid = || chain.open_pull(&account, &destination, "bad alias", "out/file", hash);
+        let pull = invalid()
+            .unwrap()
+            .0
+            .new_pull(&destination, "bad alias", principals, "out/file", hash)
+            .unwrap();
+        let (lock, result) = pull.transfer_over_ssh();
+        assert!(matches!(
+            result,
+            Err(NewPullError::Handshake(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(
+            matches!(invalid(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(lock);
+        assert_eq!(invalid().unwrap().1, Retry::Transfer);
+        assert!(!metadata.try_exists().unwrap());
+
         let open = || chain.open_pull(&account, &destination, "host", "out/file", hash);
 
         let (job, retry) = open().unwrap();
@@ -3714,7 +3736,41 @@ pub(super) mod tests {
         let (job, retry) = open().unwrap();
         assert_eq!(retry, Retry::Transfer);
         assert!(matches!(job.state(), JobState::Requested));
-        let pull = job
+        let mut pull = job
+            .new_pull(&destination, "host", principals, "out/file", hash)
+            .unwrap();
+        let mut stale = pull.attempt();
+        stale.nonce ^= 1;
+        let hello = b"\0\0\0\x06XFER\x01\x03";
+        let identity = |attempt: Attempt| {
+            let mut identity = attempt.job.to_be_bytes().to_vec();
+            identity.extend(attempt.nonce.to_be_bytes());
+            identity.extend(1u64.to_be_bytes());
+            identity
+        };
+        let request = |attempt: Attempt| {
+            let body = [&identity(attempt)[..], b"\x02out/file"].concat();
+            [&hello[..], &49u32.to_be_bytes(), &body].concat()
+        };
+        let accepted = |attempt: Attempt| {
+            [&hello[..], &41u32.to_be_bytes(), &identity(attempt), b"\0"].concat()
+        };
+        assert!(matches!(
+            pull.transfer_over_stdio(&mut accepted(stale).as_slice(), &mut output),
+            Err(NewPullError::Handshake(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(output, request(pull.attempt()));
+        assert!(!metadata.try_exists().unwrap());
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(pull);
+        output.clear();
+
+        let (job, retry) = open().unwrap();
+        assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(job.state(), JobState::Requested));
+        let mut pull = job
             .new_pull(&destination, "host", principals, "out/file", hash)
             .unwrap();
         let attempt = pull.attempt();
@@ -3730,7 +3786,7 @@ pub(super) mod tests {
             },
         )
         .unwrap();
-        let mut replies = Vec::new();
+        let mut replies = accepted(attempt);
         wire::write(&mut replies, attempt, 2, &manifest).unwrap();
         replies.extend([&sent[4..], &3u32.to_be_bytes(), b"abc"].concat());
         let confirmed = SourceConfirmation {
@@ -3740,14 +3796,18 @@ pub(super) mod tests {
         confirmation::write(&mut replies, 3, confirmed).unwrap();
         chunk::finish(&mut sent, attempt, 1).unwrap();
         let mut input = replies.as_slice();
-        let (lock, result) = pull.receive_over_stdio(&mut input, &mut output);
+        let result = pull.transfer_over_stdio(&mut input, &mut output);
         assert_eq!(result.unwrap(), digest);
         assert!(
             matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
         );
-        drop(lock);
+        drop(pull);
         assert!(input.is_empty());
-        let mut done = output.strip_prefix(sent.as_slice()).unwrap();
+        let mut done = output
+            .strip_prefix(request(attempt).as_slice())
+            .unwrap()
+            .strip_prefix(sent.as_slice())
+            .unwrap();
         confirmation::read_completion(&mut done, attempt, 3, digest).unwrap();
         assert!(done.is_empty());
         assert_eq!(fs::read(path.join("destination/file")).unwrap(), b"abc");

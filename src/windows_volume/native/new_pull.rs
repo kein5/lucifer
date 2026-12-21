@@ -1,5 +1,6 @@
 use super::{LockedJob, PendingJob, PullDestinationChain, job_name};
 use crate::{
+    control::progress::Transfer,
     job_format::{Retry, WindowsPullDestination},
     manifest::{Digest, Manifest, wire},
     push_binding::Principals,
@@ -13,13 +14,13 @@ use crate::{
 };
 use std::io::{self, Read, Write};
 
-/// An unstarted pull with the attempt for request 1. Send and authenticate
-/// request 1 with this attempt before supplying its streams.
+/// An unstarted pull with the attempt for request 1.
 #[must_use = "dropping the new pull releases the index lock"]
 pub struct NewPull<'j, 'r> {
     job: PendingJob<'j>,
     attempt: Attempt,
     destination: &'r WindowsPullDestination,
+    alias: &'r str,
     principals: Principals<'r>,
     remote: &'r str,
     expected: Option<Digest>,
@@ -28,6 +29,8 @@ pub struct NewPull<'j, 'r> {
 /// After a receive error, release the returned lock and reopen the job before retrying.
 #[derive(Debug)]
 pub enum NewPullError {
+    /// SSH setup or request 1 failed. Nothing was saved.
+    Handshake(io::Error),
     /// The request, saved hash, job state or attempt failed. Nothing was sent.
     Index(io::Error),
     /// Manifest 2 was unreadable or missed the expected hash. Nothing changed.
@@ -44,13 +47,19 @@ pub enum NewPullError {
     Commit(StdioError),
 }
 
+impl From<io::Error> for NewPullError {
+    fn from(error: io::Error) -> Self {
+        Self::Handshake(error)
+    }
+}
+
 impl<'j> PendingJob<'j> {
     /// Draw a fresh attempt for an unstarted pull with the same saved hash.
     /// Supply a validated alias and remote path and the authenticated principals.
     pub fn new_pull<'r>(
         self,
         destination: &'r WindowsPullDestination,
-        alias: &str,
+        alias: &'r str,
         principals: Principals<'r>,
         remote: &'r str,
         expected: Option<Digest>,
@@ -66,6 +75,7 @@ impl<'j> PendingJob<'j> {
             attempt: self.new_attempt().map_err(NewPullError::Index)?,
             job: self,
             destination,
+            alias,
             principals,
             remote,
             expected,
@@ -76,6 +86,34 @@ impl<'j> PendingJob<'j> {
 impl<'j> NewPull<'j, '_> {
     pub fn attempt(&self) -> Attempt {
         self.attempt
+    }
+
+    /// Start SSH with the account and alias of the locked request and send
+    /// request 1, then receive as [`Self::receive_over_stdio`] does. Return the
+    /// file digest and the SSH shutdown result separately.
+    pub fn transfer_over_ssh(
+        mut self,
+    ) -> (
+        LockedJob<'j>,
+        Result<(Digest, io::Result<()>), NewPullError>,
+    ) {
+        let result = crate::ssh::transfer(
+            self.job.index.account,
+            self.alias,
+            Transfer::Pull,
+            self.attempt,
+            |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),
+        );
+        (self.job.index, result)
+    }
+
+    pub(super) fn transfer_over_stdio(
+        &mut self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<Digest, NewPullError> {
+        crate::control::initiate_pull(input, output, self.attempt, self.remote)?;
+        self.receive(input, output)
     }
 
     /// Supply the streams after request 1. Check manifest 2 against the

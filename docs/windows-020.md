@@ -50,6 +50,11 @@ interface and no dummy implementation of a missing safety operation. Keep
 Linux openat2, descriptor checks, directory sync and renameat2 unchanged.
 Enable each CLI direction only after its entire recovery path passes.
 
+On Windows, `NewPull::transfer_over_ssh` uses the alias from the locked
+request and one attempt for progress records, request 1 and manifest 2.
+It returns the index lock even on failure. After DONE 3, it returns the
+file digest and the SSH shutdown result separately.
+
 ## Resolve and keep the object
 
 1. Get the primary account SID with GetTokenInformation(TokenUser), refuse
