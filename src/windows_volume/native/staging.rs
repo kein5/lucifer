@@ -2,6 +2,7 @@ use super::{
     LockedReceiverParent, ReceiverHeader, StageFile, child, full_size_information, journal_io,
     receiver,
 };
+use crate::recovery::checkpoint::{CheckpointStore, Coordinator, batch::StageStore};
 use crate::recovery::{
     self, Bitmap, RecoveryError, journal::receiver::Publication, readback, reconcile::Binding,
 };
@@ -34,14 +35,26 @@ impl LockedReceiverParent<'_> {
         &self,
         request: &Binding<'_>,
     ) -> Result<(StageFile<'_>, Bitmap, u64), RecoveryError> {
-        self.resume_with_sync(request, File::sync_all)
+        let (store, map, generation) = self.resume_with_sync(request, File::sync_all)?;
+        Ok((store.stage, map, generation))
+    }
+
+    /// Resume a staging job with a fresh authenticated attempt nonce.
+    /// Keep the journal and stage open until the coordinator drops.
+    pub fn resume_receiver(
+        &self,
+        request: &Binding<'_>,
+        nonce: u128,
+    ) -> Result<Coordinator<impl StageStore + '_>, RecoveryError> {
+        let (store, map, generation) = self.resume_with_sync(request, File::sync_all)?;
+        Ok(Coordinator::new(store, map, generation, nonce))
     }
 
     pub(super) fn resume_with_sync(
         &self,
         request: &Binding<'_>,
         sync: impl Fn(&File) -> io::Result<()>,
-    ) -> Result<(StageFile<'_>, Bitmap, u64), RecoveryError> {
+    ) -> Result<(ResumedStore<'_>, Bitmap, u64), RecoveryError> {
         self.recheck()?;
         let name = format!("job-{:032x}", request.job);
         let file = child::open_journal(self.metadata(), &name, self.account)?;
@@ -52,7 +65,7 @@ impl LockedReceiverParent<'_> {
         }
         let check = || child::recheck_final(self.metadata(), &name, &file, self.account);
         let layout = header.manifest.layout();
-        let resumed = self.recover_replayed(
+        let (stage, map, generation) = self.recover_replayed(
             (header, replay),
             request,
             |end| {
@@ -80,7 +93,15 @@ impl LockedReceiverParent<'_> {
             },
         )?;
         check()?;
-        Ok(resumed)
+        let store = ResumedStore {
+            parent: self,
+            stage,
+            journal: file,
+            name,
+            layout,
+            final_name: request.final_name.to_owned(),
+        };
+        Ok((store, map, generation))
     }
 
     /// Pass a bounded, unexpired journal read under this lock and the authenticated request.
@@ -142,5 +163,52 @@ impl LockedReceiverParent<'_> {
         self.recheck()?;
         stage.recheck(self.account)?;
         child::require_absent(self.parent(), final_name)
+    }
+}
+
+pub(super) struct ResumedStore<'a> {
+    parent: &'a LockedReceiverParent<'a>,
+    stage: StageFile<'a>,
+    journal: File,
+    name: String,
+    layout: crate::layout::Layout,
+    final_name: String,
+}
+
+impl ResumedStore<'_> {
+    fn recheck(&self) -> io::Result<()> {
+        self.parent.check_staging(&self.stage, &self.final_name)?;
+        child::recheck_final(
+            self.parent.metadata(),
+            &self.name,
+            &self.journal,
+            self.parent.account,
+        )
+    }
+}
+
+impl StageStore for ResumedStore<'_> {
+    fn stage(&mut self) -> &mut (impl io::Seek + io::Write) {
+        self.stage.file_mut()
+    }
+}
+
+impl CheckpointStore for ResumedStore<'_> {
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.recheck()?;
+        self.stage.file().sync_all()
+    }
+
+    fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
+        use io::Write;
+
+        self.recheck()?;
+        let record = recovery::journal::encode(self.layout, generation, indices)?;
+        self.journal.write_all(&record)
+    }
+
+    fn sync_journal(&mut self) -> io::Result<()> {
+        self.journal.sync_all()?;
+        self.recheck()
     }
 }
