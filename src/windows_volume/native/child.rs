@@ -3667,12 +3667,19 @@ pub(super) mod tests {
         )
         .unwrap();
         let mut output = Vec::new();
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut output);
         assert!(matches!(
-            pull.receive_over_stdio(&mut replies.as_slice(), &mut output),
-            Err(NewPullError::Manifest(wire::ReadError::Manifest(_)))
+            result,
+            Err(NewPullError::Manifest(wire::ReadError::Manifest(
+                manifest::Error::ExpectationMismatch
+            )))
         ));
         assert!(output.is_empty());
         assert!(!metadata.try_exists().unwrap());
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(lock);
 
         let (job, retry) = open().unwrap();
         assert_eq!(retry, Retry::Transfer);
@@ -3703,7 +3710,12 @@ pub(super) mod tests {
         confirmation::write(&mut replies, 3, confirmed).unwrap();
         chunk::finish(&mut sent, attempt, 1).unwrap();
         let mut input = replies.as_slice();
-        pull.receive_over_stdio(&mut input, &mut output).unwrap();
+        let (lock, result) = pull.receive_over_stdio(&mut input, &mut output);
+        assert_eq!(result.unwrap(), digest);
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(lock);
         assert!(input.is_empty());
         let mut done = output.strip_prefix(sent.as_slice()).unwrap();
         confirmation::read_completion(&mut done, attempt, 3, digest).unwrap();
@@ -3721,6 +3733,30 @@ pub(super) mod tests {
             job.new_pull(&destination, "host", principals, "out/file", hash),
             Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
+
+        let collision = || {
+            chain
+                .open_pull(&account, &destination, "host", "other", None)
+                .unwrap()
+        };
+        let pull = collision()
+            .0
+            .new_pull(&destination, "host", principals, "other", None)
+            .unwrap();
+        let mut replies = Vec::new();
+        wire::write(&mut replies, pull.attempt(), 2, &manifest).unwrap();
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut Vec::new());
+        assert!(
+            matches!(result, Err(NewPullError::Create(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        drop(lock);
+        let (job, retry) = collision();
+        assert_eq!(retry, Retry::Query);
+        assert!(matches!(
+            job.new_pull(&destination, "host", principals, "other", None),
+            Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(path.join("destination/file")).unwrap(), b"abc");
     }
 
     fn set_acl(path: &Path, extra: &str) {

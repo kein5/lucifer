@@ -1363,19 +1363,26 @@ mod native {
 
         /// Supply the authenticated binding. Saving a plan does not authorize a start.
         pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
+            self.save_plan_locked(binding, canonical)?;
+            Ok(self)
+        }
+
+        fn save_plan_locked(&mut self, binding: &Binding, canonical: &[u8]) -> io::Result<()> {
             self.state
                 .save_plan(self.id, binding, canonical, |bytes| match bytes {
                     Some(bytes) => self.index.append(bytes),
                     None => self.index.recheck(),
-                })?;
-            Ok(self)
+                })
         }
 
         /// Keep the returned lock through transfer. Query a started job before retrying.
         pub fn record_start(mut self) -> io::Result<Self> {
-            self.state
-                .record_start(|marker| self.index.append(marker))?;
+            self.record_start_locked()?;
             Ok(self)
+        }
+
+        fn record_start_locked(&mut self) -> io::Result<()> {
+            self.state.record_start(|marker| self.index.append(marker))
         }
 
         pub fn plan_push(

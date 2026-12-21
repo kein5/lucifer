@@ -1,4 +1,4 @@
-use super::{PendingJob, PullDestinationChain, job_name};
+use super::{LockedJob, PendingJob, PullDestinationChain, job_name};
 use crate::{
     job_format::{Retry, WindowsPullDestination},
     manifest::{Digest, Manifest, wire},
@@ -25,7 +25,7 @@ pub struct NewPull<'j, 'r> {
     expected: Option<Digest>,
 }
 
-/// Every error releases the index lock. Reopen the job and follow its retry route.
+/// After a receive error, release the returned lock and reopen the job before retrying.
 #[derive(Debug)]
 pub enum NewPullError {
     /// The request, saved hash, job state or attempt failed. Nothing was sent.
@@ -61,6 +61,7 @@ impl<'j> PendingJob<'j> {
         if self.state.retry(expected).map_err(NewPullError::Index)? != Retry::Transfer {
             return Err(NewPullError::Index(io::ErrorKind::AlreadyExists.into()));
         }
+        self.index.recheck().map_err(NewPullError::Index)?;
         Ok(NewPull {
             attempt: self.new_attempt().map_err(NewPullError::Index)?,
             job: self,
@@ -72,7 +73,7 @@ impl<'j> PendingJob<'j> {
     }
 }
 
-impl NewPull<'_, '_> {
+impl<'j> NewPull<'j, '_> {
     pub fn attempt(&self) -> Attempt {
         self.attempt
     }
@@ -80,51 +81,54 @@ impl NewPull<'_, '_> {
     /// Supply the streams after request 1. Check manifest 2 against the
     /// expected hash before touching the destination, then lock its parent,
     /// save the plan and start record, receive and commit with completion 3.
+    /// Keep the returned index lock through SSH shutdown and status reporting.
     pub fn receive_over_stdio(
-        self,
+        mut self,
         input: &mut impl Read,
         output: &mut impl Write,
-    ) -> Result<(), NewPullError> {
-        let Self {
-            job,
-            attempt,
-            destination,
-            principals,
-            remote,
-            expected,
-        } = self;
+    ) -> (LockedJob<'j>, Result<Digest, NewPullError>) {
+        let result = self.receive(input, output);
+        (self.job.index, result)
+    }
+
+    fn receive(
+        &mut self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<Digest, NewPullError> {
+        let attempt = self.attempt;
+        let expected = self.expected;
         let canonical =
             wire::read(input, attempt, 2, expected.as_ref()).map_err(NewPullError::Manifest)?;
         let manifest = Manifest::parse(&canonical, expected.as_ref())
             .map_err(|error| NewPullError::Manifest(wire::ReadError::Manifest(error)))?;
-        let chain = PullDestinationChain::open(destination).map_err(NewPullError::Destination)?;
+        let chain =
+            PullDestinationChain::open(self.destination).map_err(NewPullError::Destination)?;
         let held = chain
-            .lock_for_new_pull(job.index.account)
+            .lock_for_new_pull(self.job.index.account)
             .map_err(NewPullError::Destination)?;
         let request = Binding {
             job: attempt.job,
-            initiator: principals.initiator,
-            agent: principals.agent,
+            initiator: self.principals.initiator,
+            agent: self.principals.agent,
             direction: Direction::Pull,
-            source: remote.as_bytes(),
+            source: self.remote.as_bytes(),
             parent: held.parent_id(),
             final_name: chain.leaf(),
             manifest_id: manifest.id(),
             expected,
             no_replace: true,
         };
-        let started = job
-            .save_plan(&request, &canonical)
-            .and_then(PendingJob::record_start)
+        self.job
+            .save_plan_locked(&request, &canonical)
+            .and_then(|()| self.job.record_start_locked())
             .map_err(NewPullError::Start)?;
-        let result = held
-            .create_receiver(&request, &canonical, attempt.nonce)
+        held.create_receiver(&request, &canonical, attempt.nonce)
             .map_err(NewPullError::Create)?
             .receive_all(&manifest, &mut *input, &mut *output)
             .map_err(NewPullError::Receive)?
             .commit_over_stdio(&manifest, expected.as_ref(), 3, input, output)
-            .map_err(NewPullError::Commit);
-        drop(started);
-        result
+            .map_err(NewPullError::Commit)?;
+        Ok(*manifest.file_digest())
     }
 }
