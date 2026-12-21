@@ -1290,29 +1290,63 @@ mod tests {
             layout::Layout,
             manifest::{self, Manifest},
             recovery::{
-                checkpoint::publication::Error,
-                journal,
+                checkpoint::{SourceConfirmation, batch::Attempt, publication::Error},
+                journal::{self, receiver::Publication},
                 reconcile::{Action, Binding, Direction},
             },
             windows_volume::LockedReceiverParent,
         };
 
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Child, Stdio},
+        };
+
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
         const CHILD: &str = "LUCIFER_TEST_PULL_RENAME";
-        const RENAMED: i32 = 73;
+        const READY: &str = "lucifer-pull-renamed";
         let account = Account::current()?;
         let (scratch, anchor) = receiver_fixture("pull-rename", CHILD, &account)?;
         if scratch.is_some() {
-            let status = Command::new(std::env::current_exe()?)
+            let mut child = Reap(Command::new(std::env::current_exe()?)
                 .arg("--exact")
                 .arg("windows_volume::native::child::tests::pull_retries_failed_flushes_after_exit_at_rename")
+                .arg("--nocapture")
                 .env(CHILD, std::process::id().to_string())
-                .status()?;
-            assert_eq!(status.code(), Some(RENAMED));
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?);
+            let stdout = child.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                match lines.next().transpose()? {
+                    Some(line) if line == READY => break,
+                    Some(_) => {}
+                    None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                }
+            }
+            assert!(child.0.try_wait()?.is_none());
+            assert!(matches!(
+                LockedReceiverParent::open(anchor.as_handle(), "destination", &account),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+            ));
+            child.0.kill()?;
+            let status = child.0.wait()?;
+            assert!(!status.success());
+            assert_ne!(status.code(), Some(73));
         }
         let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
         let layout = Layout::new(1).unwrap();
         let digest = *blake3::hash(b"a").as_bytes();
         let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
         let request = Binding {
             job: 1,
             initiator: b"alice",
@@ -1321,25 +1355,42 @@ mod tests {
             source: b"source",
             parent: held.parent_id(),
             final_name: "result",
-            manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+            manifest_id: manifest.id(),
             expected: None,
             no_replace: true,
         };
         let name = format!("job-{:032x}", request.job);
         if scratch.is_none() {
-            let stage = StageFile::create(held.parent(), 0xab, &account)?;
-            stage.file().write_all(b"a")?;
-            stage.file().sync_all()?;
-            let mut intent = stage.receiver_header(&request, &canonical)?;
-            intent.extend(journal::encode(layout, 1, &[0])?);
-            intent.extend(b"LCI1");
-            intent.extend(digest);
-            intent.extend(blake3::hash(&intent).as_bytes());
-            let mut file = create_private_file(held.metadata(), &name, &account)?;
-            file.write_all(&intent)?;
-            file.sync_all()?;
-            let _published = stage.rename_noreplace(request.final_name)?;
-            std::process::exit(RENAMED);
+            {
+                let stage = StageFile::create(held.parent(), 0xab, &account)?;
+                stage.file().write_all(b"a")?;
+                stage.file().sync_all()?;
+                let mut file = create_private_file(held.metadata(), &name, &account)?;
+                file.write_all(&stage.receiver_header(&request, &canonical)?)?;
+                file.write_all(&journal::encode(layout, 1, &[0])?)?;
+                file.sync_all()?;
+            }
+            let attempt = Attempt {
+                job: request.job,
+                nonce: 42,
+            };
+            let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
+            let confirmed = SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            };
+            super::super::staging::AFTER_RENAME
+                .set(|| {
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout, "\n{READY}").unwrap();
+                    stdout.flush().unwrap();
+                    drop(stdout);
+                    let _ = io::stdin().read(&mut [0]);
+                    std::process::exit(73);
+                })
+                .unwrap();
+            receiver.commit(&manifest, Some(confirmed), None).unwrap();
+            panic!("commit returned before the parent killed the receiver");
         }
 
         assert_eq!(
@@ -1347,6 +1398,9 @@ mod tests {
             Action::FinishSync
         );
         let intent = held.read_journal(request.job)?;
+        let (_, replay) = held.replay(&intent, &request)?;
+        assert_eq!(replay.publication, Publication::Intent);
+        assert_eq!(replay.valid_end, intent.len());
         let mut receipt = intent.clone();
         receipt.extend(b"LCR1");
         receipt.extend(blake3::hash(&receipt).as_bytes());
