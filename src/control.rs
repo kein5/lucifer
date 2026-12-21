@@ -33,7 +33,6 @@ use std::io::{self, ErrorKind, Read, Write};
 pub mod inspect;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
 pub mod progress;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::serve_from;
