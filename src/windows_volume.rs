@@ -9,7 +9,8 @@ mod listing;
 pub use native::{
     AgentConfiguration, ChildKind, IndexChain, LockedJob, LockedReceiverParent, OpenPushError,
     ParentLock, PendingJob, PlanPushError, PreparedPush, ProfileChain, ProfileError,
-    ProfileLocation, TransferPushError, VolumeRoot, open_child, open_private_child,
+    ProfileLocation, TransferPushError, VolumeRoot, inspect_local_destination, open_child,
+    open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -209,6 +210,29 @@ mod native {
         fn drop(&mut self) {
             let _ = self.file.unlock();
         }
+    }
+
+    /// Check a local pull destination without creating transfer records.
+    /// Check again under the receiver lock before transferring.
+    pub fn inspect_local_destination(path: &Path, account: &Account) -> io::Result<()> {
+        let (drive, name) =
+            crate::windows_path::resolve_local(path)?.ok_or(io::ErrorKind::InvalidInput)?;
+        let mut parts = name.split('/');
+        let leaf = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
+        let directory = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
+        let root = VolumeRoot::open(drive)?;
+        let mut ancestors = Vec::<File>::new();
+        for part in parts {
+            let parent = ancestors
+                .last()
+                .map_or(root.as_handle(), AsHandle::as_handle);
+            ancestors.push(open_child(parent, part, ChildKind::Directory)?);
+        }
+        let anchor = ancestors
+            .last()
+            .map_or(root.as_handle(), AsHandle::as_handle);
+        let parent = open_private_child(anchor, directory, ChildKind::Directory, account)?;
+        child::require_absent(parent.as_handle(), leaf)
     }
 
     /// An existing private destination parent and its locked metadata directory.
