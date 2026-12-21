@@ -13,8 +13,9 @@ use lucifer_xfer::{
 };
 #[cfg(all(windows, test))]
 use lucifer_xfer::{
+    job_format::{Retry, WindowsPullDestination},
     manifest::Digest,
-    windows_volume::{NewPullError, ResumePullError as PullReceiveError},
+    windows_volume::{NewPullError, OpenPullError, ResumePullError as PullReceiveError},
 };
 use lucifer_xfer::{valid_alias, valid_name};
 #[cfg(target_os = "linux")]
@@ -1470,6 +1471,95 @@ fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
 }
 
 #[cfg(all(windows, test))]
+fn write_pull(
+    output: &mut impl Write,
+    destination: &WindowsPullDestination,
+    alias: &str,
+    remote: &str,
+    expected: Option<Digest>,
+) -> ExitCode {
+    use lucifer_xfer::{
+        control::MAX_NAME,
+        push_binding::Principals,
+        windows_account::Account,
+        windows_volume::{IndexChain, ProfileError},
+    };
+
+    if remote.len() > MAX_NAME {
+        let _ = writeln!(output, "xfer: pull source name is too long");
+        return ExitCode::from(2);
+    }
+    let Ok(account) = Account::current() else {
+        let _ = writeln!(output, "xfer: unknown: cannot identify current account");
+        return ExitCode::from(9);
+    };
+    let mut missing_setup = || {
+        let _ = writeln!(
+            output,
+            "xfer: no setup for {alias}; run xfer setup --import {alias} first"
+        );
+        ExitCode::from(8)
+    };
+    let chain = match IndexChain::open(&account) {
+        Ok(chain) => chain,
+        Err(ProfileError::MissingIndexDirectory) => return missing_setup(),
+        Err(_) => {
+            let _ = writeln!(output, "xfer: unknown: cannot open the pending copy index");
+            return ExitCode::from(9);
+        }
+    };
+    let (job, retry) = match chain.open_pull(&account, destination, alias, remote, expected) {
+        Ok(opened) => opened,
+        Err(error) => return write_pull_open_error(output, error),
+    };
+    let pair = match (chain.push_principals(&account, alias), retry) {
+        (Ok(Some(pair)), _) => pair,
+        (_, Retry::Query) => {
+            let _ = writeln!(output, "xfer: unknown: pull completion unconfirmed");
+            return ExitCode::from(4);
+        }
+        (Ok(None), Retry::Transfer) => return missing_setup(),
+        (Err(_), Retry::Transfer) => {
+            let _ = writeln!(
+                output,
+                "xfer: cannot read pull principals; check the imported setup"
+            );
+            return ExitCode::from(9);
+        }
+    };
+    let principals = Principals {
+        initiator: &pair.initiator,
+        agent: &pair.agent,
+    };
+    match retry {
+        Retry::Transfer => write_new_pull(
+            output,
+            job.new_pull(destination, alias, principals, remote, expected),
+        ),
+        Retry::Query => write_recovered_pull(
+            output,
+            job.recover_started_pull(destination, alias, principals, remote, expected),
+        ),
+    }
+}
+
+#[cfg(all(windows, test))]
+fn write_pull_open_error(output: &mut impl Write, error: OpenPullError) -> ExitCode {
+    let (code, message) = match error {
+        OpenPullError::Index(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            (6, "unknown: copy already in progress")
+        }
+        OpenPullError::Index(_) => (9, "unknown: cannot open the pending copy index"),
+        OpenPullError::HashConflict { started: true } => {
+            (6, "unknown: --hash conflicts with saved plan")
+        }
+        OpenPullError::HashConflict { started: false } => (6, "--hash conflicts with saved plan"),
+    };
+    let _ = writeln!(output, "xfer: {message}");
+    ExitCode::from(code)
+}
+
+#[cfg(all(windows, test))]
 fn write_new_pull(
     output: &mut impl Write,
     pull: Result<lucifer_xfer::windows_volume::NewPull<'_, '_>, NewPullError>,
@@ -1632,6 +1722,55 @@ fn pull_completion_reports_confirmed_publication_and_returns_other_errors() {
         let expected = format!("{result:?}");
         let returned = pull_completion(Err(result)).expect_err("not completed");
         assert_eq!(format!("{returned:?}"), expected);
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pull_rejects_an_oversized_remote_name_as_usage_error() {
+    let destination =
+        WindowsPullDestination::resolve(r"destination\file".as_ref(), r"C:\".as_ref()).unwrap();
+    let name = "x".repeat(lucifer_xfer::control::MAX_NAME + 1);
+    let mut output = Vec::new();
+    assert_eq!(
+        write_pull(&mut output, &destination, "host", &name, None),
+        ExitCode::from(2)
+    );
+    assert_eq!(output, b"xfer: pull source name is too long\n");
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pull_open_failure_keeps_started_conflicts_unknown() {
+    use std::io::ErrorKind;
+    for (error, expected, code) in [
+        (
+            OpenPullError::HashConflict { started: true },
+            "xfer: unknown: --hash conflicts with saved plan\n",
+            6,
+        ),
+        (
+            OpenPullError::HashConflict { started: false },
+            "xfer: --hash conflicts with saved plan\n",
+            6,
+        ),
+        (
+            OpenPullError::Index(ErrorKind::WouldBlock.into()),
+            "xfer: unknown: copy already in progress\n",
+            6,
+        ),
+        (
+            OpenPullError::Index(ErrorKind::InvalidData.into()),
+            "xfer: unknown: cannot open the pending copy index\n",
+            9,
+        ),
+    ] {
+        let mut output = Vec::new();
+        let returned = write_pull_open_error(&mut output, error);
+        assert_eq!(
+            (String::from_utf8(output).unwrap(), returned),
+            (expected.to_owned(), ExitCode::from(code))
+        );
     }
 }
 
