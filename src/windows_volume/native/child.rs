@@ -2995,6 +2995,12 @@ pub(super) mod tests {
             chain.open_push(&account, &source, "host", remote, None, principals)
         };
 
+        let existing =
+            |expected| chain.existing_push_retry(&account, &source, "host", "in/file", expected);
+        let request = source.request("host", "in/file");
+        assert_eq!(existing(None).unwrap(), None);
+        assert!(chain.lock_job(&account, &request).unwrap().is_none());
+
         let (job, retry) = open("in/file", principals).unwrap();
         let id = job.job();
         assert_eq!(retry, Retry::Transfer);
@@ -3016,6 +3022,7 @@ pub(super) mod tests {
             no_replace: true,
         };
         drop(job.save_plan(&binding, &encoded).unwrap());
+        assert_eq!(existing(None).unwrap(), Some(Retry::Transfer));
         let add_hash = || {
             chain.open_push(
                 &account,
@@ -3037,12 +3044,16 @@ pub(super) mod tests {
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
         drop(job.record_start().unwrap());
+        assert_eq!(existing(None).unwrap(), Some(Retry::Query));
+        assert!(matches!(
+            existing(Some([7; 32])),
+            Err(OpenPushError::HashConflict { started: true })
+        ));
         assert!(matches!(
             add_hash(),
             Err(OpenPushError::HashConflict { started: true })
         ));
 
-        let request = source.request("host", "in/file");
         let (job, retry) = open("in/file", principals).unwrap();
         assert_eq!((job.job(), retry), (id, Retry::Query));
         assert!(
