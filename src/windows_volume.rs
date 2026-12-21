@@ -577,6 +577,20 @@ mod native {
         Acl(ProfileLocation, io::Error),
     }
 
+    impl From<ProfileError> for io::Error {
+        fn from(error: ProfileError) -> Self {
+            match error {
+                ProfileError::MissingAgentDirectory | ProfileError::MissingIndexDirectory => {
+                    io::ErrorKind::NotFound.into()
+                }
+                ProfileError::Setup(error)
+                | ProfileError::Path(error)
+                | ProfileError::Open(_, error)
+                | ProfileError::Acl(_, error) => error,
+            }
+        }
+    }
+
     struct ProfilePath {
         root: VolumeRoot,
         ancestors: Vec<File>,

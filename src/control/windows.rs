@@ -4,6 +4,8 @@ use crate::{
     windows_volume::{ProfileChain, ProfileError},
 };
 
+pub(super) type OpenProfile = Result<(Account, ProfileChain), ProfileError>;
+
 /// Serve one exchange for the current account. Only import, inspect and the base
 /// feature are negotiated. Any other hello gets the base hello and fails. Base copy
 /// requests get status 8 without opening the profile. Import opens it after the
@@ -11,16 +13,8 @@ use crate::{
 /// when it cannot.
 pub fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
     serve_from(input, output, || {
-        let account = Account::current()?;
-        let chain = ProfileChain::open(&account).map_err(|error| match error {
-            ProfileError::MissingAgentDirectory | ProfileError::MissingIndexDirectory => {
-                io::Error::from(ErrorKind::NotFound)
-            }
-            ProfileError::Setup(error)
-            | ProfileError::Path(error)
-            | ProfileError::Open(_, error)
-            | ProfileError::Acl(_, error) => error,
-        })?;
+        let account = Account::current().map_err(ProfileError::Setup)?;
+        let chain = ProfileChain::open(&account)?;
         Ok((account, chain))
     })
 }
@@ -28,7 +22,7 @@ pub fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
 pub(crate) fn serve_from(
     mut input: impl Read,
     mut output: impl Write,
-    open: impl FnOnce() -> io::Result<(Account, ProfileChain)>,
+    open: impl FnOnce() -> OpenProfile,
 ) -> io::Result<()> {
     let hello = read_frame(&mut input)?;
     #[cfg(test)]
@@ -74,7 +68,7 @@ mod tests {
         out
     }
 
-    fn unopened() -> io::Result<(Account, ProfileChain)> {
+    fn unopened() -> OpenProfile {
         panic!("opened the profile")
     }
 
@@ -96,7 +90,7 @@ mod tests {
         ] {
             let mut output = Vec::new();
             let error = serve_from(input.as_slice(), &mut output, || {
-                Err(io::Error::new(kind, message))
+                Err(ProfileError::Setup(io::Error::new(kind, message)))
             })
             .unwrap_err();
             assert_eq!(error.kind(), kind);
@@ -116,7 +110,7 @@ mod tests {
             serve_from(
                 frames(&[inspect::HELLO, &body]).as_slice(),
                 &mut output,
-                || Err(io::Error::from(ErrorKind::NotFound)),
+                || Err(ProfileError::MissingAgentDirectory),
             )?;
             let refusal = [&body[..17], &[inspect::Refusal::Setup as u8]].concat();
             assert_eq!(output, frames(&[inspect::HELLO, &refusal]));
