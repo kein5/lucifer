@@ -733,3 +733,96 @@ fn locked_receiver_rehashes_staging_and_keeps_only_intact_recorded_chunks() -> s
     assert!(matches!(resume(), Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::AlreadyExists));
     Ok(())
 }
+
+#[test]
+fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
+    use lucifer_xfer::{
+        layout::Layout,
+        manifest::{self, Manifest},
+        recovery::{
+            journal, readback,
+            reconcile::{Binding, Direction},
+        },
+        windows_volume::{LockedReceiverParent, StageFile, create_private_file},
+    };
+
+    const CHILD: &str = "LUCIFER_TEST_INTENT_ROOT";
+    let account = Account::current()?;
+    let root = std::env::var_os(CHILD);
+    let fixture = root
+        .is_none()
+        .then(|| receiver_directory("intent", &account))
+        .transpose()?;
+    let anchor = if let Some(root) = root {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(3)
+            .open(root)?
+    } else {
+        let (scratch, anchor, _) = fixture.as_ref().unwrap();
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--exact", "reverify_intent_after_exit_before_rename"])
+            .env(CHILD, &scratch.0)
+            .status()?;
+        assert_eq!(status.code(), Some(74));
+        anchor.try_clone()?
+    };
+    let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+    let layout = Layout::new(1).unwrap();
+    let digest = *blake3::hash(b"a").as_bytes();
+    let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+    let request = Binding {
+        job: 1,
+        initiator: b"alice",
+        agent: b"bob",
+        direction: Direction::Pull,
+        source: b"source",
+        parent: held.parent_id(),
+        final_name: "result",
+        manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+        expected: Some(digest),
+        no_replace: true,
+    };
+    let Some((_, _, path)) = &fixture else {
+        let stage = StageFile::create(held.parent(), 42, &account)?;
+        stage.file().write_all(b"a")?;
+        stage.file().sync_all()?;
+        let mut intent = stage.receiver_header(&request, &canonical)?;
+        intent.extend(journal::encode(layout, 1, &[0])?);
+        intent.extend(b"LCI1");
+        intent.extend(digest);
+        intent.extend(blake3::hash(&intent).as_bytes());
+        let name = format!("job-{:032x}", request.job);
+        let mut file = create_private_file(held.metadata(), &name, &account)?;
+        file.write_all(&intent)?;
+        file.sync_all()?;
+        std::process::exit(74);
+    };
+    let intent = held.read_journal(request.job)?;
+    let (header, _) = held.replay(&intent, &request)?;
+    let verify = || held.reverify_intent(&request);
+    let stage = verify().unwrap();
+    assert_eq!(stage.identity()?, header.identity);
+    drop(stage);
+
+    let destination = path.join(request.final_name);
+    fs::write(&destination, b"other")?;
+    assert!(
+        matches!(verify(), Err(readback::Error::Io(e)) if e.kind() == ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(&destination)?, b"other");
+    fs::remove_file(&destination)?;
+
+    let partial = path.join(header.name);
+    fs::write(&partial, b"b")?;
+    assert!(matches!(verify(), Err(readback::Error::Digest)));
+    fs::rename(&partial, path.join("original"))?;
+    let replacement = StageFile::create(held.parent(), 42, &account)?;
+    replacement.file().write_all(b"a")?;
+    drop(replacement);
+    assert!(matches!(verify(), Err(readback::Error::Io(e)) if e.kind() == ErrorKind::InvalidData));
+    assert_eq!(held.read_journal(request.job)?, intent);
+    assert!(!destination.try_exists()?);
+    Ok(())
+}
