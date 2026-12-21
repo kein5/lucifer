@@ -573,18 +573,26 @@ fn locked_receiver_rehashes_staging_and_keeps_only_intact_recorded_chunks() -> s
         assert!(
             matches!(resume(), Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::InvalidData)
         );
-        assert_eq!(held.read_journal(request.job)?, torn);
-        File::options()
-            .write(true)
-            .open(&journal)?
-            .set_modified(SystemTime::now())?;
         let wrong = Binding {
             source: b"other",
             ..request
         };
         assert!(matches!(
             held.resume_staging(&wrong),
-            Err(RecoveryError::Binding(_))
+            Err(RecoveryError::Binding(
+                lucifer_xfer::recovery::reconcile::BindingError::Conflict
+            ))
+        ));
+        assert_eq!(held.read_journal(request.job)?, torn);
+        File::options()
+            .write(true)
+            .open(&journal)?
+            .set_modified(SystemTime::now())?;
+        assert!(matches!(
+            held.resume_staging(&wrong),
+            Err(RecoveryError::Binding(
+                lucifer_xfer::recovery::reconcile::BindingError::Conflict
+            ))
         ));
         assert_eq!(held.read_journal(request.job)?, torn);
 
