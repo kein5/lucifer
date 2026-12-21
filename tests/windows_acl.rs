@@ -58,6 +58,16 @@ fn set_acl(path: &Path, dacl: &str) {
     assert!(status.success());
 }
 
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let result = fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
 #[test]
 fn metadata_directory_is_exclusive_private_and_reserved() {
     use lucifer_xfer::windows_volume::{
@@ -67,15 +77,6 @@ fn metadata_directory_is_exclusive_private_and_reserved() {
     let account = Account::current().unwrap();
     let dir = std::env::temp_dir().join(format!("lucifer-metadata-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let result = fs::remove_dir_all(&self.0);
-            if !std::thread::panicking() {
-                result.unwrap();
-            }
-        }
-    }
     let scratch = Scratch(dir);
     let dir = &scratch.0;
     set_acl(dir, "D:P(A;;FA;;;USER)(A;OICIIO;FR;;;OTHER)");
@@ -278,4 +279,96 @@ fn ancestor_and_private_acls_distinguish_creation_from_replacement() {
     }
     set_acl(&fixture.0, PRIVATE);
     private().unwrap();
+}
+
+#[test]
+fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
+-> std::io::Result<()> {
+    use lucifer_xfer::{
+        layout::Layout,
+        manifest::{self, Manifest},
+        recovery::{
+            checkpoint::publication::stage_record,
+            journal::{self, receiver::Publication},
+            reconcile::{Binding, Direction},
+        },
+        windows_volume::{LockedReceiverParent, create_metadata_directory, create_private_file},
+    };
+
+    let account = Account::current()?;
+    let dir = std::env::temp_dir().join(format!("lucifer-receiver-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let scratch = Scratch(dir);
+    let anchor = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .share_mode(3)
+        .open(&scratch.0)?;
+    let path = scratch.0.join("destination");
+    fs::create_dir(&path)?;
+    set_acl(&path, PRIVATE);
+    {
+        let parent = open_private_child(
+            anchor.as_handle(),
+            "destination",
+            ChildKind::Directory,
+            &account,
+        )?;
+        let metadata = create_metadata_directory(parent.as_handle(), &account)?;
+        create_private_file(metadata.as_handle(), "lock", &account)?;
+    }
+    let acquire = || LockedReceiverParent::open(anchor.as_handle(), "destination", &account);
+    let held = acquire()?;
+    assert!(matches!(acquire(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+
+    let layout = Layout::new(1).unwrap();
+    let digest = *blake3::hash(b"a").as_bytes();
+    let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+    let request = Binding {
+        job: 1,
+        initiator: b"alice",
+        agent: b"bob",
+        direction: Direction::Push,
+        source: b"source",
+        parent: held.parent_id(),
+        final_name: "result",
+        manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+        expected: None,
+        no_replace: true,
+    };
+    let receipt = |binding: &Binding| -> std::io::Result<_> {
+        let name = format!(".lucifer-partial-{:032x}", 1);
+        let mut bytes = stage_record::encode(binding, &canonical, &name, || Ok([7; 16]))?;
+        bytes.extend(journal::encode(layout, 1, &[0])?);
+        bytes.extend(b"LCI1");
+        bytes.extend(digest);
+        bytes.extend(blake3::hash(&bytes).as_bytes());
+        bytes.extend(b"LCR1");
+        bytes.extend(blake3::hash(&bytes).as_bytes());
+        Ok(bytes)
+    };
+    let bytes = receipt(&request)?;
+    let (header, replay) = held.replay(&bytes, &request)?;
+    assert_eq!(header.identity, [7; 16]);
+    assert_eq!(replay.publication, Publication::Receipt);
+    assert_eq!(replay.valid_end, bytes.len());
+    let other = Binding { job: 2, ..request };
+    assert!(matches!(held.replay(&bytes, &other), Err(e) if e.kind() == ErrorKind::InvalidData));
+    let mut id = *held.parent_id();
+    id[0] ^= 1;
+    let stale = Binding {
+        parent: &id,
+        ..request
+    };
+    assert!(
+        matches!(held.replay(&receipt(&stale)?, &stale), Err(e) if e.kind() == ErrorKind::InvalidData)
+    );
+    set_acl(&path, "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
+    assert!(
+        matches!(held.replay(&bytes, &request), Err(e) if e.kind() == ErrorKind::PermissionDenied)
+    );
+    set_acl(&path, PRIVATE);
+    drop(held);
+    drop(acquire()?);
+    Ok(())
 }

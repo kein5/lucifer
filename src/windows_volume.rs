@@ -7,9 +7,9 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    ChildKind, IndexChain, LockedJob, OpenPushError, ParentLock, PendingJob, PlanPushError,
-    PreparedPush, ProfileChain, ProfileError, ProfileLocation, TransferPushError, VolumeRoot,
-    open_child, open_private_child,
+    ChildKind, IndexChain, LockedJob, LockedReceiverParent, OpenPushError, ParentLock, PendingJob,
+    PlanPushError, PreparedPush, ProfileChain, ProfileError, ProfileLocation, TransferPushError,
+    VolumeRoot, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -78,7 +78,11 @@ mod native {
         job_format::{self, JobState},
         layout::Layout,
         recovery::{
-            checkpoint::batch::Attempt,
+            checkpoint::{
+                batch::Attempt,
+                publication::stage_record::{self, ReceiverHeader},
+            },
+            journal::receiver,
             reconcile::{Binding, Direction},
         },
         sender::windows::{RootedSource, StdioError},
@@ -160,20 +164,26 @@ mod native {
     }
 
     impl ParentLock {
+        const NAME: &'static str = "lock";
+
         /// Lock the existing private `lock` file without waiting. Under lock,
         /// recheck its name, ID, ACL and link count and require an empty file.
         /// The caller must retain the trusted `.lucifer` directory and its
         /// ancestors while the guard is held.
         pub fn try_acquire(metadata: BorrowedHandle<'_>, account: &Account) -> io::Result<Self> {
-            const NAME: &str = "lock";
-            let file = open_private_child(metadata, NAME, ChildKind::File, account)?;
+            let file = open_private_child(metadata, Self::NAME, ChildKind::File, account)?;
             file.try_lock()?;
             let guard = Self { file };
-            recheck_final(metadata, NAME, &guard.file, account)?;
-            if guard.file.metadata()?.len() != 0 {
+            guard.recheck(metadata, account)?;
+            Ok(guard)
+        }
+
+        fn recheck(&self, metadata: BorrowedHandle<'_>, account: &Account) -> io::Result<()> {
+            recheck_final(metadata, Self::NAME, &self.file, account)?;
+            if self.file.metadata()?.len() != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            Ok(guard)
+            Ok(())
         }
 
         /// Lock first, then verify that the trusted parent's private `.lucifer`
@@ -193,6 +203,84 @@ mod native {
     impl Drop for ParentLock {
         fn drop(&mut self) {
             let _ = self.file.unlock();
+        }
+    }
+
+    /// An existing private destination parent and its locked metadata directory.
+    #[must_use = "dropping the receiver releases the parent lock"]
+    pub struct LockedReceiverParent<'a> {
+        lock: ParentLock,
+        metadata: File,
+        parent: File,
+        id: [u8; 16],
+        anchor: BorrowedHandle<'a>,
+        name: &'a str,
+        account: &'a Account,
+    }
+
+    impl<'a> LockedReceiverParent<'a> {
+        /// Open one directory below a trusted anchor. Retain its ancestors
+        /// until the receiver drops. Missing metadata never starts a new job.
+        pub fn open(
+            anchor: BorrowedHandle<'a>,
+            name: &'a str,
+            account: &'a Account,
+        ) -> io::Result<Self> {
+            let parent = open_private_child(anchor, name, ChildKind::Directory, account)?;
+            let metadata = open_metadata_directory(parent.as_handle(), account)?;
+            let lock = ParentLock::try_acquire_checked(parent.as_handle(), &metadata, account)?;
+            let id = child::ntfs_identity(&parent)?;
+            let held = Self {
+                lock,
+                metadata,
+                parent,
+                id,
+                anchor,
+                name,
+                account,
+            };
+            held.recheck_parent()?;
+            Ok(held)
+        }
+
+        fn recheck_parent(&self) -> io::Result<()> {
+            let current =
+                open_private_child(self.anchor, self.name, ChildKind::Directory, self.account)?;
+            if child::ntfs_identity(&current)? != self.id {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        }
+
+        pub fn parent_id(&self) -> &[u8; 16] {
+            &self.id
+        }
+
+        pub fn parent(&self) -> BorrowedHandle<'_> {
+            self.parent.as_handle()
+        }
+
+        pub fn metadata(&self) -> BorrowedHandle<'_> {
+            self.metadata.as_handle()
+        }
+
+        /// Read the bounded journal under this lock and pass all its bytes
+        /// with the authenticated request. Replay precedes any stage lookup.
+        /// Keep the lock through reconciliation and rehash before reuse.
+        pub fn replay<'b>(
+            &self,
+            bytes: &'b [u8],
+            request: &Binding<'_>,
+        ) -> io::Result<(ReceiverHeader<'b>, receiver::Replay)> {
+            self.recheck_parent()?;
+            child::recheck_metadata_directory(self.parent(), &self.metadata, self.account)?;
+            self.lock.recheck(self.metadata(), self.account)?;
+            let header = stage_record::decode(bytes)?;
+            if header.binding.parent != self.id || header.binding != *request {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let records = receiver::replay(bytes, header.consumed, &header.manifest)?;
+            Ok((header, records))
         }
     }
 

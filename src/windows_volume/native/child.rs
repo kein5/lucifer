@@ -387,33 +387,7 @@ impl<'a> StageFile<'a> {
     /// u64s for LST1. Fail with `InvalidData` unless FileIdInfo holds a
     /// 64-bit reference equal to FileInternalInformation.
     pub fn identity(&self) -> io::Result<[u8; 16]> {
-        let id: IdInfo = query(self.file.as_handle())?;
-        let mut internal = 0;
-        let mut status = IoStatusBlock {
-            status: 0,
-            information: 0,
-        };
-        // SAFETY: the stage handle stays open, and status and internal are
-        // live writable buffers of their declared sizes for this synchronous call.
-        let code = unsafe {
-            NtQueryInformationFile(
-                self.file.as_raw_handle(),
-                &mut status,
-                &mut internal,
-                size_of::<u64>() as u32,
-                FILE_INTERNAL_INFORMATION,
-            )
-        };
-        if code != 0 {
-            // SAFETY: RtlNtStatusToDosError only reads its integer argument.
-            let error = unsafe { RtlNtStatusToDosError(code) };
-            return Err(io::Error::from_raw_os_error(error as i32));
-        }
-        if status.information != size_of::<u64>() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        file_identity(id.volume_serial, id.file_id, internal)
-            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        ntfs_identity(&self.file)
     }
 
     /// Check that the generated name still holds this stage, as
@@ -711,6 +685,36 @@ fn require_listed(parent: BorrowedHandle<'_>, name: &[u16], child: &File) -> io:
         }
         class = FILE_ID_BOTH_DIRECTORY_INFO;
     }
+}
+
+pub(super) fn ntfs_identity(file: &File) -> io::Result<[u8; 16]> {
+    let id: IdInfo = query(file.as_handle())?;
+    let mut internal = 0;
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: the synchronous handle stays open, and status and internal are
+    // live writable buffers of their declared sizes for this synchronous call.
+    let code = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            &mut internal,
+            size_of::<u64>() as u32,
+            FILE_INTERNAL_INFORMATION,
+        )
+    };
+    if code != 0 {
+        // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+        let error = unsafe { RtlNtStatusToDosError(code) };
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    if status.information != size_of::<u64>() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file_identity(id.volume_serial, id.file_id, internal)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 fn file_index(file: &File) -> io::Result<u64> {
