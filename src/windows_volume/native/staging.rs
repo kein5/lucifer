@@ -107,6 +107,46 @@ impl LockedReceiverParent<'_> {
         Ok((store.stage, map, generation))
     }
 
+    /// For a fresh authenticated job, first read STRT on push or sync the local start record on pull.
+    /// A failed initialization can leave private files for reconciliation.
+    pub fn create_receiver(
+        &self,
+        request: &Binding<'_>,
+        canonical: &[u8],
+        nonce: u128,
+    ) -> io::Result<Coordinator<impl StageStore + PublicationStore + '_>> {
+        if request.parent != self.parent_id() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (layout, metadata_bytes, map) = journal_io::plan_new_receiver(request, canonical)?;
+        self.recheck()?;
+        child::require_absent(self.parent(), request.final_name)?;
+        let name = format!("job-{:032x}", request.job);
+        child::require_absent(self.metadata(), &name)?;
+        full_size_information(&self.parent)?.require_space(layout, metadata_bytes)?;
+
+        let id = u128::from_be_bytes(super::random_bytes()?);
+        let stage = StageFile::create(self.parent(), id, self.account)?;
+        stage.file().sync_all()?;
+        let header = stage.receiver_header(request, canonical)?;
+        let mut journal = child::create_journal(self.metadata(), &name, self.account)?;
+        journal.write_all(&header)?;
+        let mut store = ResumedStore {
+            parent: self,
+            stage,
+            journal,
+            name,
+            layout,
+            final_name: request.final_name.to_owned(),
+            header,
+            #[cfg(test)]
+            before_checkpoint_sync: None,
+            intent: None,
+        };
+        store.sync_journal()?;
+        Ok(Coordinator::new(store, map, 0, nonce))
+    }
+
     /// Resume a staging job with a fresh authenticated attempt nonce.
     /// Keep the journal and stage open until the coordinator drops.
     /// Commit publishes under this lock. A later name collision is a conflict.

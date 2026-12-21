@@ -6,6 +6,20 @@ pub(super) fn journal_limit(header: usize, layout: crate::layout::Layout) -> u64
     (header + STAGE_BYTES) as u64 + remaining_journal_bytes(layout.count())
 }
 
+#[cfg(windows)]
+pub(crate) fn plan_new_receiver(
+    request: &crate::recovery::reconcile::Binding<'_>,
+    canonical: &[u8],
+) -> io::Result<(crate::layout::Layout, u64, crate::recovery::Bitmap)> {
+    let invalid = io::ErrorKind::InvalidInput;
+    let header = header::encoded_len(request, canonical.len())?;
+    let manifest = crate::manifest::Manifest::parse(canonical, None).map_err(|_| invalid)?;
+    request.validate_manifest(&manifest).map_err(|_| invalid)?;
+    let layout = manifest.layout();
+    let map = crate::recovery::Bitmap::new(layout.count(), request.job, request.manifest_id);
+    Ok((layout, journal_limit(header, layout), map))
+}
+
 pub(crate) fn remaining_journal_bytes(missing: u32) -> u64 {
     let checkpoints = missing as usize * journal::RECORD;
     const INTENT: usize = 4 + 32 + 32;

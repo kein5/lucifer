@@ -480,6 +480,7 @@ enum Operation<'a> {
     OpenJob(&'a Account),
     OpenForSync(&'a Account),
     CreatePrivateFile(&'a Account),
+    CreateJournal(&'a Account),
     CreateStage(&'a Account),
     OpenStage(&'a Account),
     InspectStage(&'a Account),
@@ -487,6 +488,14 @@ enum Operation<'a> {
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
+}
+
+pub(super) fn create_journal(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<File> {
+    open(parent, name, Operation::CreateJournal(account))
 }
 
 pub(super) fn open_journal(
@@ -599,6 +608,12 @@ fn try_open(
         Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
+            Some(account),
+            Some(Descriptor::private(account)?),
+            None,
+        ),
+        Operation::CreateJournal(account) => (
+            ChildKind::Source,
             Some(account),
             Some(Descriptor::private(account)?),
             None,
@@ -1169,6 +1184,133 @@ mod tests {
         let status = child.0.wait()?;
         assert!(!status.success());
         assert_ne!(status.code(), Some(73));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_receiver_resumes_after_exit_at_first_ack() -> io::Result<()> {
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                checkpoint::{SourceConfirmation, batch::Attempt},
+                journal::receiver::Publication,
+                reconcile::{Action, Binding, Direction},
+            },
+            windows_volume::LockedReceiverParent,
+        };
+
+        const CHILD: &str = "LUCIFER_TEST_FRESH_RECEIVER";
+        let account = Account::current()?;
+        let (scratch, anchor) = receiver_fixture("fresh-receiver", CHILD, &account)?;
+        if scratch.is_some() {
+            let status = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("windows_volume::native::child::tests::fresh_receiver_resumes_after_exit_at_first_ack")
+                .env(CHILD, std::process::id().to_string())
+                .status()?;
+            assert_eq!(status.code(), Some(75));
+        }
+        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        let layout = Layout::new(1).unwrap();
+        let digest = *blake3::hash(b"a").as_bytes();
+        let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = Binding {
+            job: 1,
+            initiator: b"alice",
+            agent: b"bob",
+            direction: Direction::Push,
+            source: b"source",
+            parent: held.parent_id(),
+            final_name: "result",
+            manifest_id: manifest.id(),
+            expected: Some(digest),
+            no_replace: true,
+        };
+
+        let Some(scratch) = scratch else {
+            for invalid in [
+                Binding {
+                    parent: b"other",
+                    ..request
+                },
+                Binding {
+                    expected: Some([0; 32]),
+                    ..request
+                },
+                Binding {
+                    no_replace: false,
+                    ..request
+                },
+                Binding {
+                    final_name: "NUL",
+                    ..request
+                },
+            ] {
+                assert!(
+                    matches!(held.create_receiver(&invalid, &canonical, 41), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+                );
+            }
+            let name = format!("job-{:032x}", request.job);
+            let attempt = Attempt {
+                job: request.job,
+                nonce: 42,
+            };
+            let mut receiver = held.create_receiver(&request, &canonical, attempt.nonce)?;
+            assert_eq!(receiver.bitmap().missing().collect::<Vec<_>>(), [0]);
+            assert!(matches!(
+                super::open_job(held.metadata(), &name, &account),
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+            ));
+            let mut batch = receiver.batch(&manifest).unwrap();
+            let assignment = batch.request(attempt, 0).unwrap();
+            batch.receive(assignment, b"a").unwrap();
+            let ack = batch.finish()?;
+            assert_eq!(ack.generation(), 1);
+            assert_eq!(ack.indices(), [0]);
+
+            std::process::exit(75);
+        };
+        let path = scratch.0.join("destination");
+        let saved = held.read_journal(request.job)?;
+        let (header, replay) = held.replay(&saved, &request)?;
+        assert_eq!(replay.publication, Publication::Staging);
+        assert_eq!(replay.valid_end, saved.len());
+        assert_eq!(replay.checkpoints.generation, 1);
+        assert_eq!(replay.checkpoints.recorded, [0]);
+        assert!(matches!(
+            held.create_receiver(&request, &canonical, 43),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(held.read_journal(request.job)?, saved);
+        assert_eq!(fs::read(path.join(header.name))?, b"a");
+        assert!(!path.join(request.final_name).try_exists()?);
+        assert_eq!(fs::read_dir(&path)?.count(), 2);
+
+        let attempt = Attempt {
+            job: request.job,
+            nonce: 44,
+        };
+        let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
+        assert_eq!(receiver.bitmap().missing().next(), None);
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        receiver
+            .commit(&manifest, Some(confirmed), request.expected.as_ref())
+            .unwrap();
+        drop(receiver);
+        assert_eq!(held.query_publication(&request).unwrap(), Action::Completed);
+        let other = Binding { job: 2, ..request };
+        assert!(matches!(
+            held.create_receiver(&other, &canonical, 45),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read_dir(&path)?.count(), 2);
+        assert_eq!(fs::read(path.join(request.final_name))?, b"a");
+        assert!(!path.join(header.name).try_exists()?);
         Ok(())
     }
 
