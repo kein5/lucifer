@@ -190,6 +190,8 @@ mod tests {
     const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x15";
     const PULL_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x13";
     const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x35";
+    const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
+    const PULL_DATA: &[u8] = b"\0\r\n\x1a\xff";
     const PUSH_SIZE: u64 = 0x01_0203_0405;
 
     #[test]
@@ -201,6 +203,10 @@ mod tests {
         let (mut stdin, mut stdout) = (io::stdin(), io::stdout());
         stdout.write_all(&[0])?;
         stdout.flush()?;
+        if mode == "pull-agent" {
+            crate::windows_volume::serve_test_pull(PULL_DATA)?;
+            process::exit(0);
+        }
         let mut request = [0; 10];
         stdin.read_exact(&mut request)?;
         if let Some(inspect) = mode.strip_prefix("inspect-") {
@@ -280,8 +286,7 @@ mod tests {
         operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<T>,
     ) -> io::Result<(T, io::Result<()>)> {
         with_peer(mode, |child, greeting| {
-            let attempt = Attempt { job: 1, nonce: 2 };
-            exchange(child, greeting, Some((transfer, attempt)), operation)
+            exchange(child, greeting, Some((transfer, ATTEMPT)), operation)
         })
     }
 
@@ -455,6 +460,44 @@ mod tests {
     }
 
     #[test]
+    fn pull_completes_over_agent_pipes() -> io::Result<()> {
+        use crate::{
+            chunk,
+            manifest::{Manifest, wire},
+            recovery::checkpoint::{batch::Request, confirmation},
+        };
+
+        let ((), shutdown) = run_with("pull-agent", Transfer::Pull, |mut input, mut output| {
+            let attempt = ATTEMPT;
+            crate::control::initiate_pull(&mut input, &mut output, attempt, "data")?;
+            let bytes = wire::read(&mut input, attempt, 2, None).unwrap();
+            let manifest = Manifest::parse(&bytes, None).unwrap();
+            let digest = blake3::hash(PULL_DATA);
+            assert_eq!(manifest.file_digest(), digest.as_bytes());
+            let request = Request {
+                attempt,
+                number: 1,
+                index: 0,
+            };
+            chunk::request(&mut output, request)?;
+            assert_eq!(
+                chunk::read_reply(&mut input, request, manifest.layout())?,
+                PULL_DATA
+            );
+            chunk::finish(&mut output, attempt, 1)?;
+            confirmation::read(&mut input, attempt, 3, manifest.id())?;
+            output.write_all(&76u32.to_be_bytes())?;
+            output.write_all(&attempt.job.to_be_bytes())?;
+            output.write_all(&attempt.nonce.to_be_bytes())?;
+            output.write_all(&3u64.to_be_bytes())?;
+            output.write_all(b"DONE")?;
+            output.write_all(digest.as_bytes())?;
+            output.flush()
+        })?;
+        shutdown
+    }
+
+    #[test]
     fn pull_rejects_mixed_inner_hello_after_agreed_records() -> io::Result<()> {
         let (pulled, shutdown) = run_with(
             "pull-inner-mixed",
@@ -463,7 +506,7 @@ mod tests {
                 Ok(crate::control::initiate_pull(
                     &mut input,
                     &mut output,
-                    Attempt { job: 1, nonce: 2 },
+                    ATTEMPT,
                     "data",
                 ))
             },
