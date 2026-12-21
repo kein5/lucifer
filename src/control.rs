@@ -185,7 +185,9 @@ const REFUSALS: [(u8, &str); 3] = [
     ),
     (
         INVALID_ROOT,
-        "remote .xfer-agent/root must belong to the SSH user with mode 0700",
+        "remote .xfer-agent/root must belong to the SSH user. \
+         On Linux, use mode 0700. On Windows, use a protected DACL with one \
+         non-inheriting entry granting the SSH user full control.",
     ),
     (
         NO_PARENT,
@@ -461,6 +463,16 @@ mod pull_tests {
         write_frame(&mut agent, status)?;
         let mut sent = Vec::new();
         initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").map(|()| sent)
+    }
+
+    #[test]
+    fn invalid_root_refusal_explains_permissions_for_both_hosts() {
+        let error = pull_from(PULL_HELLO, &reply(ATTEMPT, 11)).unwrap_err();
+        let message = refusal(&error).unwrap();
+        assert!(message.contains("SSH user"));
+        assert!(message.contains("Linux") && message.contains("mode 0700"));
+        assert!(message.contains("Windows") && message.contains("protected DACL"));
+        assert!(message.contains("non-inheriting") && message.contains("full control"));
     }
 
     #[test]
