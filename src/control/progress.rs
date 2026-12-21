@@ -153,16 +153,13 @@ pub fn serve_cli() -> Result<(), AgentError> {
 pub(super) fn serve_pull(
     mut input: impl Read,
     output: impl Write,
-    open: impl FnOnce() -> io::Result<(
-        crate::windows_account::Account,
-        crate::windows_volume::ProfileChain,
-    )>,
+    open: impl FnOnce() -> windows::OpenProfile,
 ) -> io::Result<()> {
     use crate::sender::{
         self, SourceError,
         windows::{RootedSource, StdioError},
     };
-    use crate::windows_volume::AgentDirectoryError;
+    use crate::windows_volume::{AgentDirectoryError, ProfileError};
     use std::os::windows::io::AsHandle;
 
     let (mut records, inner) = accept(&mut input, output, Transfer::Pull)?;
@@ -172,9 +169,9 @@ pub(super) fn serve_pull(
     };
     let attempt = request.attempt;
     let (account, chain) = match open() {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        Err(error @ ProfileError::MissingAgentDirectory) => {
             write_frame(&mut records, &reply(attempt, NO_ACCOUNT))?;
-            return Err(error);
+            return Err(error.into());
         }
         result => result?,
     };
@@ -407,6 +404,38 @@ mod tests {
             }
             assert!(decoder.at_boundary() && input.is_empty());
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pull_does_not_report_a_missing_profile_as_a_missing_agent() -> io::Result<()> {
+        use crate::windows_volume::{ProfileError, ProfileLocation};
+
+        let request = CopyRequest {
+            attempt: ATTEMPT,
+            operation: Operation::Pull,
+            name: "data",
+            expected: None,
+        };
+        let mut input = Vec::new();
+        write_frame(&mut input, PULL_HELLO)?;
+        write_frame(&mut input, &request.encode())?;
+        let serve = |failure| {
+            let mut wire = Vec::new();
+            let error = serve_pull(input.as_slice(), &mut wire, || Err(failure)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            wire
+        };
+        let mut expected = Vec::new();
+        write_frame(&mut expected, PULL_RECORDS)?;
+        write_frame(&mut Records(&mut expected), PULL_HELLO)?;
+        let missing_profile =
+            ProfileError::Open(ProfileLocation::Profile, ErrorKind::NotFound.into());
+        assert_eq!(serve(missing_profile), expected);
+
+        write_frame(&mut Records(&mut expected), &reply(ATTEMPT, 10))?;
+        assert_eq!(serve(ProfileError::MissingAgentDirectory), expected);
         Ok(())
     }
 
