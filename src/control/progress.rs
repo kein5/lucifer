@@ -166,20 +166,23 @@ pub(super) fn serve_pull(
     };
     let attempt = request.attempt;
     let (account, chain) = match open() {
-        Err(error @ ProfileError::MissingAgentDirectory) => {
-            write_frame(&mut records, &reply(attempt, NO_ACCOUNT))?;
-            return Err(AgentError::Exchange(error.into()));
+        Ok(profile) => profile,
+        Err(error) => {
+            if matches!(error, ProfileError::MissingAgentDirectory) {
+                write_frame(&mut records, &reply(attempt, NO_ACCOUNT))?;
+            }
+            return Err(AgentError::Prepare(error.into()));
         }
-        result => result.map_err(io::Error::from)?,
     };
     let root = match chain.open_pull_root(&account) {
-        Err(AgentDirectoryError::RootAcl(error)) => {
-            write_frame(&mut records, &reply(attempt, INVALID_ROOT))?;
-            return Err(error.into());
+        Ok(Some(root)) => root,
+        Ok(None) => return Err(AgentError::Denied),
+        Err(error) => {
+            if matches!(error, AgentDirectoryError::RootAcl(_)) {
+                write_frame(&mut records, &reply(attempt, INVALID_ROOT))?;
+            }
+            return Err(AgentError::Prepare(error.into()));
         }
-        result => result
-            .map_err(io::Error::from)?
-            .ok_or_else(|| io::Error::from(ErrorKind::PermissionDenied))?,
     };
     let mut meter = Meter {
         attempt,
@@ -413,7 +416,7 @@ mod tests {
         let serve = |failure| {
             let mut wire = Vec::new();
             let error = serve_pull(input.as_slice(), &mut wire, || Err(failure)).unwrap_err();
-            assert_eq!(error.into_exchange().kind(), ErrorKind::NotFound);
+            assert!(matches!(error, AgentError::Prepare(e) if e.kind() == ErrorKind::NotFound));
             wire
         };
         let mut expected = Vec::new();
