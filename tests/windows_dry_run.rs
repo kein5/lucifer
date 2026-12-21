@@ -67,6 +67,18 @@ fn configured_agent_inspects_without_transfer_records() -> io::Result<()> {
         Ok(files)
     };
     let before = snapshot()?;
+    let rejected = Command::new(XFER)
+        .current_dir(&index)
+        .args(["pull", "unregistered:source", "new"])
+        .output()?;
+    assert_eq!(rejected.status.code(), Some(8), "{rejected:?}");
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        rejected.stderr,
+        b"xfer: no setup for unregistered; run xfer setup --import unregistered first\n"
+    );
+    assert_eq!(snapshot()?, before);
+
     for (direction, local, name, expected) in [
         (Push, "local", "new", Ok(Layout::new(5).unwrap())),
         (Pull, "new", "source", Ok(Layout::new(6).unwrap())),
