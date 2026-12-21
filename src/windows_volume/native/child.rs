@@ -970,14 +970,17 @@ mod tests {
         let parent = scratch.0.join("dir");
         let account = Account::current()?;
         let inspect = |name: &str| inspect_local_destination(&parent.join(name), &account);
+        let file = parent.join("file.txt");
+        set_acl(&file, "");
         set_acl(&parent, "");
+        assert_eq!(fs::read(&file)?, b"contents");
         inspect("new")?;
         assert_eq!(fs::read_dir(&parent)?.count(), 1);
         assert_eq!(
             inspect("FILE.txt").unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        assert_eq!(fs::read(parent.join("file.txt"))?, b"contents");
+        assert_eq!(fs::read(&file)?, b"contents");
         set_acl(&parent, "(A;;FR;;;WD)");
         assert_eq!(
             inspect("new").unwrap_err().kind(),
