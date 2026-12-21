@@ -330,9 +330,27 @@ pub struct StageFile<'a> {
 impl<'a> StageFile<'a> {
     /// Create a new stage under a trusted parent. A failed check can leave an empty stage.
     pub fn create(parent: BorrowedHandle<'a>, nonce: u128, account: &Account) -> io::Result<Self> {
+        Self::open(parent, nonce, Operation::CreateStage(account))
+    }
+
+    /// Reopen an existing stage only if its identity matches the saved LST1 record.
+    pub fn reopen(
+        parent: BorrowedHandle<'a>,
+        nonce: u128,
+        expected: [u8; 16],
+        account: &Account,
+    ) -> io::Result<Self> {
+        let stage = Self::open(parent, nonce, Operation::OpenStage(account))?;
+        if stage.identity()? != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(stage)
+    }
+
+    fn open(parent: BorrowedHandle<'a>, nonce: u128, operation: Operation<'_>) -> io::Result<Self> {
         use crate::recovery::checkpoint::publication::PARTIAL_PREFIX;
         let name = format!("{PARTIAL_PREFIX}{nonce:032x}");
-        let file = open(parent, &name, Operation::CreateStage(account))?;
+        let file = open(parent, &name, operation)?;
         Ok(Self { parent, name, file })
     }
 
@@ -435,6 +453,7 @@ enum Operation<'a> {
     OpenJob(&'a Account),
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
+    OpenStage(&'a Account),
     CreateMetadata(&'a Account),
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
@@ -481,10 +500,14 @@ fn try_open(
     operation: Operation<'_>,
 ) -> io::Result<Option<File>> {
     const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xc000_0034u32 as i32;
-    let stage = matches!(operation, Operation::CreateStage(_));
+    let stage = matches!(
+        operation,
+        Operation::CreateStage(_) | Operation::OpenStage(_)
+    );
     let valid_name = match operation {
         Operation::CreateMetadata(_) | Operation::OpenMetadata(..) => name == METADATA_DIRECTORY,
-        Operation::CreateStage(_) | Operation::RecheckStage(..) => true,
+        Operation::RecheckStage(..) => true,
+        _ if stage => true,
         _ => single_component(name),
     };
     if !valid_name {
@@ -493,7 +516,9 @@ fn try_open(
     require_case_insensitive(parent)?;
     let (kind, private, descriptor, held) = match operation {
         Operation::ProfileDirectory => (ChildKind::Directory, None, None, None),
-        Operation::OpenJob(account) => (ChildKind::File, Some(account), None, None),
+        Operation::OpenJob(account) | Operation::OpenStage(account) => {
+            (ChildKind::File, Some(account), None, None)
+        }
         Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
@@ -515,7 +540,7 @@ fn try_open(
     let (disposition, expected, write_access) = match descriptor {
         Some(_) if kind == ChildKind::Directory => (FILE_CREATE, FILE_CREATED, 0),
         Some(_) => (FILE_CREATE, FILE_CREATED, FILE_WRITE_DATA),
-        None if matches!(operation, Operation::OpenJob(_)) => {
+        None if stage || matches!(operation, Operation::OpenJob(_)) => {
             (FILE_OPEN, FILE_OPENED, FILE_WRITE_DATA)
         }
         None => (FILE_OPEN, FILE_OPENED, 0),
@@ -887,6 +912,51 @@ mod tests {
             identity[8..],
             super::file_index(&reopened).unwrap().to_be_bytes()
         );
+    }
+
+    #[test]
+    fn reopened_stage_can_resume_and_publish_with_exclusive_access() {
+        let scratch = Scratch::new("resume-stage");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        stage.file().write_all(b"first").unwrap();
+        let identity = stage.identity().unwrap();
+        drop(stage);
+
+        let resumed = StageFile::reopen(parent.as_handle(), 0xab, identity, &account).unwrap();
+        for access in [FILE_WRITE_DATA, DELETE] {
+            let error = open_with(&scratch.0.join(STAGE_NAME), access).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        }
+        let mut bytes = Vec::new();
+        resumed.file().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"first");
+        resumed.file().write_all(b" second").unwrap();
+        resumed.rename_noreplace("final").unwrap();
+        assert_eq!(fs::read(scratch.0.join("final")).unwrap(), b"first second");
+    }
+
+    #[test]
+    fn reopening_a_missing_or_replaced_stage_preserves_both_files() {
+        let scratch = Scratch::new("replace-stage");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        stage.file().write_all(b"original").unwrap();
+        let identity = stage.identity().unwrap();
+        stage.rename_noreplace("saved").unwrap();
+        let reopen = || StageFile::reopen(parent.as_handle(), 0xab, identity, &account);
+        assert_eq!(reopen().unwrap_err().kind(), io::ErrorKind::NotFound);
+        let replacement = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        replacement.file().write_all(b"replacement").unwrap();
+        drop(replacement);
+        assert_eq!(reopen().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            fs::read(scratch.0.join(STAGE_NAME)).unwrap(),
+            b"replacement"
+        );
+        assert_eq!(fs::read(scratch.0.join("saved")).unwrap(), b"original");
     }
 
     #[test]
