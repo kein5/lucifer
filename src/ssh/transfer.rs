@@ -276,20 +276,28 @@ pub(crate) mod tests {
                 assert_eq!(stdin.read(&mut [0])?, 0);
                 process::exit(i32::from(inspect == "fail"));
             }
+        } else if mode.ends_with("-inner-mixed") {
+            let (outer, inner, reply) = match mode.as_str() {
+                "pull-inner-mixed" => (
+                    PULL_HELLO,
+                    b"\0\0\0\x06XFER\x01\x03",
+                    b"\0\0\0\x06XFER\x01\x05",
+                ),
+                "push-inner-mixed" => (HELLO, b"\0\0\0\x06XFER\x01\x05", b"\0\0\0\x06XFER\x01\x01"),
+                _ => unreachable!(),
+            };
+            assert_eq!(&request, outer);
+            stdout.write_all(outer)?;
+            stdout.flush()?;
+            stdin.read_exact(&mut request)?;
+            assert_eq!(&request, inner);
+            stdout.write_all(&10u32.to_be_bytes())?;
+            stdout.write_all(reply)?;
+            stdout.flush()?;
+            assert_eq!(stdin.read(&mut [0])?, 0);
+            process::exit(0);
         } else if mode.starts_with("pull-") {
             assert_eq!(&request, PULL_HELLO);
-            if mode == "pull-inner-mixed" {
-                stdout.write_all(PULL_HELLO)?;
-                stdout.flush()?;
-                let mut inner = [0; 10];
-                stdin.read_exact(&mut inner)?;
-                assert_eq!(&inner, b"\0\0\0\x06XFER\x01\x03");
-                stdout.write_all(&10u32.to_be_bytes())?;
-                stdout.write_all(b"\0\0\0\x06XFER\x01\x05")?;
-                stdout.flush()?;
-                assert_eq!(stdin.read(&mut [0])?, 0);
-                process::exit(0);
-            }
         } else {
             assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
         }
