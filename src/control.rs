@@ -22,10 +22,11 @@ use crate::account_format::PushPrincipals;
 use crate::job_format::Retry;
 use crate::manifest::Digest;
 use crate::recovery::checkpoint::batch::Attempt;
+#[cfg(any(target_os = "linux", test))]
+use crate::recovery::reconcile::Direction;
 #[cfg(target_os = "linux")]
 use crate::{
     agent::{AgentRoot, PrepareError, open_account_directory},
-    recovery::reconcile::Direction,
     sender::linux::rooted::StdioError,
 };
 use std::io::{self, ErrorKind, Read, Write};
@@ -296,6 +297,24 @@ impl<'a> CopyRequest<'a> {
             expected,
         })
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn negotiate_request<'a>(
+    body: &'a [u8],
+    feature: &[u8; 6],
+    output: &mut impl Write,
+) -> io::Result<Option<(CopyRequest<'a>, Direction)>> {
+    let request = CopyRequest::decode(body, feature).ok_or_else(|| invalid("malformed request"))?;
+    let direction = match (feature, request.operation) {
+        (PULL_HELLO, Operation::Pull) => Direction::Pull,
+        (PUSH_HELLO | HASH_PUSH_HELLO, Operation::Push | Operation::QueryPush) => Direction::Push,
+        _ => {
+            write_frame(output, &reply(request.attempt, UNSUPPORTED))?;
+            return Ok(None);
+        }
+    };
+    Ok(Some((request, direction)))
 }
 
 fn identity(attempt: Attempt) -> Vec<u8> {
