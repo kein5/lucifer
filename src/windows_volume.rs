@@ -291,10 +291,25 @@ mod native {
             bytes: &'b [u8],
             request: &Binding<'_>,
         ) -> io::Result<(ReceiverHeader<'b>, receiver::Replay)> {
+            self.replay_bound(bytes, request)
+                .map_err(|error| match error {
+                    crate::recovery::RecoveryError::Io(e) => e,
+                    crate::recovery::RecoveryError::Binding(_) => io::ErrorKind::InvalidData.into(),
+                })
+        }
+
+        fn replay_bound<'b>(
+            &self,
+            bytes: &'b [u8],
+            request: &Binding<'_>,
+        ) -> Result<(ReceiverHeader<'b>, receiver::Replay), crate::recovery::RecoveryError>
+        {
+            use crate::recovery::{RecoveryError, reconcile::BindingError};
+
             self.recheck()?;
             let header = stage_record::decode(bytes)?;
             if header.binding.parent != self.id || header.binding != *request {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(RecoveryError::Binding(BindingError::Conflict));
             }
             let records = receiver::replay(bytes, header.consumed, &header.manifest)?;
             Ok((header, records))

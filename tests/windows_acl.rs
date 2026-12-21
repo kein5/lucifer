@@ -504,6 +504,14 @@ fn locked_receiver_rehashes_staging_and_keeps_only_intact_recorded_chunks() -> s
     drop(stage);
     bytes.extend(journal::encode(layout, 1, &[1, 0])?);
 
+    let other = Binding { job: 2, ..request };
+    assert!(matches!(
+        held.recover_staging(&bytes, &other, |_, _, _| panic!("different request")),
+        Err(RecoveryError::Binding(
+            lucifer_xfer::recovery::reconcile::BindingError::Conflict
+        ))
+    ));
+
     let failed = held
         .recover_staging(&bytes, &request, |end, generation, good| {
             assert_eq!((end, generation), (bytes.len(), 2));
@@ -577,5 +585,13 @@ fn locked_receiver_rehashes_staging_and_keeps_only_intact_recorded_chunks() -> s
     assert!(path.join(request.final_name).is_file());
     let occupied = held.recover_staging(&bytes, &request, |_, _, _| panic!("occupied destination"));
     assert!(matches!(occupied, Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::AlreadyExists));
+    fs::remove_file(path.join("result"))?;
+    let (stage, _) = StageFile::reopen_receiver(held.parent(), &bytes, &request, &account)?;
+    stage.file().set_len(data.len() as u64 + 1)?;
+    drop(stage);
+    let resume = || held.recover_staging(&bytes, &request, |_, _, _| panic!("oversized stage"));
+    assert!(matches!(resume(), Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::InvalidData));
+    fs::create_dir(path.join("RESULT"))?;
+    assert!(matches!(resume(), Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::AlreadyExists));
     Ok(())
 }

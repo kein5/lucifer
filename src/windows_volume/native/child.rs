@@ -458,6 +458,7 @@ pub(super) fn open_profile_directory(parent: BorrowedHandle<'_>, name: &str) -> 
 }
 
 enum Operation<'a> {
+    ProbeDestination,
     ProfileDirectory,
     Existing(ChildKind, Option<&'a Account>),
     OpenJob(&'a Account),
@@ -525,6 +526,13 @@ pub(super) fn inspect_final(
     )
 }
 
+pub(super) fn require_absent(parent: BorrowedHandle<'_>, name: &str) -> io::Result<()> {
+    match try_open(parent, name, Operation::ProbeDestination)? {
+        None => Ok(()),
+        Some(_) => Err(io::ErrorKind::AlreadyExists.into()),
+    }
+}
+
 fn try_open(
     parent: BorrowedHandle<'_>,
     name: &str,
@@ -547,6 +555,7 @@ fn try_open(
     }
     require_case_insensitive(parent)?;
     let (kind, private, descriptor, held) = match operation {
+        Operation::ProbeDestination => (ChildKind::File, None, None, None),
         Operation::ProfileDirectory => (ChildKind::Directory, None, None, None),
         Operation::OpenJob(account) | Operation::OpenStage(account) => {
             (ChildKind::File, Some(account), None, None)
@@ -593,7 +602,9 @@ fn try_open(
         security_descriptor: descriptor.as_ref().map_or(null(), Descriptor::as_ptr),
         security_quality_of_service: null(),
     };
+    let probe = matches!(operation, Operation::ProbeDestination);
     let (access, shape, share) = match kind {
+        _ if probe => (0, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
         ChildKind::Directory => (
             FILE_LIST_DIRECTORY | FILE_TRAVERSE,
             FILE_DIRECTORY_FILE,
@@ -643,6 +654,10 @@ fn try_open(
             0,
         )
     };
+    const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xc000_050bu32 as i32;
+    if probe && code == STATUS_REPARSE_POINT_ENCOUNTERED {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     if code == STATUS_OBJECT_NAME_NOT_FOUND {
         return Ok(None);
     }
@@ -659,6 +674,9 @@ fn try_open(
     // STATUS_REPARSE can indicate success without opening or creating the requested file.
     if code != 0 || status.information != expected {
         return Err(io::ErrorKind::Unsupported.into());
+    }
+    if probe {
+        return Ok(Some(child));
     }
     let tag: AttributeTagInfo = query(child.as_handle())?;
     let standard: StandardInfo = query(child.as_handle())?;
