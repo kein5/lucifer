@@ -7,7 +7,10 @@ use super::{
     FILE_SHARE_WRITE, FILE_TRAVERSE, IoStatusBlock, RtlNtStatusToDosError, SYNCHRONIZE,
     device_information, local_disk,
 };
-use crate::{windows_path::single_component, windows_volume::listing::lists};
+use crate::{
+    windows_path::single_component,
+    windows_volume::{file_identity, listing::lists},
+};
 use std::{
     ffi::c_void,
     fs::File,
@@ -24,6 +27,7 @@ use crate::{
 };
 
 const DELETE: u32 = 0x0001_0000;
+const FILE_INTERNAL_INFORMATION: i32 = 6;
 const FILE_RENAME_INFORMATION: i32 = 10;
 pub(super) const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_READ_DATA: u32 = 0x0001;
@@ -159,6 +163,13 @@ impl HandleInfo for CaseSensitiveInfo {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtQueryInformationFile(
+        handle: RawHandle,
+        status: *mut IoStatusBlock,
+        information: *mut u64,
+        len: u32,
+        class: i32,
+    ) -> i32;
     fn NtSetInformationFile(
         handle: RawHandle,
         status: *mut IoStatusBlock,
@@ -327,6 +338,39 @@ impl<'a> StageFile<'a> {
 
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Return the volume serial and NTFS file reference as two big-endian
+    /// u64s for LST1. Fail with `InvalidData` unless FileIdInfo holds a
+    /// 64-bit reference equal to FileInternalInformation.
+    pub fn identity(&self) -> io::Result<[u8; 16]> {
+        let id: IdInfo = query(self.file.as_handle())?;
+        let mut internal = 0;
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: the stage handle stays open, and status and internal are
+        // live writable buffers of their declared sizes for this synchronous call.
+        let code = unsafe {
+            NtQueryInformationFile(
+                self.file.as_raw_handle(),
+                &mut status,
+                &mut internal,
+                size_of::<u64>() as u32,
+                FILE_INTERNAL_INFORMATION,
+            )
+        };
+        if code != 0 {
+            // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+            let error = unsafe { RtlNtStatusToDosError(code) };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        if status.information != size_of::<u64>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        file_identity(id.volume_serial, id.file_id, internal)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
     /// Check that the generated name still holds this stage, as
@@ -827,6 +871,22 @@ mod tests {
         );
         let short = String::from_utf16(&short[..len as usize]).unwrap();
         short.rsplit('\\').next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn stage_identity_matches_an_independent_open() {
+        let scratch = Scratch::new("identity");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        let identity = stage.identity().unwrap();
+        let reopened = File::open(scratch.0.join(STAGE_NAME)).unwrap();
+        let serial = super::query::<super::IdInfo>(parent.as_handle()).unwrap();
+        assert_eq!(identity[..8], serial.volume_serial.to_be_bytes());
+        assert_eq!(
+            identity[8..],
+            super::file_index(&reopened).unwrap().to_be_bytes()
+        );
     }
 
     #[test]
