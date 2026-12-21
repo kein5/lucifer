@@ -39,6 +39,7 @@ check 0 'size=5 access=allowed collision=none reuse=unknown' push --dry-run sour
 check 0 'size=6 access=allowed collision=none reuse=unknown' pull --dry-run lab:source new
 check 6 'conflict' push --dry-run source lab:source
 check 6 'conflict' pull --dry-run lab:source source
+check 9 'Windows' push --dry-run source lab:missing/new
 check 9 'missing' pull --dry-run lab:missing new
 mkdir -m 755 shared
 check 9 "destination" pull --dry-run lab:source shared/new
