@@ -353,6 +353,10 @@ impl CheckpointStore for ResumedStore<'_> {
 #[cfg(test)]
 pub(super) static AFTER_RENAME: std::sync::OnceLock<fn() -> !> = std::sync::OnceLock::new();
 
+#[cfg(test)]
+pub(super) static SYNC_NEW_INTENT: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
+    std::sync::OnceLock::new();
+
 impl PublicationStore for ResumedStore<'_> {
     fn finish_writes(&mut self) -> io::Result<&mut File> {
         self.check_locked()?;
@@ -389,7 +393,10 @@ impl PublicationStore for ResumedStore<'_> {
         let mut journal = &self.journal;
         journal.seek(SeekFrom::Start(end))?;
         journal.write_all(&intent)?;
-        journal.sync_all()?;
+        let sync = File::sync_all;
+        #[cfg(test)]
+        let sync = SYNC_NEW_INTENT.get().copied().unwrap_or(sync);
+        sync(journal)?;
         self.check_locked()?;
         bytes.extend(intent);
         self.intent = Some(bytes);
