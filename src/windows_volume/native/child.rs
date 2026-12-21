@@ -3201,15 +3201,10 @@ pub(super) mod tests {
                 .unwrap(),
             StartedPull::NoJournal
         );
-        let mut output = Vec::new();
         assert!(matches!(
-            started
-                .resume_started_pull(&relative, "host", principals, "out/file", hash)
-                .unwrap()
-                .receive_over_stdio(&mut &[][..], &mut output),
+            started.resume_started_pull(&relative, "host", principals, "out/file", hash),
             Err(ResumePullError::NotStaging(StartedPull::NoJournal))
         ));
-        assert!(output.is_empty());
         let final_path = path.join("destination/file");
         fs::write(&final_path, b"abc").unwrap();
         assert_eq!(
@@ -3281,6 +3276,7 @@ pub(super) mod tests {
             .resume_started_pull(&relative, "host", principals, "out/file", hash)
             .unwrap();
         fs::write(&final_path, b"abc").unwrap();
+        let mut output = Vec::new();
         assert!(matches!(
             resume.receive_over_stdio(&mut &[][..], &mut output),
             Err(ResumePullError::NotStaging(StartedPull::Publication(
