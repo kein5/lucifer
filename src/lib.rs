@@ -24,6 +24,8 @@ pub mod windows_account;
 pub mod windows_acl;
 #[cfg(any(windows, test))]
 pub mod windows_path;
+#[cfg(windows)]
+pub mod windows_pipe;
 #[cfg(any(windows, test))]
 pub mod windows_volume;
 
