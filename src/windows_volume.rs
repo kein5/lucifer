@@ -55,6 +55,12 @@ fn ntfs(name: &[u16]) -> bool {
     name.iter().copied().eq("NTFS".encode_utf16())
 }
 
+fn file_identity(volume_serial: u64, file_id: [u8; 16], internal: u64) -> Option<[u8; 16]> {
+    let reference = u64::try_from(u128::from_le_bytes(file_id)).ok()?;
+    (reference == internal)
+        .then(|| ((u128::from(volume_serial) << 64) | u128::from(reference)).to_be_bytes())
+}
+
 #[cfg(windows)]
 mod native {
     mod child;
@@ -907,6 +913,32 @@ mod tests {
             assert!(
                 !local_disk(device_type, characteristics),
                 "{device_type:#x} {characteristics:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_file_identity_as_big_endian_serial_and_reference() {
+        let serial = 0x0123_4567_89ab_cdef;
+        let file_id = [0x34, 0x12, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let reference = 0x0001_0000_0000_1234;
+        assert_eq!(
+            file_identity(serial, file_id, reference),
+            Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x12, 0x34
+            ])
+        );
+        for byte in 8..16 {
+            let mut wide_id = file_id;
+            wide_id[byte] = 1;
+            assert_eq!(file_identity(serial, wide_id, reference), None, "{byte}");
+        }
+        for internal in [0, reference + 1, reference.swap_bytes()] {
+            assert_eq!(
+                file_identity(serial, file_id, internal),
+                None,
+                "{internal:#x}"
             );
         }
     }
