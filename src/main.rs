@@ -123,13 +123,8 @@ fn run(
                 }
                 #[cfg(windows)]
                 if let (Direction::Pull, Mode::Copy(expected)) = (direction, mode) {
-                    let cwd = if std::path::Path::new(path).is_absolute() {
-                        std::path::PathBuf::new()
-                    } else {
-                        match env::current_dir() {
-                            Ok(cwd) => cwd,
-                            Err(_) => return diagnostic(9, "cannot read the current directory"),
-                        }
+                    let Ok(cwd) = working_directory(path) else {
+                        return diagnostic(9, "cannot read the current directory");
                     };
                     let Ok(destination) = WindowsPullDestination::resolve(path, cwd.as_os_str())
                     else {
@@ -237,6 +232,15 @@ fn run(
 enum Mode {
     Copy(Option<Digest>),
     Inspect,
+}
+
+#[cfg(windows)]
+fn working_directory(path: &OsStr) -> std::io::Result<std::path::PathBuf> {
+    if std::path::Path::new(path).is_absolute() {
+        Ok(std::path::PathBuf::new())
+    } else {
+        env::current_dir()
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -568,7 +572,7 @@ fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u
     use std::io::ErrorKind;
 
     match error {
-        Handshake(e) => pull_handshake_diagnostic(e),
+        Handshake(e) => handshake_diagnostic(e, "SSH agent exchange failed"),
         Index(e) | Start(e) => match e.kind() {
             ErrorKind::AlreadyExists => (6, "pull conflicts with saved plan"),
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
@@ -597,7 +601,7 @@ fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
     use std::io::ErrorKind;
 
     match error {
-        Handshake(e) => pull_handshake_diagnostic(e),
+        Handshake(e) => handshake_diagnostic(e, "SSH agent exchange failed"),
         Classify(readback::Error::Io(e)) | Attempt(e) | Resume(RecoveryError::Io(e))
             if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) =>
         {
@@ -615,13 +619,13 @@ fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
 }
 
 #[cfg(windows)]
-fn pull_handshake_diagnostic(error: &std::io::Error) -> (u8, &'static str) {
+fn handshake_diagnostic(error: &std::io::Error, other: &'static str) -> (u8, &'static str) {
     use lucifer_xfer::control;
 
     match control::refusal(error) {
         Some(reason) => (4, reason),
         None if control::is_unsupported_hello(error) => (8, "unsupported SSH agent protocol"),
-        None => (4, "SSH agent exchange failed"),
+        None => (4, other),
     }
 }
 
@@ -1524,55 +1528,25 @@ fn write_pull(
     ),
     resume: impl FnOnce(ResumePull<'_, '_>) -> Result<std::io::Result<()>, PullReceiveError>,
 ) -> ExitCode {
-    use lucifer_xfer::{
-        control::MAX_NAME,
-        push_binding::Principals,
-        windows_account::Account,
-        windows_volume::{IndexChain, ProfileError},
-    };
+    use lucifer_xfer::{control::MAX_NAME, push_binding::Principals};
 
     if remote.len() > MAX_NAME {
         let _ = writeln!(output, "xfer: pull source name is too long");
         return ExitCode::from(2);
     }
-    let Ok(account) = Account::current() else {
-        let _ = writeln!(output, "xfer: unknown: cannot identify current account");
-        return ExitCode::from(9);
-    };
-    let mut missing_setup = || {
-        let _ = writeln!(
-            output,
-            "xfer: no setup for {alias}; run xfer setup --import {alias} first"
-        );
-        ExitCode::from(8)
-    };
-    let chain = match IndexChain::open(&account) {
-        Ok(chain) => chain,
-        Err(ProfileError::MissingIndexDirectory) => return missing_setup(),
-        Err(_) => {
-            let _ = writeln!(output, "xfer: unknown: cannot open the pending copy index");
-            return ExitCode::from(9);
-        }
+    let (account, chain) = match open_index(output, alias) {
+        Ok(opened) => opened,
+        Err(code) => return code,
     };
     let pair = match chain.push_principals(&account, alias) {
         Ok(Some(pair)) => pair,
         unavailable => {
-            match chain.existing_pull_retry(&account, destination, alias, remote, expected) {
-                Err(error) => return write_pull_open_error(output, error),
-                Ok(Some(Retry::Query)) => {
-                    let _ = writeln!(output, "xfer: unknown: pull completion unconfirmed");
-                    return ExitCode::from(4);
+            return match chain.existing_pull_retry(&account, destination, alias, remote, expected) {
+                Err(error) => write_pull_open_error(output, error),
+                Ok(existing) => {
+                    write_unavailable_setup(output, alias, "pull", unavailable.is_ok(), existing)
                 }
-                Ok(Some(Retry::Transfer) | None) => {}
-            }
-            if unavailable.is_ok() {
-                return missing_setup();
-            }
-            let _ = writeln!(
-                output,
-                "xfer: cannot read pull principals; check the imported setup"
-            );
-            return ExitCode::from(9);
+            };
         }
     };
     let (job, retry) = match chain.open_pull(&account, destination, alias, remote, expected) {
@@ -1595,6 +1569,67 @@ fn write_pull(
             resume,
         ),
     }
+}
+
+#[cfg(windows)]
+fn open_index(
+    output: &mut impl Write,
+    alias: &str,
+) -> Result<
+    (
+        lucifer_xfer::windows_account::Account,
+        lucifer_xfer::windows_volume::IndexChain,
+    ),
+    ExitCode,
+> {
+    use lucifer_xfer::{
+        windows_account::Account,
+        windows_volume::{IndexChain, ProfileError},
+    };
+
+    let Ok(account) = Account::current() else {
+        let _ = writeln!(output, "xfer: unknown: cannot identify current account");
+        return Err(ExitCode::from(9));
+    };
+    match IndexChain::open(&account) {
+        Ok(chain) => Ok((account, chain)),
+        Err(ProfileError::MissingIndexDirectory) => Err(write_missing_setup(output, alias)),
+        Err(_) => {
+            let _ = writeln!(output, "xfer: unknown: cannot open the pending copy index");
+            Err(ExitCode::from(9))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_missing_setup(output: &mut impl Write, alias: &str) -> ExitCode {
+    let _ = writeln!(
+        output,
+        "xfer: no setup for {alias}; run xfer setup --import {alias} first"
+    );
+    ExitCode::from(8)
+}
+
+#[cfg(windows)]
+fn write_unavailable_setup(
+    output: &mut impl Write,
+    alias: &str,
+    operation: &str,
+    missing: bool,
+    existing: Option<Retry>,
+) -> ExitCode {
+    if existing == Some(Retry::Query) {
+        let _ = writeln!(output, "xfer: unknown: {operation} completion unconfirmed");
+        return ExitCode::from(4);
+    }
+    if missing {
+        return write_missing_setup(output, alias);
+    }
+    let _ = writeln!(
+        output,
+        "xfer: cannot read {operation} principals; check the imported setup"
+    );
+    ExitCode::from(9)
 }
 
 #[cfg(windows)]
