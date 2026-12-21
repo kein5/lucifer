@@ -20,6 +20,19 @@ pub fn plan(
     layout: Layout,
     expected: Option<&Digest>,
 ) -> Result<Vec<u8>, Error> {
+    #[cfg(target_os = "linux")]
+    let worked = crate::control::progress::worked;
+    #[cfg(not(target_os = "linux"))]
+    let worked = |_: u64| Ok(());
+    plan_with_progress(source, layout, expected, worked)
+}
+
+pub(crate) fn plan_with_progress(
+    source: &mut impl Read,
+    layout: Layout,
+    expected: Option<&Digest>,
+    mut worked: impl FnMut(u64) -> io::Result<()>,
+) -> Result<Vec<u8>, Error> {
     let mut file = blake3::Hasher::new();
     let mut chunks = Vec::with_capacity(layout.count() as usize);
     let mut buffer = Vec::with_capacity(layout.size().min(u64::from(CHUNK_SIZE)) as usize);
@@ -38,8 +51,7 @@ pub fn plan(
         file.update(&buffer);
         chunks.push(*blake3::hash(&buffer).as_bytes());
         remaining -= len;
-        #[cfg(target_os = "linux")]
-        crate::control::progress::worked(len).map_err(Error::Io)?;
+        worked(len).map_err(Error::Io)?;
     }
 
     // A successful read of the planned prefix alone cannot detect growth.
@@ -320,6 +332,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn report_each_hashed_chunk_and_the_tail() {
+        let chunk = u64::from(CHUNK_SIZE);
+        for (size, deltas) in [
+            (0, vec![]),
+            (1, vec![1]),
+            (chunk, vec![chunk]),
+            (chunk + 1, vec![chunk, 1]),
+            (2 * chunk + 1, vec![chunk, chunk, 1]),
+        ] {
+            let mut reported = Vec::new();
+            let mut input = io::repeat(0).take(size);
+            plan_with_progress(&mut input, Layout::new(size).unwrap(), None, |len| {
+                reported.push(len);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(reported, deltas, "size {size}");
+        }
+    }
+
+    #[test]
+    fn stop_before_the_next_read_when_progress_fails() {
+        let chunk = vec![0; CHUNK_SIZE as usize];
+        let mut tail = &b"x"[..];
+        let mut reported = Vec::new();
+        let result = plan_with_progress(
+            &mut chunk.as_slice().chain(&mut tail),
+            Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap(),
+            None,
+            |len| {
+                reported.push(len);
+                Err(io::ErrorKind::BrokenPipe.into())
+            },
+        );
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
+        assert_eq!(reported, [u64::from(CHUNK_SIZE)]);
+        assert_eq!(tail, b"x");
     }
 
     #[test]

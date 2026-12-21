@@ -3668,7 +3668,14 @@ mod tests {
         for policy in [&b"read\n"[..], b"read-create\n"] {
             fs::write(agent.join("access"), policy)?;
             let root = chain.open_pull_root(&account)?.unwrap();
-            let source = RootedSource::plan(root.as_handle(), "data", None).unwrap();
+            let mut work = Vec::new();
+            let source =
+                RootedSource::plan_with_progress(root.as_handle(), "data", None, |bytes| {
+                    work.push(bytes);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(work, [3]);
             let mut output = Vec::new();
             let mut requests = &input[..];
             source
