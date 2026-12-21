@@ -7,8 +7,11 @@ No power-loss, reboot or storage-controller guarantee. [Fast mode](fast-mode.md)
 is a separate proposal. Every 0.2.0 publication here requires full readback.
 
 Linux and Windows share the inspect client. It sends a bounded request and
-checks the reply against the nonce and direction. In the platform summary
-below, inspect means the complete `--dry-run` operation.
+checks the reply against the nonce and direction. The platform summary
+covers running both ends of `--dry-run` after CLI setup.
+On Windows, `xfer push --dry-run` and `xfer pull --dry-run` can use an
+existing pair. The Windows CLI cannot import it yet. A missing pair or
+index returns 8 before SSH starts. Neither command creates a transfer record.
 
 ## Split at owned handles
 
