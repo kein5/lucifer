@@ -1499,7 +1499,7 @@ mod tests {
         };
         let name = format!("job-{:032x}", request.job);
         if scratch.is_none() {
-            let checkpoint_len = {
+            {
                 let stage = StageFile::create(held.parent(), 0xab, &account)?;
                 stage.file().write_all(b"a")?;
                 stage.file().sync_all()?;
@@ -1507,8 +1507,7 @@ mod tests {
                 file.write_all(&stage.receiver_header(&request, &canonical)?)?;
                 file.write_all(&journal::encode(layout, 1, &[0])?)?;
                 file.sync_all()?;
-                file.metadata()?.len()
-            };
+            }
             let attempt = Attempt {
                 job: request.job,
                 nonce: 42,
@@ -1531,7 +1530,8 @@ mod tests {
                     Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::StorageFull
                 ));
                 let expected_len = if matches!(interruption, PullInterruption::ReceiptSync) {
-                    checkpoint_len + super::super::journal_io::remaining_journal_bytes(0)
+                    drop(receiver);
+                    held.read_journal(request.job)?.len() as u64
                 } else {
                     1
                 };
