@@ -1,5 +1,7 @@
-use super::{LockedReceiverParent, StageFile, child, journal_io};
-use crate::layout::Layout;
+use super::{
+    LockedReceiverParent, ReceiverHeader, StageFile, child, full_size_information, journal_io,
+    receiver,
+};
 use crate::recovery::{
     self, Bitmap, RecoveryError, journal::receiver::Publication, reconcile::Binding,
 };
@@ -15,15 +17,38 @@ impl LockedReceiverParent<'_> {
         let name = format!("job-{:032x}", request.job);
         let file = child::open_journal(self.metadata(), &name, self.account)?;
         let bytes = journal_io::read_journal(&file)?;
+        let (header, replay) = self.replay_bound(&bytes, request)?;
         if !journal_io::current_journal(&file)? {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
         let check = || child::recheck_final(self.metadata(), &name, &file, self.account);
-        let resumed =
-            self.recover_with_layout(&bytes, request, |layout, end, generation, good| {
+        let layout = header.manifest.layout();
+        let resumed = self.recover_replayed(
+            (header, replay),
+            request,
+            |end| {
                 check()?;
-                journal_io::sync_correction(&file, &bytes[..end], layout, request, generation, good)
-            })?;
+                if end < bytes.len() {
+                    file.set_len(end as u64)?;
+                    file.sync_all()?;
+                }
+                Ok(())
+            },
+            |end, generation, good| {
+                check()?;
+                journal_io::sync_correction(
+                    &file,
+                    &bytes[..end],
+                    layout,
+                    request,
+                    generation,
+                    good,
+                    |missing, extra| {
+                        full_size_information(&self.parent)?.require_space(missing, extra)
+                    },
+                )
+            },
+        )?;
         check()?;
         Ok(resumed)
     }
@@ -38,18 +63,21 @@ impl LockedReceiverParent<'_> {
         request: &Binding<'_>,
         persist: impl FnOnce(usize, u64, &mut dyn Iterator<Item = u32>) -> io::Result<()>,
     ) -> Result<(StageFile<'_>, Bitmap, u64), RecoveryError> {
-        self.recover_with_layout(bytes, request, |_, end, generation, good| {
-            persist(end, generation, good)
-        })
+        self.recover_replayed(
+            self.replay_bound(bytes, request)?,
+            request,
+            |_| Ok(()),
+            persist,
+        )
     }
 
-    fn recover_with_layout(
+    fn recover_replayed(
         &self,
-        bytes: &[u8],
+        (saved, replay): (ReceiverHeader<'_>, receiver::Replay),
         request: &Binding<'_>,
-        persist: impl FnOnce(Layout, usize, u64, &mut dyn Iterator<Item = u32>) -> io::Result<()>,
+        prepare: impl FnOnce(usize) -> io::Result<()>,
+        persist: impl FnOnce(usize, u64, &mut dyn Iterator<Item = u32>) -> io::Result<()>,
     ) -> Result<(StageFile<'_>, Bitmap, u64), RecoveryError> {
-        let (saved, replay) = self.replay_bound(bytes, request)?;
         if replay.publication != Publication::Staging {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
@@ -63,6 +91,8 @@ impl LockedReceiverParent<'_> {
         if stage.file().metadata()?.len() > saved.manifest.layout().size() {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
+        self.check_staging(&stage, request.final_name)?;
+        prepare(replay.valid_end)?;
         let map = recovery::recover(
             &saved.binding,
             request,
@@ -71,7 +101,7 @@ impl LockedReceiverParent<'_> {
             &replay.checkpoints.recorded,
             |good| {
                 self.check_staging(&stage, request.final_name)?;
-                persist(saved.manifest.layout(), replay.valid_end, generation, good)
+                persist(replay.valid_end, generation, good)
             },
         )?;
         self.check_staging(&stage, request.final_name)?;
