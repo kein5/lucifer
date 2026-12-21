@@ -748,25 +748,21 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
 
     const CHILD: &str = "LUCIFER_TEST_INTENT_ROOT";
     let account = Account::current()?;
-    let root = std::env::var_os(CHILD);
-    let fixture = root
-        .is_none()
-        .then(|| receiver_directory("intent", &account))
-        .transpose()?;
-    let anchor = if let Some(root) = root {
-        OpenOptions::new()
+    let (_scratch, anchor, path) = if let Some(root) = std::env::var_os(CHILD) {
+        let anchor = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .share_mode(3)
-            .open(root)?
+            .open(root)?;
+        (None, anchor, None)
     } else {
-        let (scratch, anchor, _) = fixture.as_ref().unwrap();
+        let (scratch, anchor, path) = receiver_directory("intent", &account)?;
         let status = Command::new(std::env::current_exe()?)
             .args(["--exact", "reverify_intent_after_exit_before_rename"])
             .env(CHILD, &scratch.0)
             .status()?;
         assert_eq!(status.code(), Some(74));
-        anchor.try_clone()?
+        (Some(scratch), anchor, Some(path))
     };
     let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
     let layout = Layout::new(1).unwrap();
@@ -784,7 +780,7 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
         expected: Some(digest),
         no_replace: true,
     };
-    let Some((_, _, path)) = &fixture else {
+    let Some(path) = path else {
         let stage = StageFile::create(held.parent(), 42, &account)?;
         stage.file().write_all(b"a")?;
         stage.file().sync_all()?;
