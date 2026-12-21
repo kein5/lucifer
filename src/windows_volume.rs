@@ -930,8 +930,7 @@ mod native {
         }
     }
 
-    /// A started pull with the attempt for request 1. Send and authenticate
-    /// request 1 with this attempt before supplying its streams.
+    /// A started pull with a fresh attempt for request 1.
     pub struct ResumePull<'j, 'r> {
         job: &'r PendingJob<'j>,
         destination: &'r job_format::WindowsPullDestination,
@@ -945,6 +944,8 @@ mod native {
     /// The job keeps the index lock. Errors before `Resume` change no file.
     #[derive(Debug)]
     pub enum ResumePullError {
+        /// SSH setup or request 1 failed.
+        Handshake(io::Error),
         /// The request, saved plan, parent lock or recovery inspection failed.
         Classify(readback::Error),
         Attempt(io::Error),
@@ -1137,7 +1138,34 @@ mod native {
         }
     }
 
+    impl From<io::Error> for ResumePullError {
+        fn from(error: io::Error) -> Self {
+            Self::Handshake(error)
+        }
+    }
+
     impl ResumePull<'_, '_> {
+        /// Resume over SSH. The inner result reports shutdown after completion.
+        pub fn transfer_over_ssh(self) -> Result<io::Result<()>, ResumePullError> {
+            let ((), shutdown) = crate::ssh::transfer(
+                self.job.index.account,
+                self.alias,
+                crate::control::progress::Transfer::Pull,
+                self.attempt,
+                |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),
+            )?;
+            Ok(shutdown)
+        }
+
+        fn transfer_over_stdio(
+            self,
+            input: &mut impl io::Read,
+            output: &mut impl Write,
+        ) -> Result<(), ResumePullError> {
+            crate::control::initiate_pull(input, output, self.attempt, self.remote)?;
+            self.receive_over_stdio(input, output)
+        }
+
         pub fn attempt(&self) -> Attempt {
             self.attempt
         }

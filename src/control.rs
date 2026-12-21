@@ -87,11 +87,11 @@ pub fn initiate(
     negotiate(&mut input, &mut output, HELLO, request, UNSUPPORTED)
 }
 
-/// Use an attempt from a pending job that has not started. Bind the same remote
-/// source and attempt when receiving the file.
+/// Use a fresh attempt for a new pull or a pull cleared to resume by recovery.
+/// After acceptance, use the same streams, remote source and attempt to receive the file.
 #[cfg_attr(
     target_os = "linux",
-    doc = "After this succeeds, pass the same streams to [`crate::initiator::AuthenticatedPull::receive_over_stdio`]."
+    doc = "Use [`crate::initiator::AuthenticatedPull::receive_over_stdio`] or [`crate::initiator::ResumedPull::receive_over_stdio`]."
 )]
 pub fn initiate_pull(
     input: &mut impl Read,

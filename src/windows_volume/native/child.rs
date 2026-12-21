@@ -3304,6 +3304,35 @@ pub(super) mod tests {
             .join("destination/.lucifer")
             .join(format!("job-{id:032x}"));
         let staged = fs::read(&journal).unwrap();
+        let handshake = |nonce: u128| {
+            let hello = b"\0\0\0\x06XFER\x01\x03";
+            let mut identity = id.to_be_bytes().to_vec();
+            identity.extend(nonce.to_be_bytes());
+            identity.extend(1u64.to_be_bytes());
+            let request = [
+                hello.as_slice(),
+                &49u32.to_be_bytes(),
+                &identity,
+                b"\x02out/file",
+            ]
+            .concat();
+            let reply = [hello.as_slice(), &41u32.to_be_bytes(), &identity, &[0]].concat();
+            (request, reply)
+        };
+        let resume = job
+            .resume_started_pull(&relative, "host", principals, "out/file", hash)
+            .unwrap();
+        let nonce = resume.attempt().nonce;
+        let (request, _) = handshake(nonce);
+        let (_, stale) = handshake(nonce ^ 1);
+        let mut output = Vec::new();
+        assert!(matches!(
+            resume.transfer_over_stdio(&mut stale.as_slice(), &mut output),
+            Err(ResumePullError::Handshake(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(output, request);
+        assert_eq!(fs::read(&journal).unwrap(), staged);
+
         let resume = job
             .resume_started_pull(&relative, "host", principals, "out/file", hash)
             .unwrap();
@@ -3314,7 +3343,7 @@ pub(super) mod tests {
         let replaced = Manifest::parse(&replaced, None).unwrap();
         let mut replies = Vec::new();
         wire::write(&mut replies, attempt, 2, &replaced).unwrap();
-        let mut output = Vec::new();
+        output.clear();
         assert!(matches!(
             resume.receive_over_stdio(&mut replies.as_slice(), &mut output),
             Err(ResumePullError::SourceChanged)
@@ -3337,7 +3366,7 @@ pub(super) mod tests {
             },
         )
         .unwrap();
-        let mut replies = Vec::new();
+        let (request, mut replies) = handshake(attempt.nonce);
         wire::write(&mut replies, attempt, 2, &manifest).unwrap();
         replies.extend([&sent[4..], &3u32.to_be_bytes(), b"abc"].concat());
         let confirmed = SourceConfirmation {
@@ -3348,9 +3377,10 @@ pub(super) mod tests {
         chunk::finish(&mut sent, attempt, 1).unwrap();
         let mut input = replies.as_slice();
         output.clear();
-        resume.receive_over_stdio(&mut input, &mut output).unwrap();
+        resume.transfer_over_stdio(&mut input, &mut output).unwrap();
         assert!(input.is_empty());
-        let mut done = output.strip_prefix(sent.as_slice()).unwrap();
+        let body = output.strip_prefix(request.as_slice()).unwrap();
+        let mut done = body.strip_prefix(sent.as_slice()).unwrap();
         confirmation::read_completion(&mut done, attempt, 3, digest).unwrap();
         assert!(done.is_empty());
         assert_eq!(fs::read(&final_path).unwrap(), b"abc");

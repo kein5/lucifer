@@ -26,6 +26,9 @@ Linux and Windows share progress negotiation and record decoding.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
+For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
+for progress records, request 1 and manifest 2. It reports SSH shutdown
+separately after the receiver confirms completion.
 On Windows, `PreparedPush::transfer_over_ssh` starts a fresh push and returns
 the locked job even if the transfer fails after the start record. Only an
 unexpected transport EOF before CONF lets the sender report receiver exit
