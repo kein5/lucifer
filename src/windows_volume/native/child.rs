@@ -2967,10 +2967,12 @@ pub(super) mod tests {
     fn open_push_routes_retries_without_the_source_and_checks_started_plans() {
         use super::super::{OpenPushError, ProfilePath};
         use crate::{
+            chunk,
             job_format::{JobState, Retry, WindowsPushSource},
             layout::Layout,
             manifest::{self, Manifest},
             push_binding::Principals,
+            recovery::checkpoint::{batch::Request, confirmation},
             recovery::reconcile::{Binding, Direction},
         };
 
@@ -2997,7 +2999,9 @@ pub(super) mod tests {
         let id = job.job();
         assert_eq!(retry, Retry::Transfer);
         assert!(matches!(job.state(), JobState::Requested));
-        let encoded = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+        let digest = *blake3::hash(b"old").as_bytes();
+        let layout = Layout::new(3).unwrap();
+        let encoded = manifest::encode(layout, &digest, &[digest]).unwrap();
         let source_id = source.source_id();
         let binding = Binding {
             job: id,
@@ -3056,28 +3060,58 @@ pub(super) mod tests {
             let attempt = query.attempt();
             assert_eq!(attempt.job, id);
             let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
-            let mut frame = |number: u64, payload: Vec<u8>| {
+            let frame = |replies: &mut Vec<u8>, number: u64, payload: Vec<u8>| {
                 replies.extend((40 + payload.len() as u32).to_be_bytes());
                 replies.extend(id.to_be_bytes());
                 replies.extend(attempt.nonce.to_be_bytes());
                 replies.extend(number.to_be_bytes());
                 replies.extend(payload);
             };
-            frame(1, vec![0]);
-            frame(1, [b"PRNT".as_slice(), &[7; 16]].concat());
+            frame(&mut replies, 1, vec![0]);
+            frame(&mut replies, 1, [b"PRNT".as_slice(), &[7; 16]].concat());
+            let request = Request {
+                attempt,
+                number: 1,
+                index: 0,
+            };
             match reply {
                 Some(Staging) => {
                     for number in [3, 4] {
-                        frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+                        frame(
+                            &mut replies,
+                            number,
+                            [b"STAG".as_slice(), &binding.manifest_id].concat(),
+                        );
                     }
+                    chunk::request(&mut replies, request).unwrap();
+                    chunk::finish(&mut replies, attempt, 1).unwrap();
+                    frame(&mut replies, 5, [b"DONE".as_slice(), &digest].concat());
                 }
-                Some(Receipt) => frame(3, [b"DONE".as_slice(), &[7; 32]].concat()),
+                Some(Receipt) => frame(&mut replies, 3, [b"DONE".as_slice(), &digest].concat()),
                 None => {}
             }
 
             let mut sent = Vec::new();
-            let result = query.resume_over_stdio(&mut replies.as_slice(), &mut sent);
+            let mut input = replies.as_slice();
+            let result = query.resume_over_stdio(&mut input, &mut sent);
             assert_eq!(&sent[54..62], b"\x03in/file");
+            if reply == Some(Staging) && result.is_ok() {
+                assert!(input.is_empty());
+                let source_frame = &sent[62..];
+                let source_len = u32::from_be_bytes(source_frame[..4].try_into().unwrap()) as usize;
+                let mut frames = &source_frame[4 + source_len..];
+                assert_eq!(
+                    manifest::wire::read(&mut frames, attempt, 2, None).unwrap(),
+                    encoded
+                );
+                confirmation::read_start(&mut frames, attempt, 4, binding.manifest_id).unwrap();
+                assert_eq!(
+                    chunk::read_reply(&mut frames, request, layout).unwrap(),
+                    b"old"
+                );
+                confirmation::read(&mut frames, attempt, 5, binding.manifest_id).unwrap();
+                assert!(frames.is_empty());
+            }
             result
         };
         assert!(matches!(
@@ -3092,6 +3126,8 @@ pub(super) mod tests {
                 crate::sender::SourceError::Changed
             ))
         ));
+        fs::write(path.join("missing"), b"old").unwrap();
+        resume(Some(Staging)).unwrap();
         drop(job);
 
         let changed = Principals {
