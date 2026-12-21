@@ -128,7 +128,7 @@ mod transfer;
 #[cfg(windows)]
 pub(crate) use transfer::push;
 #[cfg(windows)]
-pub use transfer::{PushStatus, transfer};
+pub use transfer::{PushStatus, inspect, transfer};
 
 #[test]
 fn agent_command_disables_interactive_login_and_forwarding() {
