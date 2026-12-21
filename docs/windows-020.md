@@ -10,6 +10,8 @@ is a separate proposal. Every 0.2.0 publication here requires full readback.
 
 The agent, initiator, inspect and push binding acceptance remain Linux-only.
 Linux and Windows share progress negotiation and record decoding.
+For inspect, the Linux restriction applies to the CLI and agent. Both
+platforms can send an inspect request and validate its reply.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
