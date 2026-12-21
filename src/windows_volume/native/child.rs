@@ -1498,9 +1498,12 @@ mod tests {
                 manifest_id: manifest.id(),
             };
             if matches!(interruption, PullInterruption::PublicationSync) {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static INJECTED: AtomicBool = AtomicBool::new(false);
                 super::super::staging::SYNC_PUBLICATION
                     .set(|file| {
                         assert_eq!(file.metadata()?.len(), 1);
+                        INJECTED.store(true, Ordering::Relaxed);
                         Err(io::ErrorKind::StorageFull.into())
                     })
                     .unwrap();
@@ -1508,6 +1511,7 @@ mod tests {
                     receiver.commit(&manifest, Some(confirmed), None),
                     Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::StorageFull
                 ));
+                assert!(INJECTED.load(Ordering::Relaxed));
                 std::process::exit(76);
             }
             super::super::staging::AFTER_RENAME
