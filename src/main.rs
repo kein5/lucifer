@@ -1577,6 +1577,7 @@ fn write_pull(
         Retry::Query => write_recovered_pull(
             output,
             job.recover_started_pull(destination, alias, principals, remote, expected),
+            lucifer_xfer::windows_volume::ResumePull::transfer_over_ssh,
         ),
     }
 }
@@ -1636,12 +1637,15 @@ fn write_new_pull_completion(
 }
 
 #[cfg(all(windows, test))]
-fn write_recovered_pull(
+fn write_recovered_pull<'j, 'r>(
     output: &mut impl Write,
     recovered: Result<
-        lucifer_xfer::windows_volume::RecoveredPull<'_, '_>,
+        lucifer_xfer::windows_volume::RecoveredPull<'j, 'r>,
         lucifer_xfer::windows_volume::RecoverPullError,
     >,
+    transfer: impl FnOnce(
+        lucifer_xfer::windows_volume::ResumePull<'j, 'r>,
+    ) -> Result<std::io::Result<()>, PullReceiveError>,
 ) -> ExitCode {
     use lucifer_xfer::{
         recovery::{
@@ -1658,7 +1662,7 @@ fn write_recovered_pull(
         Ok(RecoveredPull::Resume(resume)) => match resume.saved_job_and_digest() {
             Ok((job, digest)) => {
                 let _ = writeln!(output, "xfer: job {job:032x}");
-                match pull_completion(resume.transfer_over_ssh()) {
+                match pull_completion(transfer(resume)) {
                     Ok(failure) => return write_completion(output, job, &digest, failure),
                     Err(error) => resume_pull_diagnostic(&error),
                 }
@@ -1806,7 +1810,11 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         layout::Layout,
         manifest::{self, Manifest, wire},
         push_binding::Principals,
-        recovery::checkpoint::{SourceConfirmation, batch::Request, confirmation},
+        recovery::checkpoint::{
+            SourceConfirmation,
+            batch::{ReceiveError, Request},
+            confirmation,
+        },
         sender::Sender,
         windows_account::Account,
         windows_volume::IndexChain,
@@ -1826,6 +1834,86 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         initiator: &ids.initiator,
         agent: &ids.agent,
     };
+    let layout = Layout::new(data.len() as u64).unwrap();
+    let encoded = manifest::encode(layout, digest.as_bytes(), &[*digest.as_bytes()]).unwrap();
+    let manifest = Manifest::parse(&encoded, None).unwrap();
+    let chunk_replies = |attempt| -> std::io::Result<Vec<u8>> {
+        let mut replies = Vec::new();
+        wire::write(&mut replies, attempt, 2, &manifest)?;
+        let mut request = Vec::new();
+        chunk::request(
+            &mut request,
+            Request {
+                attempt,
+                number: 1,
+                index: 0,
+            },
+        )?;
+        chunk::serve(
+            request.as_slice(),
+            &mut replies,
+            &mut Sender::new(&mut Cursor::new(data), &manifest, attempt),
+        )
+        .unwrap();
+        Ok(replies)
+    };
+
+    let resumed_file = account.profile().join(".xfer").join("resumed");
+    let resumed = WindowsPullDestination::resolve(resumed_file.as_os_str(), OsStr::new(""))?;
+    let open = || {
+        chain
+            .open_pull(&account, &resumed, "lab", "source", hash)
+            .unwrap()
+    };
+    let (job, retry) = open();
+    assert_eq!(retry, Retry::Transfer);
+    let pull = job
+        .new_pull(&resumed, "lab", principals, "source", hash)
+        .unwrap();
+    let first = pull.attempt();
+    let mut partial = Vec::new();
+    wire::write(&mut partial, first, 2, &manifest)?;
+    let (lock, result) = pull.receive_over_stdio(&mut partial.as_slice(), &mut sink());
+    assert!(
+        matches!(result, Err(NewPullError::Receive(ReceiveError::Transport(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    drop(lock);
+    assert!(!resumed_file.try_exists()?);
+
+    let (job, retry) = open();
+    assert_eq!(retry, Retry::Query);
+    let recovered = job.recover_started_pull(&resumed, "lab", principals, "source", hash);
+    let mut report = Vec::new();
+    let code = write_recovered_pull(&mut report, recovered, |resume| {
+        let attempt = resume.attempt();
+        let mut replies = chunk_replies(attempt).unwrap();
+        confirmation::write(
+            &mut replies,
+            3,
+            SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            },
+        )
+        .unwrap();
+
+        resume.receive_over_stdio(&mut replies.as_slice(), &mut sink())?;
+        Ok(Err(std::io::Error::other("shutdown")))
+    });
+    assert_eq!(code, ExitCode::from(4));
+    assert_eq!(
+        report,
+        format!(
+            "xfer: job {0:032x}\n\
+             xfer: completed: job {0:032x} blake3:{digest}\n\
+             xfer: SSH shutdown failed after completion\n",
+            first.job
+        )
+        .as_bytes()
+    );
+    assert_eq!(std::fs::read(resumed_file)?, data);
+    drop(job);
+
     let (job, retry) = chain
         .open_pull(&account, &destination, "lab", "source", hash)
         .unwrap();
@@ -1834,26 +1922,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         .new_pull(&destination, "lab", principals, "source", hash)
         .unwrap();
     let attempt = pull.attempt();
-    let layout = Layout::new(data.len() as u64).unwrap();
-    let encoded = manifest::encode(layout, digest.as_bytes(), &[*digest.as_bytes()]).unwrap();
-    let manifest = Manifest::parse(&encoded, None).unwrap();
-    let mut replies = Vec::new();
-    wire::write(&mut replies, attempt, 2, &manifest)?;
-    let mut request = Vec::new();
-    chunk::request(
-        &mut request,
-        Request {
-            attempt,
-            number: 1,
-            index: 0,
-        },
-    )?;
-    chunk::serve(
-        request.as_slice(),
-        &mut replies,
-        &mut Sender::new(&mut Cursor::new(data), &manifest, attempt),
-    )
-    .unwrap();
+    let mut replies = chunk_replies(attempt)?;
     confirmation::write(
         &mut replies,
         3,
@@ -2092,7 +2161,11 @@ fn recovered_pull_reports_completion_or_the_recovery_failure() {
         ),
     ] {
         let mut output = Vec::new();
-        let code = write_recovered_pull(&mut output, recovered);
+        let code = write_recovered_pull(
+            &mut output,
+            recovered,
+            lucifer_xfer::windows_volume::ResumePull::transfer_over_ssh,
+        );
         assert_eq!(
             (String::from_utf8(output).unwrap(), code),
             (expected.0, ExitCode::from(expected.1))
