@@ -124,11 +124,21 @@ impl StartedPush<'_> {
     /// A staged file calls `staged` after STAG 4, before the source is opened.
     #[cfg(windows)]
     pub fn resume_over_ssh(self, staged: impl FnOnce()) -> io::Result<crate::ssh::PushStatus> {
-        let (account, alias) = (self.account, self.alias);
+        let (child, greeting) = crate::ssh::connect(self.account, self.alias)?;
+        self.resume_over_child(child, greeting, staged)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn resume_over_child(
+        self,
+        child: crate::windows_pipe::Child,
+        greeting: std::time::Instant,
+        staged: impl FnOnce(),
+    ) -> io::Result<crate::ssh::PushStatus> {
         let (expected, attempt) = (self.plan.binding.expected, self.attempt);
-        crate::ssh::push(
-            account,
-            alias,
+        crate::ssh::push_exchange(
+            child,
+            greeting,
             expected,
             attempt,
             |mut input, mut output| {

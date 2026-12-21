@@ -3790,6 +3790,111 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pushes_over_a_child_offer_the_greeting_for_their_expected_digest() {
+        use super::super::{ProfilePath, TransferPushError};
+        use crate::{
+            control::is_unsupported_hello,
+            job_format::{Retry, WindowsPushSource},
+            layout::Layout,
+            manifest::{self, Manifest},
+            push_binding::Principals,
+            recovery::{
+                checkpoint::batch::Attempt,
+                reconcile::{Binding, Direction},
+            },
+            sender::StdioError,
+            ssh::{PushStatus, push_exchange, with_peer},
+        };
+        type Pushed = io::Result<((), Result<(), StdioError>)>;
+
+        let scratch = Scratch::new("push-child");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let source =
+            WindowsPushSource::resolve(r"dir\file.txt".as_ref(), path.as_os_str()).unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let digest = *blake3::hash(b"contents").as_bytes();
+        let encoded = manifest::encode(Layout::new(8).unwrap(), &digest, &[digest]).unwrap();
+
+        for (remote, expected, other, mode) in [
+            ("plain", None, Some(digest), "push-inner-mixed"),
+            ("hashed", Some(digest), None, "mixed"),
+        ] {
+            let control = with_peer(mode, |child, greeting| {
+                let attempt = Attempt { job: 1, nonce: 2 };
+                push_exchange(child, greeting, other, attempt, |_, _| -> Pushed {
+                    panic!("{mode}: the peer accepted the other greeting")
+                })
+            });
+            assert!(
+                matches!(&control, Err(e) if !is_unsupported_hello(e)),
+                "{mode}: {control:?}"
+            );
+
+            let open = || {
+                chain
+                    .open_push(&account, &source, "host", remote, expected, principals)
+                    .unwrap()
+            };
+
+            let (job, retry) = open();
+            assert_eq!(retry, Retry::Transfer);
+            let prepared = job
+                .prepare_push(&source, "host", principals, remote, expected)
+                .unwrap();
+            let Err(error) = with_peer(mode, |child, greeting| {
+                prepared.transfer_over_child(child, greeting)
+            }) else {
+                panic!("{mode}: the fresh push passed the greeting");
+            };
+            assert!(
+                matches!(&error, TransferPushError::Handshake(e) if is_unsupported_hello(e)),
+                "{mode}: {error:?}"
+            );
+
+            let (job, retry) = open();
+            assert_eq!(retry, Retry::Transfer);
+            let binding = Binding {
+                job: job.job(),
+                initiator: principals.initiator,
+                agent: principals.agent,
+                direction: Direction::Push,
+                source: &source.source_id(),
+                parent: &[7; 16],
+                final_name: remote,
+                manifest_id: Manifest::parse(&encoded, None).unwrap().id(),
+                expected,
+                no_replace: true,
+            };
+            let started = job.save_plan(&binding, &encoded).unwrap();
+            drop(started.record_start().unwrap());
+
+            let (job, retry) = open();
+            assert_eq!(retry, Retry::Query);
+            let started = job
+                .started_push(&source, "host", principals, remote, expected)
+                .unwrap();
+            let error = match with_peer(mode, |child, greeting| {
+                started.resume_over_child(child, greeting, || panic!("staged without STAG 4"))
+            }) {
+                Err(error) | Ok(PushStatus::Failed(StdioError::OutcomeUnknown(error))) => error,
+                Ok(status) => panic!("{mode}: {status:?}"),
+            };
+            assert!(is_unsupported_hello(&error), "{mode}: {error:?}");
+        }
+    }
+
+    #[test]
     fn new_pull_retries_failed_greetings_and_publishes_over_pipes() -> io::Result<()> {
         use super::super::{NewPullError, ProfilePath, RecoveredPull};
         use crate::{

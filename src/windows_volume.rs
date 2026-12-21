@@ -1112,9 +1112,18 @@ mod native {
         pub fn transfer_over_ssh(
             self,
         ) -> Result<(PendingJob<'a>, crate::ssh::PushStatus), TransferPushError> {
-            crate::ssh::push(
-                self.job.index.account,
-                self.alias,
+            let (child, greeting) = crate::ssh::connect(self.job.index.account, self.alias)?;
+            self.transfer_over_child(child, greeting)
+        }
+
+        fn transfer_over_child(
+            self,
+            child: crate::windows_pipe::Child,
+            greeting: std::time::Instant,
+        ) -> Result<(PendingJob<'a>, crate::ssh::PushStatus), TransferPushError> {
+            crate::ssh::push_exchange(
+                child,
+                greeting,
                 self.expected,
                 self.attempt,
                 |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),

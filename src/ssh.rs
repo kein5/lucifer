@@ -124,13 +124,13 @@ mod import;
 #[cfg(windows)]
 pub use import::fetch;
 #[cfg(all(windows, test))]
-pub(crate) use transfer::tests::run_with_attempt;
+pub(crate) use transfer::tests::{run_with_attempt, with_peer};
 #[cfg(windows)]
 mod transfer;
 #[cfg(all(windows, test))]
 pub(crate) use transfer::{PULL_DATA, run_pull_agent};
 #[cfg(windows)]
-pub(crate) use transfer::{PushFailure, push};
+pub(crate) use transfer::{PushFailure, connect, push_exchange};
 #[cfg(windows)]
 pub use transfer::{PushStatus, inspect, transfer};
 
