@@ -331,25 +331,27 @@ mod tests {
     }
 
     #[test]
-    fn push_inspect_verifies_size_and_handles_mixed_or_stalled_greetings() -> io::Result<()> {
+    fn inspect_verifies_push_size_and_handles_mixed_or_stalled_greetings() -> io::Result<()> {
         let ids = PushPrincipals {
             initiator: [1; 16],
             agent: [2; 16],
         };
         let layout = Layout::new(PUSH_SIZE).unwrap();
-        let inspect = |mode| {
+        let inspect = |mode, remote| {
             with_peer(mode, |child, greeting| {
-                inspect_exchange(|| Ok((child, greeting)), &ids, Remote::Push(layout), "x")
+                inspect_exchange(|| Ok((child, greeting)), &ids, remote, "x")
             })
         };
-        assert_eq!(inspect("inspect-push")?, Ok(layout));
-        assert_eq!(
-            inspect("inspect-mixed").unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        let error = inspect("inspect-stall").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+        assert_eq!(inspect("inspect-push", Remote::Push(layout))?, Ok(layout));
+        for remote in [Remote::Push(layout), Remote::Pull] {
+            let error = inspect("inspect-mixed", remote).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(crate::control::is_unsupported_hello(&error));
+
+            let error = inspect("inspect-stall", remote).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+        }
         Ok(())
     }
 
