@@ -13,8 +13,9 @@ pub use native::{
     AgentConfiguration, AgentDirectoryError, ChildKind, IndexChain, InspectError, LockedJob,
     LockedReceiverParent, OpenPullError, OpenPushError, ParentLock, PendingJob, PlanPushError,
     PrepareInspectError, PreparedPush, ProfileChain, ProfileError, ProfileLocation,
-    PullDestinationChain, ResumePull, ResumePullError, StartedPull, TransferPushError, VolumeRoot,
-    inspect_local_destination, inspect_over_ssh, open_child, open_private_child,
+    PullDestinationChain, RecoverPullError, RecoveredPull, ResumePull, ResumePullError,
+    StartedPull, TransferPushError, VolumeRoot, inspect_local_destination, inspect_over_ssh,
+    open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{NewPull, NewPullError};
@@ -934,6 +935,20 @@ mod native {
         }
     }
 
+    pub enum RecoveredPull<'j, 'r> {
+        Resume(ResumePull<'j, 'r>),
+        Completed {
+            job: u128,
+            digest: crate::manifest::Digest,
+        },
+    }
+
+    #[derive(Debug)]
+    pub enum RecoverPullError {
+        Resume(ResumePullError),
+        Finish(publication::Error),
+    }
+
     /// A started pull with a fresh attempt for request 1.
     pub struct ResumePull<'j, 'r> {
         job: &'r PendingJob<'j>,
@@ -1295,15 +1310,60 @@ mod native {
             remote: &str,
             expected: Option<crate::manifest::Digest>,
         ) -> Result<Action, publication::Error> {
+            self.finish_started_pull_with_digest(destination, alias, principals, remote, expected)
+                .map(|(action, _)| action)
+        }
+
+        fn finish_started_pull_with_digest(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<(Action, crate::manifest::Digest), publication::Error> {
             self.with_started_pull(
                 destination,
                 alias,
                 principals,
                 remote,
                 expected,
-                |held, request, _| held.finish_pull(request),
+                |held, request, manifest| {
+                    held.finish_pull(request)
+                        .map(|action| (action, *manifest.file_digest()))
+                },
             )
             .map_err(publication::Error::Unknown)?
+        }
+
+        /// Resume only a matching stage. Recheck publication under the parent lock
+        /// before reporting the saved digest. A missing journal never permits resend.
+        pub fn recover_started_pull<'r>(
+            &'r self,
+            destination: &'r job_format::WindowsPullDestination,
+            alias: &'r str,
+            principals: crate::push_binding::Principals<'r>,
+            remote: &'r str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<RecoveredPull<'j, 'r>, RecoverPullError> {
+            use ResumePullError::NotStaging;
+            use StartedPull::Publication;
+
+            match self.resume_started_pull(destination, alias, principals, remote, expected) {
+                Ok(resume) => return Ok(RecoveredPull::Resume(resume)),
+                Err(NotStaging(Publication(_))) => {}
+                Err(error) => return Err(RecoverPullError::Resume(error)),
+            }
+            let (action, digest) = self
+                .finish_started_pull_with_digest(destination, alias, principals, remote, expected)
+                .map_err(RecoverPullError::Finish)?;
+            match action {
+                Action::Completed => Ok(RecoveredPull::Completed {
+                    job: self.id,
+                    digest,
+                }),
+                other => Err(RecoverPullError::Resume(NotStaging(Publication(other)))),
+            }
         }
 
         /// Classify a started pull for retry under the held index lock and a
