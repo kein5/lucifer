@@ -1816,6 +1816,7 @@ fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
 fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     use lucifer_xfer::{
         chunk,
+        control::progress::Transfer,
         layout::Layout,
         manifest::{self, Manifest, wire},
         push_binding::Principals,
@@ -1825,10 +1826,37 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
             confirmation,
         },
         sender::Sender,
+        ssh::{Stage, records::Clock},
         windows_account::Account,
+        windows_pipe::{Child, ParentReader},
         windows_volume::IndexChain,
     };
-    use std::io::{Cursor, sink};
+    use std::{
+        io::{Cursor, ErrorKind, Read, sink},
+        time::{Duration, Instant},
+    };
+
+    struct StalledPeer<'a> {
+        stdout: &'a mut ParentReader,
+        progress: usize,
+        startup: Instant,
+    }
+
+    impl Read for StalledPeer<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.progress == 0 {
+                return self
+                    .stdout
+                    .read(buf, Instant::now() + Duration::from_millis(50));
+            }
+            let n = self
+                .stdout
+                .read(buf, self.startup)
+                .expect("missing progress");
+            self.progress -= n;
+            Ok(n)
+        }
+    }
 
     assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
     let account = Account::current()?;
@@ -1888,6 +1916,66 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     );
     drop(lock);
     assert!(!resumed_file.try_exists()?);
+
+    let (job, retry) = open();
+    assert_eq!(retry, Retry::Query);
+    let recovered = job.recover_started_pull(&resumed, "lab", principals, "source", hash);
+    let mut peer = Child::spawn(
+        &account,
+        &env::current_exe()?,
+        &[
+            "--ignored",
+            "--exact",
+            "pull_progress_peer",
+            "--skip",
+            "stall",
+        ],
+    )?;
+    let startup = Instant::now() + Duration::from_secs(5);
+    let mut byte = [1];
+    while byte != [0] {
+        assert_eq!(peer.stdout.read(&mut byte, startup)?, 1, "peer not ready");
+    }
+    let mut report = Vec::new();
+    let code = write_recovered_pull(&mut report, recovered, |resume| {
+        let attempt = resume.attempt();
+        let mut progress = vec![0; 4];
+        progress.extend(attempt.job.to_be_bytes());
+        progress.extend(attempt.nonce.to_be_bytes());
+        progress.extend(1u64.to_be_bytes());
+        progress.extend(1u64.to_be_bytes());
+        assert_eq!(peer.stdin.as_mut().unwrap().write(&progress, startup)?, 52);
+        let mut frame = Vec::new();
+        wire::write(&mut frame, attempt, 2, &manifest)?;
+        let hello = b"\0\0\0\x06XFER\x01\x13";
+        let stalled = StalledPeer {
+            stdout: &mut peer.stdout,
+            progress: progress.len(),
+            startup,
+        };
+        let clock = Clock::new(Stage::Greeting, startup);
+        let (records, mut output) = clock.open(
+            hello.as_slice().chain(stalled),
+            sink(),
+            Some((Transfer::Pull, attempt)),
+        )?;
+        let mut input = frame.as_slice().chain(records);
+        let result = resume.receive_over_stdio(&mut input, &mut output);
+        assert_eq!(clock.get().0, Stage::Transfer);
+        assert!(
+            matches!(&result, Err(PullReceiveError::Receive(ReceiveError::Transport(e))) if e.kind() == ErrorKind::TimedOut),
+            "{result:?}"
+        );
+        result.map(Ok)
+    });
+    peer.terminate()?;
+    assert_eq!(code, ExitCode::from(4));
+    assert_eq!(
+        report,
+        format!("xfer: job {:032x}\nxfer: pull exchange failed\n", first.job).as_bytes()
+    );
+    assert!(!resumed_file.try_exists()?);
+    drop(job);
 
     let (job, retry) = open();
     assert_eq!(retry, Retry::Query);
@@ -2005,6 +2093,26 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         format!("xfer: completed: job {:032x} {hash_arg}\n", attempt.job).as_bytes()
     );
     assert_eq!(std::fs::read(file)?, data);
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "pull progress peer"]
+fn pull_progress_peer() -> std::io::Result<()> {
+    use std::io::{Read, stdin, stdout};
+
+    if env::args().skip_while(|s| s != "--skip").nth(1).as_deref() != Some("stall") {
+        return Ok(());
+    }
+    let mut stdout = stdout();
+    stdout.write_all(&[0])?;
+    stdout.flush()?;
+    let mut progress = [0; 52];
+    stdin().read_exact(&mut progress)?;
+    stdout.write_all(&progress)?;
+    stdout.flush()?;
+    assert_eq!(stdin().read(&mut [0])?, 0);
     Ok(())
 }
 
