@@ -65,6 +65,12 @@ jobs:
         env:
           XFER_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test --locked --bin xfer -- --ignored --exact push_retry_queries_the_job_it_started --nocapture
+      - name: Start a push with an expected hash and retry it with the Windows test binary
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          XFER_TEST_RUNNER: ${{ runner.environment }}
+        run: cargo test --locked --bin xfer -- --ignored --exact push_with_hash_sends_the_hash_and_requires_it_on_retry --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest

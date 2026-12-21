@@ -2943,19 +2943,14 @@ fn push_rejects_invalid_arguments_before_opening_the_index() {
 }
 
 #[cfg(all(windows, test))]
-#[test]
-#[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
-fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
-    use lucifer_xfer::{
-        chunk,
-        layout::Layout,
-        manifest::{self, Manifest},
-        recovery::checkpoint::batch::{Attempt, Request},
-        windows_account::Account,
-        windows_volume::IndexChain,
+mod push_peer {
+    use super::{
+        ExitCode, PendingJob, PreparedPush, PushStatus, StartedPush, TransferPushError, run,
+        unexpected_pull, write_push,
     };
+    use lucifer_xfer::recovery::checkpoint::batch::Attempt;
 
-    fn frame(replies: &mut Vec<u8>, attempt: Attempt, number: u64, payload: &[u8]) {
+    pub fn frame(replies: &mut Vec<u8>, attempt: Attempt, number: u64, payload: &[u8]) {
         replies.extend((40 + payload.len() as u32).to_be_bytes());
         replies.extend(attempt.job.to_be_bytes());
         replies.extend(attempt.nonce.to_be_bytes());
@@ -2963,8 +2958,8 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
         replies.extend(payload);
     }
 
-    fn accepted(attempt: Attempt) -> Vec<u8> {
-        let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+    pub fn accepted(hello: &[u8; 10], attempt: Attempt) -> Vec<u8> {
+        let mut replies = hello.to_vec();
         frame(&mut replies, attempt, 1, &[0]);
         frame(
             &mut replies,
@@ -2975,7 +2970,7 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
         replies
     }
 
-    fn run_push(
+    pub fn run_push(
         args: &[&str],
         output: &mut Vec<u8>,
         start: impl for<'j, 'r> FnOnce(
@@ -2993,7 +2988,7 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
         )
     }
 
-    fn refuse(args: &[&str]) -> (ExitCode, String) {
+    pub fn refuse(args: &[&str]) -> (ExitCode, String) {
         let mut output = Vec::new();
         let code = run_push(
             args,
@@ -3003,6 +2998,23 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
         );
         (code, String::from_utf8(output).unwrap())
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
+fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
+    use lucifer_xfer::{
+        chunk,
+        layout::Layout,
+        manifest::{self, Manifest},
+        recovery::checkpoint::batch::{Attempt, Request},
+        windows_account::Account,
+        windows_volume::IndexChain,
+    };
+    use push_peer::{accepted, frame, refuse, run_push};
+
+    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x05";
 
     assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
     let account = Account::current()?;
@@ -3053,7 +3065,7 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
                 let replies = if old_peer {
                     b"\0\0\0\x06XFER\x01\x01".to_vec()
                 } else {
-                    let mut replies = accepted(attempt);
+                    let mut replies = accepted(HELLO, attempt);
                     let request = Request {
                         attempt,
                         number: 1,
@@ -3117,7 +3129,7 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
             |_| panic!("started push must query"),
             |push, staged| {
                 let attempt = push.attempt();
-                let mut replies = accepted(attempt);
+                let mut replies = accepted(HELLO, attempt);
                 reply(&mut replies, attempt);
                 Ok(push
                     .resume_over_stdio(&mut replies.as_slice(), &mut sent, staged)
@@ -3201,5 +3213,106 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
             "xfer: unknown: push completion unconfirmed\n".to_owned()
         )
     );
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
+fn push_with_hash_sends_the_hash_and_requires_it_on_retry() -> std::io::Result<()> {
+    use lucifer_xfer::{chunk, recovery::checkpoint::batch::Request, windows_account::Account};
+    use push_peer::{accepted, frame, refuse, run_push};
+
+    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x25";
+
+    assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
+    let local = Account::current()?.profile().join(".xfer").join("local");
+    let digest = blake3::hash(&std::fs::read(&local)?);
+    let local = local.to_str().unwrap();
+    let hash = format!("blake3:{digest}");
+    let other = format!("blake3:{}", blake3::hash(b"other"));
+    let args = ["push", "--hash", &hash, local, "lab:hashed"];
+    let changed = ["push", "--hash", &other, local, "lab:hashed"];
+    let done = [b"DONE".as_slice(), digest.as_bytes()].concat();
+    let request_tail =
+        |operation: u8| [[operation].as_slice(), digest.as_bytes(), b"hashed"].concat();
+
+    assert_eq!(
+        refuse(&changed),
+        (
+            ExitCode::from(5),
+            "xfer: push source does not match --hash\n".to_owned()
+        )
+    );
+
+    let mut output = Vec::new();
+    let mut sent = Vec::new();
+    let mut started = None;
+    let code = run_push(
+        &args,
+        &mut output,
+        |prepared| {
+            let attempt = prepared.attempt();
+            started = Some(attempt.job);
+            let mut replies = accepted(HELLO, attempt);
+            let request = Request {
+                attempt,
+                number: 1,
+                index: 0,
+            };
+            chunk::request(&mut replies, request).unwrap();
+            chunk::finish(&mut replies, attempt, 1).unwrap();
+            frame(&mut replies, attempt, 4, &done);
+            let (pending, transfer) =
+                prepared.transfer_over_stdio(&mut replies.as_slice(), &mut sent)?;
+            transfer.unwrap();
+            Ok((pending, PushStatus::Complete(Ok(()))))
+        },
+        |_, _| panic!("unstarted push must start"),
+    );
+    let job = started.expect("push did not start");
+    let completed = format!("xfer: completed: job {job:032x} blake3:{digest}\n");
+    assert_eq!(
+        (code, String::from_utf8(output).unwrap()),
+        (
+            ExitCode::SUCCESS,
+            format!("xfer: job {job:032x}\n{completed}")
+        )
+    );
+    assert_eq!(sent[..10], *HELLO);
+    assert_eq!(sent[54..93], request_tail(1));
+
+    for args in [&["push", local, "lab:hashed"][..], &changed] {
+        assert_eq!(
+            refuse(args),
+            (
+                ExitCode::from(6),
+                "xfer: unknown: --hash conflicts with saved plan\n".to_owned()
+            ),
+            "{args:?}"
+        );
+    }
+
+    let mut output = Vec::new();
+    let mut sent = Vec::new();
+    let code = run_push(
+        &args,
+        &mut output,
+        |_| panic!("started push must query"),
+        |push, staged| {
+            let attempt = push.attempt();
+            let mut replies = accepted(HELLO, attempt);
+            frame(&mut replies, attempt, 3, &done);
+            push.resume_over_stdio(&mut replies.as_slice(), &mut sent, staged)
+                .unwrap();
+            Ok(PushStatus::Complete(Ok(())))
+        },
+    );
+    assert_eq!(
+        (code, String::from_utf8(output).unwrap()),
+        (ExitCode::SUCCESS, completed)
+    );
+    assert_eq!(sent[..10], *HELLO);
+    assert_eq!(sent[54..93], request_tail(3));
     Ok(())
 }
