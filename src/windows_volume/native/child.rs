@@ -4125,6 +4125,105 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn resumed_pull_stays_complete_after_agent_exit_failure() -> io::Result<()> {
+        resume_over_pipes("pull-agent")?;
+        resume_over_pipes("pull-agent-fail")
+    }
+
+    fn resume_over_pipes(mode: &str) -> io::Result<()> {
+        use super::super::{NewPullError, ProfilePath};
+        use crate::{
+            job_format::{Retry, WindowsPullDestination},
+            layout::Layout,
+            manifest::{self, Manifest, wire},
+            push_binding::Principals,
+            recovery::{checkpoint::batch::ReceiveError, reconcile::Action},
+            ssh::{PULL_DATA, run_pull_agent},
+        };
+
+        let account = Account::current()?;
+        let (scratch, anchor) = new_receiver_fixture(mode, &account)?;
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            &account,
+        )?);
+        fs::rename(path.join(".lucifer"), path.join(".xfer"))?;
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let destination =
+            WindowsPullDestination::resolve(r"destination\file".as_ref(), path.as_os_str())
+                .unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let digest = *blake3::hash(PULL_DATA).as_bytes();
+        let hash = Some(digest);
+        let open = || {
+            chain
+                .open_pull(&account, &destination, "host", "data", hash)
+                .unwrap()
+        };
+        let (job, retry) = open();
+        assert_eq!(retry, Retry::Transfer);
+        let pull = job
+            .new_pull(&destination, "host", principals, "data", hash)
+            .unwrap();
+        let first = pull.attempt();
+        let encoded = manifest::encode(
+            Layout::new(PULL_DATA.len() as u64).unwrap(),
+            &digest,
+            &[digest],
+        )
+        .unwrap();
+        let mut replies = Vec::new();
+        wire::write(
+            &mut replies,
+            first,
+            2,
+            &Manifest::parse(&encoded, None).unwrap(),
+        )
+        .unwrap();
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut io::sink());
+        assert!(
+            matches!(result, Err(NewPullError::Receive(ReceiveError::Transport(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        drop(lock);
+        let file = path.join("destination/file");
+        assert!(!file.try_exists()?);
+
+        let (job, retry) = open();
+        assert_eq!((job.job(), retry), (first.job, Retry::Query));
+        let resume = job
+            .resume_started_pull(&destination, "host", principals, "data", hash)
+            .unwrap();
+        assert_ne!(resume.attempt().nonce, first.nonce);
+        let shutdown = run_pull_agent(mode, resume.attempt(), |mut input, mut output| {
+            resume.transfer_over_stdio(&mut input, &mut output).unwrap();
+            Ok(())
+        })?;
+        if mode == "pull-agent" {
+            shutdown?;
+        } else {
+            assert_eq!(shutdown.unwrap_err().kind(), io::ErrorKind::Other);
+        }
+        drop(job);
+        assert_eq!(fs::read(file)?, PULL_DATA);
+        let (job, retry) = open();
+        assert_eq!((job.job(), retry), (first.job, Retry::Query));
+        assert_eq!(
+            job.query_started_pull(&destination, "host", principals, "data", hash)
+                .unwrap(),
+            Action::Completed
+        );
+        Ok(())
+    }
+
     pub(crate) fn serve_test_pull(payload: &[u8]) -> io::Result<()> {
         let scratch = Scratch::new("pipe-pull");
         let canonical = scratch.0.canonicalize()?;

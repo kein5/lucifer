@@ -191,7 +191,7 @@ pub(crate) mod tests {
     const PULL_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x13";
     const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x35";
     const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
-    const PULL_DATA: &[u8] = b"\0\r\n\x1a\xff";
+    pub(crate) const PULL_DATA: &[u8] = b"\0\r\n\x1a\xff";
     const PUSH_SIZE: u64 = 0x01_0203_0405;
 
     #[test]
@@ -211,9 +211,9 @@ pub(crate) mod tests {
             assert!(crate::control::is_unsupported_hello(&error));
             process::exit(0);
         }
-        if mode == "pull-agent" {
+        if matches!(mode.as_str(), "pull-agent" | "pull-agent-fail") {
             crate::windows_volume::serve_test_pull(PULL_DATA)?;
-            process::exit(0);
+            process::exit(i32::from(mode == "pull-agent-fail"));
         }
         let mut request = [0; 10];
         stdin.read_exact(&mut request)?;
@@ -286,6 +286,18 @@ pub(crate) mod tests {
             stdout.flush()?;
         }
         process::exit(if mode == "fail" { 1 } else { 0 });
+    }
+
+    pub(crate) fn run_pull_agent(
+        mode: &str,
+        attempt: Attempt,
+        operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        with_peer(mode, |child, greeting| {
+            let ((), shutdown) =
+                exchange(child, greeting, Some((Transfer::Pull, attempt)), operation)?;
+            Ok(shutdown)
+        })
     }
 
     fn run_with<T>(
@@ -506,7 +518,7 @@ pub(crate) mod tests {
             recovery::checkpoint::{batch::Request, confirmation},
         };
 
-        let ((), shutdown) = run_with("pull-agent", Transfer::Pull, |mut input, mut output| {
+        run_pull_agent("pull-agent", ATTEMPT, |mut input, mut output| {
             let attempt = ATTEMPT;
             crate::control::initiate_pull(&mut input, &mut output, attempt, "data")?;
             let bytes = wire::read(&mut input, attempt, 2, None).unwrap();
@@ -532,8 +544,7 @@ pub(crate) mod tests {
             output.write_all(b"DONE")?;
             output.write_all(digest.as_bytes())?;
             output.flush()
-        })?;
-        shutdown
+        })?
     }
 
     #[test]
@@ -560,3 +571,6 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod push_tests;
+
+#[cfg(test)]
+pub(crate) use tests::{PULL_DATA, run_pull_agent};

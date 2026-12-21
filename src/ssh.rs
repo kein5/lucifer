@@ -129,6 +129,8 @@ pub(crate) use transfer::tests::run_with_attempt;
 mod transfer;
 #[cfg(windows)]
 pub(crate) use transfer::push;
+#[cfg(all(windows, test))]
+pub(crate) use transfer::{PULL_DATA, run_pull_agent};
 #[cfg(windows)]
 pub use transfer::{PushStatus, inspect, transfer};
 
