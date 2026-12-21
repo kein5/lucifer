@@ -14,7 +14,7 @@ use crate::recovery::{
         publication::{
             StdioError,
             journal_io::{
-                correction_bytes, journal_limit, max_journal_bytes, read_journal,
+                correction_bytes, current_journal, journal_limit, max_journal_bytes, read_journal,
                 remaining_journal_bytes,
             },
             stage_record,
@@ -122,15 +122,6 @@ pub fn recover_staging<'a>(
         nonce,
         |file| DiskJournal::reopen(file, request),
     )
-}
-
-const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-
-fn current_journal(file: &File) -> io::Result<bool> {
-    let modified = file.metadata()?.modified()?;
-    Ok(std::time::SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age < RECEIPT_RETENTION))
 }
 
 /// Confirm an unexpired receipt under the destination lock without reopening the source.

@@ -24,6 +24,15 @@ pub(super) fn max_journal_bytes() -> u64 {
         + u64::from(layout.count()) * journal::RECORD as u64
 }
 
+const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+pub(crate) fn current_journal(file: &File) -> io::Result<bool> {
+    let modified = file.metadata()?.modified()?;
+    Ok(std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age < RECEIPT_RETENTION))
+}
+
 pub(crate) fn read_journal(file: &File) -> io::Result<Vec<u8>> {
     use std::io::Read;
 
