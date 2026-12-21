@@ -1,4 +1,4 @@
-use super::super::{PARTIAL_PREFIX as PREFIX, is_staging_name};
+use super::super::{PARTIAL_PREFIX as PREFIX, is_staging_name, stage_record::validate_name};
 use super::{Binding, Coordinator, Journal, LinuxStore, Manifest, component, recovery};
 use crate::linux::{create_private, nonce};
 use std::{fs::File, io, os::fd::AsRawFd};
@@ -10,16 +10,7 @@ fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
 }
 
 pub(super) fn partial_name(name: &str) -> io::Result<std::ffi::CString> {
-    let suffix = name
-        .strip_prefix(PREFIX)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    if suffix.len() != 32
-        || !suffix
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    validate_name(name)?;
     component(name)
 }
 
