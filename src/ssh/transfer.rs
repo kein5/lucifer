@@ -342,7 +342,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn with_peer<T, E: From<io::Error>>(
+    pub(crate) fn with_peer<T, E: From<io::Error>>(
         mode: &str,
         operation: impl FnOnce(Child, Instant) -> Result<T, E>,
     ) -> Result<T, E> {

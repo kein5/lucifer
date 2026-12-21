@@ -124,7 +124,7 @@ mod import;
 #[cfg(windows)]
 pub use import::fetch;
 #[cfg(all(windows, test))]
-pub(crate) use transfer::tests::run_with_attempt;
+pub(crate) use transfer::tests::{run_with_attempt, with_peer};
 #[cfg(windows)]
 mod transfer;
 #[cfg(all(windows, test))]
