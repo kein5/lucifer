@@ -3421,6 +3421,114 @@ mod tests {
     }
 
     #[test]
+    fn remote_inspection_checks_ids_and_access_before_lookup_and_leaves_no_records()
+    -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{
+            account_format::{Access, PushPrincipals},
+            control::inspect::{Refusal, Remote},
+            layout::Layout,
+        };
+
+        fn tree(dir: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) -> io::Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    out.push((path.clone(), None));
+                    tree(&path, out)?;
+                } else {
+                    out.push((path.clone(), Some(fs::read(&path)?)));
+                }
+            }
+            Ok(())
+        }
+
+        let scratch = Scratch::new("agent-dry-run");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&account, Some(Access::ReadCreate), || Ok(()))?
+            .ids;
+        let agent = path.join(".xfer-agent");
+        let root = agent.join("root");
+        fs::write(root.join("data"), b"abc")?;
+        set_acl(&root.join("data"), "");
+        fs::create_dir(root.join("dir"))?;
+        set_acl(&root.join("dir"), "");
+        fs::write(root.join("dir").join("file.txt"), b"contents")?;
+        fs::create_dir(root.join("shared"))?;
+        set_acl(&root.join("shared"), "(A;;FR;;;BU)");
+        let records = || -> io::Result<_> {
+            let mut out = Vec::new();
+            tree(&agent, &mut out)?;
+            out.sort();
+            Ok(out)
+        };
+        let before = records()?;
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_agent(&account)
+            .unwrap();
+        let inspect = |ids: &PushPrincipals, remote: Remote, name: &str| {
+            chain.inspect_remote(&account, ids, remote, name)
+        };
+        let layout = Layout::new(5).unwrap();
+        let push = Remote::Push(layout);
+        let pull = Remote::Pull;
+        let policy = agent.join("access");
+
+        fs::write(&policy, b"read\n")?;
+        for stale in [
+            PushPrincipals {
+                initiator: [9; 16],
+                agent: ids.agent,
+            },
+            PushPrincipals {
+                initiator: ids.initiator,
+                agent: [9; 16],
+            },
+        ] {
+            assert_eq!(inspect(&stale, push, "data"), Err(Refusal::Principals));
+            assert_eq!(inspect(&stale, pull, "missing"), Err(Refusal::Principals));
+        }
+        assert_eq!(inspect(&ids, push, "data"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, push, "missing/new"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, pull, "data"), Ok(Layout::new(3).unwrap()));
+        fs::write(&policy, b"create\n")?;
+        assert_eq!(inspect(&ids, pull, "missing"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, pull, "data"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, push, "new"), Ok(layout));
+        fs::write(&policy, b"read-create\n")?;
+
+        assert_eq!(inspect(&ids, pull, "data"), Ok(Layout::new(3).unwrap()));
+        assert_eq!(
+            inspect(&ids, pull, "dir/file.txt"),
+            Ok(Layout::new(8).unwrap())
+        );
+        assert_eq!(inspect(&ids, push, "new"), Ok(layout));
+        assert_eq!(inspect(&ids, push, "dir/new"), Ok(layout));
+        assert_eq!(inspect(&ids, push, "data"), Err(Refusal::Collision));
+        assert_eq!(inspect(&ids, push, "dir/FILE.txt"), Err(Refusal::Collision));
+        assert_eq!(inspect(&ids, push, "missing/new"), Err(Refusal::Missing));
+        assert_eq!(inspect(&ids, pull, "missing"), Err(Refusal::Missing));
+        assert_eq!(inspect(&ids, pull, "dir/missing"), Err(Refusal::Missing));
+        assert_eq!(
+            inspect(&ids, pull, r"dir\file.txt"),
+            Err(Refusal::UnsupportedSource)
+        );
+        assert_eq!(inspect(&ids, push, r"dir\new"), Err(Refusal::Io));
+        assert_eq!(inspect(&ids, push, "shared/new"), Err(Refusal::Io));
+        set_acl(&root, "(A;;FR;;;BU)");
+        assert_eq!(inspect(&ids, pull, "data"), Err(Refusal::Setup));
+        set_acl(&root, "");
+
+        assert_eq!(records()?, before);
+        Ok(())
+    }
+
+    #[test]
     fn agent_and_index_directories_must_exist_and_be_private_independently() {
         use super::super::{ProfileError, ProfileLocation, ProfilePath};
 
