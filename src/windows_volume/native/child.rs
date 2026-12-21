@@ -3607,7 +3607,7 @@ mod tests {
 
     #[test]
     fn pull_root_requires_read_access_and_serves_the_configured_file() -> io::Result<()> {
-        use super::super::ProfilePath;
+        use super::super::{AgentDirectoryError, ProfilePath};
         use crate::{
             account_format::Access,
             chunk,
@@ -3632,10 +3632,22 @@ mod tests {
         fs::write(&data, b"abc")?;
         set_acl(&data, "");
         let (account, chain) = open_test_agent(path)?;
-        assert_eq!(
-            chain.open_pull_root(&account).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assert!(chain.open_pull_root(&account)?.is_none());
+
+        let root = agent.join("root");
+        set_acl(&root, "(A;;FR;;;BU)");
+        assert!(matches!(
+            chain.open_pull_root(&account),
+            Err(AgentDirectoryError::Root(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        set_acl(&root, "");
+        let principals = agent.join("principals");
+        set_acl(&principals, "(A;;FR;;;BU)");
+        assert!(matches!(
+            chain.open_pull_root(&account),
+            Err(AgentDirectoryError::Setup(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        set_acl(&principals, "");
 
         let attempt = Attempt { job: 1, nonce: 2 };
         let request = Request {
@@ -3655,7 +3667,7 @@ mod tests {
         input.extend(digest.as_bytes());
         for policy in [&b"read\n"[..], b"read-create\n"] {
             fs::write(agent.join("access"), policy)?;
-            let root = chain.open_pull_root(&account)?;
+            let root = chain.open_pull_root(&account)?.unwrap();
             let source = RootedSource::plan(root.as_handle(), "data", None).unwrap();
             let mut output = Vec::new();
             let mut requests = &input[..];

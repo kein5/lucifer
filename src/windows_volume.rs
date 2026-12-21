@@ -7,10 +7,11 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    AgentConfiguration, ChildKind, IndexChain, InspectError, LockedJob, LockedReceiverParent,
-    OpenPushError, ParentLock, PendingJob, PlanPushError, PrepareInspectError, PreparedPush,
-    ProfileChain, ProfileError, ProfileLocation, TransferPushError, VolumeRoot,
-    inspect_local_destination, inspect_over_ssh, open_child, open_private_child,
+    AgentConfiguration, AgentDirectoryError, ChildKind, IndexChain, InspectError, LockedJob,
+    LockedReceiverParent, OpenPushError, ParentLock, PendingJob, PlanPushError,
+    PrepareInspectError, PreparedPush, ProfileChain, ProfileError, ProfileLocation,
+    TransferPushError, VolumeRoot, inspect_local_destination, inspect_over_ssh, open_child,
+    open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -594,6 +595,26 @@ mod native {
         pub ids: PushPrincipals,
     }
 
+    #[derive(Debug)]
+    pub enum AgentDirectoryError {
+        Root(io::Error),
+        Setup(io::Error),
+    }
+
+    impl From<io::Error> for AgentDirectoryError {
+        fn from(error: io::Error) -> Self {
+            Self::Setup(error)
+        }
+    }
+
+    impl From<AgentDirectoryError> for io::Error {
+        fn from(error: AgentDirectoryError) -> Self {
+            match error {
+                AgentDirectoryError::Root(error) | AgentDirectoryError::Setup(error) => error,
+            }
+        }
+    }
+
     impl ProfileChain {
         /// Check every ancestor before looking for an existing agent directory.
         pub fn open(account: &Account) -> Result<Self, ProfileError> {
@@ -606,17 +627,21 @@ mod native {
 
         /// Read the current setup without creating or repairing missing entries.
         pub fn inspect(&self, account: &Account) -> io::Result<AgentConfiguration> {
-            Self::inspect_directory(self.agent_directory(), account).map(|(config, _root)| config)
+            let (config, _) = Self::inspect_directory(self.agent_directory(), account)?;
+            Ok(config)
         }
 
-        /// Return the verified root for serving a pull, or `PermissionDenied`
-        /// unless the policy allows reads. Keep the chain open while serving.
-        pub fn open_pull_root(&self, account: &Account) -> io::Result<File> {
+        /// Return the verified root for serving a pull, or `None` for a valid
+        /// create-only policy. Keep the chain open while serving.
+        pub fn open_pull_root(
+            &self,
+            account: &Account,
+        ) -> Result<Option<File>, AgentDirectoryError> {
             let (config, root) = Self::inspect_directory(self.agent_directory(), account)?;
-            if !matches!(config.access, Access::Read | Access::ReadCreate) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            Ok(root)
+            Ok(match config.access {
+                Access::Create => None,
+                Access::Read | Access::ReadCreate => Some(root),
+            })
         }
 
         /// Answer a dry run beneath the configured root without creating,
@@ -678,9 +703,10 @@ mod native {
         fn inspect_directory(
             dir: BorrowedHandle<'_>,
             account: &Account,
-        ) -> io::Result<(AgentConfiguration, File)> {
+        ) -> Result<(AgentConfiguration, File), AgentDirectoryError> {
             require_private_acl(dir, account)?;
-            let root = open_private_child(dir, "root", ChildKind::Directory, account)?;
+            let root = open_private_child(dir, "root", ChildKind::Directory, account)
+                .map_err(AgentDirectoryError::Root)?;
             let principals = open_private_child(dir, "principals", ChildKind::Source, account)?;
             let policy = open_private_child(dir, "access", ChildKind::Source, account)?;
             let config = AgentConfiguration {
