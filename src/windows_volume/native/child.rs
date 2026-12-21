@@ -3634,28 +3634,6 @@ mod tests {
         let (account, chain) = open_test_agent(path)?;
         assert!(chain.open_pull_root(&account)?.is_none());
 
-        let root = agent.join("root");
-        let away = agent.join("root-away");
-        fs::rename(&root, &away)?;
-        assert!(matches!(
-            chain.open_pull_root(&account),
-            Err(AgentDirectoryError::RootOpen(error)) if error.kind() == io::ErrorKind::NotFound
-        ));
-        fs::rename(&away, &root)?;
-        set_acl(&root, "(A;;FR;;;BU)");
-        assert!(matches!(
-            chain.open_pull_root(&account),
-            Err(AgentDirectoryError::RootAcl(error)) if error.kind() == io::ErrorKind::PermissionDenied
-        ));
-        set_acl(&root, "");
-        let principals = agent.join("principals");
-        set_acl(&principals, "(A;;FR;;;BU)");
-        assert!(matches!(
-            chain.open_pull_root(&account),
-            Err(AgentDirectoryError::Setup(error)) if error.kind() == io::ErrorKind::PermissionDenied
-        ));
-        set_acl(&principals, "");
-
         let attempt = Attempt { job: 1, nonce: 2 };
         let request = Request {
             attempt,
@@ -3672,6 +3650,76 @@ mod tests {
         input.extend(3u64.to_be_bytes());
         input.extend(b"DONE");
         input.extend(digest.as_bytes());
+        let outer = b"\0\0\0\x06XFER\x01\x13";
+        let inner = b"\0\0\0\x06XFER\x01\x03";
+        let mut id = attempt.job.to_be_bytes().to_vec();
+        id.extend(attempt.nonce.to_be_bytes());
+        id.extend(1u64.to_be_bytes());
+        let mut exchange = [
+            outer.as_slice(),
+            inner,
+            &45u32.to_be_bytes(),
+            &id,
+            b"\x02data",
+        ]
+        .concat();
+        exchange.extend(&input);
+        let serve = || -> io::Result<_> {
+            let mut recorded = Vec::new();
+            let result = crate::control::serve_from(exchange.as_slice(), &mut recorded, || {
+                open_test_agent(path)
+            });
+            let mut records = recorded.strip_prefix(outer).unwrap();
+            let mut decoder = crate::control::progress::Decoder::new(attempt);
+            let mut progress = Vec::new();
+            let mut decoded = Vec::new();
+            while !records.is_empty() {
+                let mut buf = [0; 256];
+                let n = decoder.read(&mut records, &mut buf, || progress.push(decoded.len()))?;
+                assert_ne!(n, 0);
+                decoded.extend_from_slice(&buf[..n]);
+            }
+            assert!(decoder.at_boundary());
+            Ok((result, decoded, progress))
+        };
+        let (denied, bytes, progress) = serve()?;
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(bytes, inner);
+        assert!(progress.is_empty());
+
+        let root = agent.join("root");
+        let away = agent.join("root-away");
+        fs::rename(&root, &away)?;
+        assert!(matches!(
+            chain.open_pull_root(&account),
+            Err(AgentDirectoryError::RootOpen(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        let (missing, bytes, progress) = serve()?;
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(bytes, inner);
+        assert!(progress.is_empty());
+        fs::rename(&away, &root)?;
+        set_acl(&root, "(A;;FR;;;BU)");
+        assert!(matches!(
+            chain.open_pull_root(&account),
+            Err(AgentDirectoryError::RootAcl(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let (invalid, bytes, progress) = serve()?;
+        assert_eq!(invalid.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            bytes,
+            [inner.as_slice(), &41u32.to_be_bytes(), &id, &[11]].concat()
+        );
+        assert!(progress.is_empty());
+        set_acl(&root, "");
+        let principals = agent.join("principals");
+        set_acl(&principals, "(A;;FR;;;BU)");
+        assert!(matches!(
+            chain.open_pull_root(&account),
+            Err(AgentDirectoryError::Setup(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        set_acl(&principals, "");
+
         for policy in [&b"read\n"[..], b"read-create\n"] {
             fs::write(agent.join("access"), policy)?;
             let root = chain.open_pull_root(&account)?.unwrap();
@@ -3699,6 +3747,11 @@ mod tests {
             );
             confirmation::read(&mut replies, attempt, 3, manifest.id())?;
             assert!(replies.is_empty());
+            let (result, decoded, progress) = serve()?;
+            result?;
+            assert_eq!(progress, [inner.len()]);
+            let expected = [inner.as_slice(), &41u32.to_be_bytes(), &id, &[0], &output].concat();
+            assert_eq!(decoded, expected);
         }
         Ok(())
     }
