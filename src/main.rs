@@ -522,65 +522,114 @@ fn receive_failure(
 #[cfg(all(windows, test))]
 fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u8, &'static str) {
     use lucifer_xfer::{
-        control,
         manifest::{self, wire::ReadError},
-        recovery::{
-            checkpoint::{
-                batch::{self, ReceiveError},
-                publication::{Error, StdioError},
-            },
-            readback,
-        },
         windows_volume::NewPullError::*,
     };
     use std::io::ErrorKind;
 
-    fn local(kind: ErrorKind, other: &'static str) -> (u8, &'static str) {
-        match kind {
-            ErrorKind::AlreadyExists | ErrorKind::WouldBlock => (6, "pull destination conflict"),
-            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
-            _ => (9, other),
-        }
-    }
-
     match error {
-        Handshake(e) => match control::refusal(e) {
-            Some(reason) => (4, reason),
-            None if control::is_unsupported_hello(e) => (8, "unsupported SSH agent protocol"),
-            None => (4, "SSH agent exchange failed"),
-        },
+        Handshake(e) => pull_handshake_diagnostic(e),
         Index(e) | Start(e) => match e.kind() {
             ErrorKind::AlreadyExists => (6, "pull conflicts with saved plan"),
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
             _ => (9, "cannot save pull to pending copy index"),
         },
-        Manifest(ReadError::Io(_))
-        | Receive(ReceiveError::Transport(_))
-        | Commit(StdioError::Confirmation(_)) => (4, "pull exchange failed"),
+        Manifest(ReadError::Io(_)) => (4, "pull exchange failed"),
         Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)) => {
             (5, "pull source does not match --hash")
         }
         Manifest(_) => (5, "invalid pull manifest"),
-        Destination(e) => local(e.kind(), "cannot open pull destination"),
-        Create(e)
-        | Receive(ReceiveError::Checkpoint(e) | ReceiveError::Batch(batch::Error::Io(e)))
-        | Commit(StdioError::Publication(
-            Error::Unpublished(e) | Error::Verification(readback::Error::Io(e)),
-        )) => local(e.kind(), "cannot store pull"),
-        Receive(ReceiveError::Batch(_))
-        | Commit(StdioError::Publication(Error::Verification(_))) => {
-            (5, "pull verification failed")
+        Destination(e) => pull_local_diagnostic(e.kind(), "cannot open pull destination"),
+        Create(e) => pull_local_diagnostic(e.kind(), "cannot store pull"),
+        Receive(e) => pull_receive_diagnostic(e),
+        Commit(e) => pull_commit_diagnostic(e),
+        Published { .. } => (4, "pull published but cannot send completion"),
+    }
+}
+
+#[cfg(all(windows, test))]
+fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
+    use lucifer_xfer::{
+        manifest::wire::ReadError,
+        recovery::{RecoveryError, readback},
+        windows_volume::ResumePullError::*,
+    };
+    use std::io::ErrorKind;
+
+    match error {
+        Handshake(e) => pull_handshake_diagnostic(e),
+        Classify(readback::Error::Io(e)) | Attempt(e) | Resume(RecoveryError::Io(e))
+            if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) =>
+        {
+            (7, "unknown: insufficient space for pull recovery")
         }
-        Commit(StdioError::Publication(Error::Conflict(_))) => (6, "pull destination conflict"),
-        Commit(StdioError::Publication(Error::Unknown(_))) => {
+        Classify(_) | Attempt(_) | NotStaging(_) | Resume(_) => {
             (4, "unknown: pull completion unconfirmed")
         }
-        Commit(StdioError::Publication(Error::PublishedUncertain(_))) => {
+        Manifest(ReadError::Io(_)) => (4, "pull exchange failed"),
+        Manifest(_) => (5, "invalid pull manifest"),
+        SourceChanged => (10, "pull source changed"),
+        Receive(e) => pull_receive_diagnostic(e),
+        Commit(e) => pull_commit_diagnostic(e),
+    }
+}
+
+#[cfg(all(windows, test))]
+fn pull_handshake_diagnostic(error: &std::io::Error) -> (u8, &'static str) {
+    use lucifer_xfer::control;
+
+    match control::refusal(error) {
+        Some(reason) => (4, reason),
+        None if control::is_unsupported_hello(error) => (8, "unsupported SSH agent protocol"),
+        None => (4, "SSH agent exchange failed"),
+    }
+}
+
+#[cfg(all(windows, test))]
+fn pull_receive_diagnostic(
+    error: &lucifer_xfer::recovery::checkpoint::batch::ReceiveError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::recovery::checkpoint::batch::{Error, ReceiveError::*};
+
+    match error {
+        Transport(_) => (4, "pull exchange failed"),
+        Checkpoint(e) | Batch(Error::Io(e)) => pull_local_diagnostic(e.kind(), "cannot store pull"),
+        Batch(_) => (5, "pull verification failed"),
+    }
+}
+
+#[cfg(all(windows, test))]
+fn pull_commit_diagnostic(
+    error: &lucifer_xfer::recovery::checkpoint::publication::StdioError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::recovery::{
+        checkpoint::publication::{Error, StdioError::*},
+        readback,
+    };
+
+    match error {
+        Confirmation(_) => (4, "pull exchange failed"),
+        Publication(Error::Unpublished(e) | Error::Verification(readback::Error::Io(e))) => {
+            pull_local_diagnostic(e.kind(), "cannot store pull")
+        }
+        Publication(Error::Verification(_)) => (5, "pull verification failed"),
+        Publication(Error::Conflict(_)) => (6, "pull destination conflict"),
+        Publication(Error::Unknown(_)) => (4, "unknown: pull completion unconfirmed"),
+        Publication(Error::PublishedUncertain(_)) => {
             (4, "pull published with uncertain durability")
         }
-        Published { .. } | Commit(StdioError::Published(_)) => {
-            (4, "pull published but cannot send completion")
-        }
+        Published(_) => (4, "pull published but cannot send completion"),
+    }
+}
+
+#[cfg(all(windows, test))]
+fn pull_local_diagnostic(kind: std::io::ErrorKind, other: &'static str) -> (u8, &'static str) {
+    use std::io::ErrorKind;
+
+    match kind {
+        ErrorKind::AlreadyExists | ErrorKind::WouldBlock => (6, "pull destination conflict"),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
+        _ => (9, other),
     }
 }
 
@@ -755,6 +804,114 @@ fn new_pull_distinguishes_publication_outcomes_and_failure_causes() {
         ),
     ] {
         assert_eq!(new_pull_diagnostic(&result), expected, "{result:?}");
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn resume_pull_distinguishes_recovery_failures_from_transfer_errors() {
+    use lucifer_xfer::{
+        manifest::{self, wire::ReadError},
+        recovery::{
+            RecoveryError,
+            checkpoint::{
+                batch::{self, ReceiveError},
+                publication::{Error, StdioError},
+            },
+            readback,
+            reconcile::BindingError,
+        },
+        windows_volume::{ResumePullError::*, StartedPull},
+    };
+    use std::io::{self, ErrorKind};
+
+    let error = || io::Error::other("cause");
+    let unconfirmed = (4, "unknown: pull completion unconfirmed");
+    let full = (7, "unknown: insufficient space for pull recovery");
+    for (result, expected) in [
+        (
+            Classify(readback::Error::Io(ErrorKind::StorageFull.into())),
+            full,
+        ),
+        (Classify(readback::Error::Io(error())), unconfirmed),
+        (Classify(readback::Error::Expectation), unconfirmed),
+        (Attempt(ErrorKind::QuotaExceeded.into()), full),
+        (Attempt(error()), unconfirmed),
+        (NotStaging(StartedPull::NoJournal), unconfirmed),
+        (
+            Resume(RecoveryError::Io(ErrorKind::StorageFull.into())),
+            full,
+        ),
+        (
+            Resume(RecoveryError::Binding(BindingError::Conflict)),
+            unconfirmed,
+        ),
+        (
+            Manifest(ReadError::Io(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)),
+            (5, "invalid pull manifest"),
+        ),
+        (SourceChanged, (10, "pull source changed")),
+        (
+            Handshake(ErrorKind::Unsupported.into()),
+            (4, "SSH agent exchange failed"),
+        ),
+        (
+            Handshake(ErrorKind::UnexpectedEof.into()),
+            (4, "SSH agent exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Transport(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Checkpoint(ErrorKind::QuotaExceeded.into())),
+            (7, "insufficient space"),
+        ),
+        (
+            Receive(ReceiveError::Batch(batch::Error::Io(
+                ErrorKind::WouldBlock.into(),
+            ))),
+            (6, "pull destination conflict"),
+        ),
+        (
+            Receive(ReceiveError::Batch(batch::Error::Digest)),
+            (5, "pull verification failed"),
+        ),
+        (
+            Commit(StdioError::Confirmation(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unknown(error()))),
+            unconfirmed,
+        ),
+        (
+            Commit(StdioError::Publication(Error::PublishedUncertain(error()))),
+            (4, "pull published with uncertain durability"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Conflict(error()))),
+            (6, "pull destination conflict"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unpublished(
+                ErrorKind::StorageFull.into(),
+            ))),
+            (7, "insufficient space"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Verification(
+                readback::Error::Digest,
+            ))),
+            (5, "pull verification failed"),
+        ),
+    ] {
+        let returned = pull_completion(Err(result)).expect_err("not completed");
+        assert_eq!(resume_pull_diagnostic(&returned), expected, "{returned:?}");
     }
 }
 
