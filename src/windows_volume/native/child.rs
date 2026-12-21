@@ -963,6 +963,34 @@ mod tests {
     }
 
     #[test]
+    fn pull_inspection_requires_a_private_parent_and_leaves_no_records() -> io::Result<()> {
+        use crate::windows_volume::inspect_local_destination;
+
+        let scratch = Scratch::at(format!("lucifer-pull-inspect-{}", std::process::id()).into());
+        let parent = scratch.0.join("dir");
+        let account = Account::current()?;
+        let inspect = |name: &str| inspect_local_destination(&parent.join(name), &account);
+        let file = parent.join("file.txt");
+        set_acl(&file, "");
+        set_acl(&parent, "");
+        assert_eq!(fs::read(&file)?, b"contents");
+        inspect("new")?;
+        assert_eq!(fs::read_dir(&parent)?.count(), 1);
+        assert_eq!(
+            inspect("FILE.txt").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&file)?, b"contents");
+        set_acl(&parent, "(A;;FR;;;WD)");
+        assert_eq!(
+            inspect("new").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_dir(&parent)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn sender_inspection_checks_names_and_size_without_reading_contents() {
         use crate::sender::windows::{Error, RootedSource};
 

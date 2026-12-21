@@ -42,15 +42,9 @@ struct Opened<'a> {
 
 impl Opened<'static> {
     fn local(path: &Path) -> Result<Self, Error> {
-        let (drive, name) =
-            windows_path::local_parts(path.as_os_str()).ok_or(Error::Unsupported)?;
-        let (drive, name) = match drive {
-            Some(drive) => (drive, name.replace('\\', "/")),
-            None => {
-                let cwd = std::env::current_dir().map_err(Error::Io)?;
-                windows_path::under_directory(cwd.as_os_str(), name).ok_or(Error::Unsupported)?
-            }
-        };
+        let (drive, name) = windows_path::resolve_local(path)
+            .map_err(Error::Io)?
+            .ok_or(Error::Unsupported)?;
         let root = VolumeRoot::open(drive).map_err(Error::Io)?;
         Self::open(Anchor::Owned(root), name)
     }
