@@ -274,13 +274,12 @@ mod native {
         /// this lock through replay and reconciliation.
         pub fn read_journal(&self, job: u128) -> io::Result<Vec<u8>> {
             self.recheck()?;
-            let file = open_private_child(
-                self.metadata(),
-                &format!("job-{job:032x}"),
-                ChildKind::Source,
-                self.account,
-            )?;
-            crate::recovery::checkpoint::publication::journal_io::read_journal(&file)
+            let name = format!("job-{job:032x}");
+            let file = open_private_child(self.metadata(), &name, ChildKind::Source, self.account)?;
+            let bytes = crate::recovery::checkpoint::publication::journal_io::read_journal(&file)?;
+            self.recheck()?;
+            recheck_final(self.metadata(), &name, &file, self.account)?;
+            Ok(bytes)
         }
 
         /// Pass the complete journal with the authenticated request before any stage lookup.
