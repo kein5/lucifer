@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod stage_record;
 
 use super::{CheckpointStore, Coordinator, Digest, Manifest, SourceConfirmation, readback};
 use crate::recovery::reconcile::{Action, Binding, Record, reconcile};
