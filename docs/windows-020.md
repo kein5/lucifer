@@ -21,7 +21,7 @@ a transfer record.
 On Windows, `xfer agent --stdio` accepts import and inspect over pipes.
 It replies to valid base copy requests with status 8. It returns the base
 hello and exits with code 8 for incompatible versions or features.
-Only Linux can initiate a push or accept a push binding.
+Only Linux can accept a push binding.
 Linux and Windows share progress negotiation and record decoding.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
@@ -36,19 +36,21 @@ unexpected transport EOF before CONF lets the sender report receiver exit
 leaves publication unconfirmed.
 The Windows CLI can pull from a Linux agent over system OpenSSH.
 Use `xfer pull [--hash blake3:HEX] HOST:FILE LOCAL`. Repeat the same command
-to resume or confirm publication. A Windows push without flags still exits
-with code 8. The Windows tests use local child processes. They do not
-establish interoperability over SSH.
+to resume or confirm publication. The Windows tests use local child
+processes. They do not establish interoperability over SSH.
 
-Only the Windows test binary routes `xfer push [--hash blake3:HEX] LOCAL HOST:FILE`.
-A push for an alias without an imported pair creates no job. A fresh push
+The Windows CLI routes `xfer push [--hash blake3:HEX] LOCAL HOST:FILE` to
+an agent over system OpenSSH. No test runs this command over SSH.
+A push for an alias without an imported pair creates no job. With the pair,
+an unreadable source or a source that does not match `--hash` stops before
+SSH starts and leaves an unstarted job in the index. A fresh push
 prints its job before SSH starts. A retry of a started push sends a result
 query for the same job. When the receiver confirms a staged file with STAG 4,
 the retry prints the job and then opens the source. Without the pair, a
 started push stays unknown with code 4.
 
 Run the Windows CLI argument tests in a clean profile without `.xfer`.
-They check for a missing index before running valid pull commands so
+They check for a missing index before running valid copy commands so
 they do not use an existing setup.
 
 | Current dependency | Boundary to introduce |

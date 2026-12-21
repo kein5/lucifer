@@ -3837,7 +3837,10 @@ pub(super) mod tests {
                 })
             });
             assert!(
-                matches!(&control, Err(e) if !is_unsupported_hello(e)),
+                matches!(
+                    control.as_ref().map_err(io::Error::kind),
+                    Err(io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
+                ),
                 "{mode}: {control:?}"
             );
 
