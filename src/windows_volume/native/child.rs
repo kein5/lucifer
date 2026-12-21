@@ -1234,12 +1234,16 @@ mod tests {
             let Some(scratch) = scratch else {
                 let mut stage_synced = false;
                 let result = held.create_with_sync(&request, &canonical, 42, |file| {
-                    if file.metadata()?.len() == 0 && point == "header" {
+                    if point == "header" && !stage_synced {
                         file.sync_all()?;
                         stage_synced = true;
                         return Ok(());
                     }
-                    assert_eq!(file.metadata()?.len() == 0, point == "stage");
+                    if point == "header" {
+                        assert!(file.metadata()?.len() > 0);
+                    } else {
+                        assert_eq!(file.metadata()?.len(), 0);
+                    }
                     Err(io::ErrorKind::StorageFull.into())
                 });
                 assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::StorageFull));
@@ -1250,12 +1254,16 @@ mod tests {
             assert!(!path.join(request.final_name).try_exists()?);
             assert_eq!(fs::read_dir(&path)?.count(), 2);
             if point == "stage" {
-                assert!(
-                    !path
-                        .join(".lucifer")
-                        .join(format!("job-{:032x}", request.job))
-                        .try_exists()?
-                );
+                let journal = path
+                    .join(".lucifer")
+                    .join(format!("job-{:032x}", request.job));
+                assert!(!journal.try_exists()?);
+                assert!(matches!(
+                    held.resume_receiver(&request, 43),
+                    Err(crate::recovery::RecoveryError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+                ));
+                let retry = held.create_receiver(&request, &canonical, 44)?;
+                assert_eq!(retry.bitmap().missing().collect::<Vec<_>>(), [0]);
                 continue;
             }
             let saved = held.read_journal(request.job)?;
@@ -1265,7 +1273,12 @@ mod tests {
             assert_eq!(replay.checkpoints.generation, 0);
             assert!(replay.checkpoints.recorded.is_empty());
             assert!(fs::read(path.join(header.name))?.is_empty());
-            let receiver = held.resume_receiver(&request, 43).unwrap();
+            assert!(matches!(
+                held.create_receiver(&request, &canonical, 43),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+            ));
+            assert_eq!(held.read_journal(request.job)?, saved);
+            let receiver = held.resume_receiver(&request, 44).unwrap();
             assert_eq!(receiver.bitmap().missing().collect::<Vec<_>>(), [0]);
         }
         Ok(())
