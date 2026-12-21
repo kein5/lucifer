@@ -428,6 +428,14 @@ mod tests {
 
         write_frame(&mut Records(&mut expected), &reply(ATTEMPT, 10))?;
         assert_eq!(serve(ProfileError::MissingAgentDirectory), expected);
+
+        let mut partial = vec![0; expected.len() - 1];
+        let error = serve_pull(input.as_slice(), partial.as_mut_slice(), || {
+            Err(ProfileError::MissingAgentDirectory)
+        })
+        .unwrap_err();
+        assert_eq!(error.into_exchange().kind(), ErrorKind::WriteZero);
+        assert_eq!(partial, expected[..partial.len()]);
         Ok(())
     }
 
