@@ -742,6 +742,14 @@ fn windows_dry_run_rejects_hash_and_invalid_forms_before_setup() {
             "a".repeat(bytes % 3)
         )
     };
+    let mut source = remote_at_limit(lucifer_xfer::control::MAX_NAME);
+    check(&["pull", &source, "file"], 8);
+    source.push('a');
+    expect(
+        &["pull", &source, "file"],
+        2,
+        "xfer: pull source name is too long\n",
+    );
     let push = remote_at_limit(MAX_PUSH_NAME);
     let pull = remote_at_limit(MAX_PULL_NAME);
     expect(&["push", "--dry-run", "file", &push], code, &message);
@@ -770,9 +778,9 @@ fn reject_unsafe_local_paths_before_attempting_a_copy() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
-fn hash_requires_a_lowercase_blake3_digest_before_the_operands() {
+fn pull_rejects_invalid_hash_values() {
     for value in [
         format!("blake3:{}", "a".repeat(63)),
         format!("blake3:{}", "a".repeat(65)),
@@ -782,6 +790,11 @@ fn hash_requires_a_lowercase_blake3_digest_before_the_operands() {
     ] {
         check(&["pull", "--hash", &value, "lab:file", "out"], 2);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hash_requires_a_lowercase_blake3_digest_before_the_operands() {
     let hash = format!("blake3:{}", "a".repeat(64));
     check(&["pull", "--hash", &hash, "lab:file", "out"], 8);
     check(&["push", "--hash", &hash, "file", "lab:out", "extra"], 2);

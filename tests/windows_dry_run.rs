@@ -121,3 +121,57 @@ fn configured_agent_inspects_without_transfer_records() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "queries the job published by pull_retry_reports_the_published_job"]
+fn binary_pull_checks_the_saved_hash_before_reporting_completion() -> io::Result<()> {
+    use lucifer_xfer::job_format::{Retry, WindowsPullDestination};
+
+    assert_eq!(
+        std::env::var("XFER_TEST_RUNNER").as_deref(),
+        Ok("github-hosted")
+    );
+    let account = Account::current()?;
+    let file = account.profile().join(".xfer").join("received");
+    assert_eq!(fs::read(&file)?, b"remote");
+    let digest = blake3::hash(b"remote");
+    let destination = WindowsPullDestination::resolve(file.as_os_str(), "".as_ref())?;
+    let id = {
+        let chain = IndexChain::open(&account).unwrap();
+        let (job, retry) = chain
+            .open_pull(
+                &account,
+                &destination,
+                "lab",
+                "source",
+                Some(*digest.as_bytes()),
+            )
+            .unwrap();
+        assert_eq!(retry, Retry::Query);
+        job.job()
+    };
+    let pull = |flags: &[&str]| {
+        Command::new(XFER)
+            .arg("pull")
+            .args(flags)
+            .arg("lab:source")
+            .arg(&file)
+            .output()
+    };
+    let conflict = pull(&[])?;
+    assert_eq!(conflict.status.code(), Some(6), "{conflict:?}");
+    assert!(conflict.stdout.is_empty());
+    assert_eq!(
+        conflict.stderr,
+        b"xfer: unknown: --hash conflicts with saved plan\n"
+    );
+    let completed = pull(&["--hash", &format!("blake3:{digest}")])?;
+    assert!(completed.status.success(), "{completed:?}");
+    assert!(completed.stdout.is_empty());
+    assert_eq!(
+        completed.stderr,
+        format!("xfer: completed: job {id:032x} blake3:{digest}\n").as_bytes()
+    );
+    assert_eq!(fs::read(file)?, b"remote");
+    Ok(())
+}
