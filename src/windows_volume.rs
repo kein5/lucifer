@@ -303,13 +303,11 @@ mod native {
                     Record::Receipt(header.identity, digest, &header.binding)
                 }
             };
-            let (stage, mut destination) = child::publication_files(
-                self.parent(),
-                header.name,
-                request.final_name,
-                self.account,
-            )
-            .map_err(Io)?;
+            let stage =
+                child::inspect_stage(self.parent(), header.name, self.account).map_err(Io)?;
+            let mut destination =
+                child::inspect_final(self.parent(), request.final_name, self.account)
+                    .map_err(Io)?;
             let stage_id = stage
                 .as_ref()
                 .map(child::ntfs_identity)
@@ -321,7 +319,22 @@ mod native {
                 .transpose()
                 .map_err(Io)?;
             let action = reconcile(record, stage_id, published, &header.manifest, request)?;
-            if let Some(file) = destination.as_ref() {
+            if matches!(action, Action::Completed | Action::FinishSync) {
+                self.recheck_parent().map_err(Io)?;
+                child::recheck_metadata_directory(self.parent(), &self.metadata, self.account)
+                    .map_err(Io)?;
+                self.lock
+                    .recheck(self.metadata(), self.account)
+                    .map_err(Io)?;
+                if child::inspect_stage(self.parent(), header.name, self.account)
+                    .map_err(Io)?
+                    .is_some()
+                {
+                    return Ok(Action::Conflict);
+                }
+                let file = destination
+                    .as_ref()
+                    .ok_or_else(|| Io(io::ErrorKind::InvalidData.into()))?;
                 recheck_final(self.parent(), request.final_name, file, self.account).map_err(Io)?;
             }
             Ok(action)

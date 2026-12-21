@@ -453,6 +453,7 @@ enum Operation<'a> {
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
     OpenStage(&'a Account),
+    InspectStage(&'a Account),
     CreateMetadata(&'a Account),
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
@@ -493,20 +494,24 @@ pub(super) fn try_open_private_file(
     )
 }
 
-pub(super) fn publication_files(
+pub(super) fn inspect_stage(
     parent: BorrowedHandle<'_>,
-    stage_name: &str,
-    final_name: &str,
+    name: &str,
     account: &Account,
-) -> io::Result<(Option<File>, Option<File>)> {
-    stage_record::validate_name(stage_name)?;
-    let stage = try_open(parent, stage_name, Operation::OpenStage(account))?;
-    let destination = try_open(
+) -> io::Result<Option<File>> {
+    try_open(parent, name, Operation::InspectStage(account))
+}
+
+pub(super) fn inspect_final(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<Option<File>> {
+    try_open(
         parent,
-        final_name,
+        name,
         Operation::Existing(ChildKind::Source, Some(account)),
-    )?;
-    Ok((stage, destination))
+    )
 }
 
 fn try_open(
@@ -522,6 +527,7 @@ fn try_open(
     let valid_name = match operation {
         Operation::CreateMetadata(_) | Operation::OpenMetadata(..) => name == METADATA_DIRECTORY,
         Operation::RecheckStage(..) => true,
+        Operation::InspectStage(_) => stage_record::validate_name(name).is_ok(),
         _ if stage => true,
         _ => single_component(name),
     };
@@ -534,6 +540,7 @@ fn try_open(
         Operation::OpenJob(account) | Operation::OpenStage(account) => {
             (ChildKind::File, Some(account), None, None)
         }
+        Operation::InspectStage(account) => (ChildKind::Source, Some(account), None, None),
         Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,
