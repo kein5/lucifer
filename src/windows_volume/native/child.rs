@@ -3671,6 +3671,7 @@ pub(super) mod tests {
         let digest = blake3::hash(b"abc");
         let mut input = Vec::new();
         chunk::request(&mut input, request)?;
+        let before_finish = input.len();
         chunk::finish(&mut input, attempt, 1)?;
         let before_done = input.len();
         input.extend(76u32.to_be_bytes());
@@ -3783,6 +3784,7 @@ pub(super) mod tests {
                 chunk::read_reply(&mut replies, request, manifest.layout())?,
                 b"abc"
             );
+            let confirmation_len = replies.len();
             confirmation::read(&mut replies, attempt, 3, manifest.id())?;
             assert!(replies.is_empty());
             let (result, decoded, progress) = serve(&exchange)?;
@@ -3790,6 +3792,15 @@ pub(super) mod tests {
             assert_eq!(progress, [inner.len()]);
             let expected = [inner.as_slice(), &41u32.to_be_bytes(), &id, &[0], &output].concat();
             assert_eq!(decoded, expected);
+            let (interrupted, decoded, _) = serve(&exchange[..request_end + before_finish])?;
+            assert!(matches!(
+                interrupted,
+                Err(AgentError::Transfer(StdioError::Source(SourceError::Send(
+                    crate::sender::Error::Transport(error)
+                )))) if error.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            assert_eq!(decoded, expected[..expected.len() - confirmation_len]);
+
             let (lost, decoded, _) = serve(&exchange[..request_end + before_done])?;
             assert!(matches!(
                 lost,
