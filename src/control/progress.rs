@@ -3,6 +3,7 @@
 //! A nonzero u32 BE length prefixes data. Zero introduces the 40-byte
 //! request identity and cumulative u64 BE work count, never a heartbeat.
 use super::*;
+#[cfg(target_os = "linux")]
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
@@ -39,7 +40,9 @@ pub fn start(input: &mut impl Read, output: &mut impl Write, transfer: Transfer)
     check_hello(&read_frame(input)?, feature)
 }
 
+#[cfg(any(target_os = "linux", test))]
 struct Records<W>(W);
+#[cfg(any(target_os = "linux", test))]
 impl<W: Write> Write for Records<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = data.len().min(LIMIT);
@@ -54,6 +57,7 @@ impl<W: Write> Write for Records<W> {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Meter {
     attempt: Attempt,
     total: u64,
@@ -62,8 +66,10 @@ struct Meter {
 
 // One synchronous CLI agent serves exactly one request on this thread.
 // Never install a meter for library streams or legacy clients.
+#[cfg(target_os = "linux")]
 thread_local! {static METER:RefCell<Option<Meter>>=const {RefCell::new(None)};}
 
+#[cfg(target_os = "linux")]
 pub(crate) fn worked(bytes: u64) -> io::Result<()> {
     METER.with_borrow_mut(|slot| {
         let Some(meter) = slot else { return Ok(()) };
@@ -85,6 +91,7 @@ pub(crate) fn worked(bytes: u64) -> io::Result<()> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub fn serve_cli() -> Result<(), AgentError> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
