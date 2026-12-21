@@ -1,5 +1,8 @@
 use super::*;
-use crate::{agent::Inspection, layout::Layout, sender::linux::Error as SenderError};
+use crate::layout::Layout;
+#[cfg(target_os = "linux")]
+use crate::{agent::Inspection, sender::linux::Error as SenderError};
+#[cfg(target_os = "linux")]
 use std::fs::File;
 
 pub(super) const HELLO: &[u8; 6] = b"XFER\x01\x41";
@@ -33,6 +36,27 @@ pub enum Remote {
     Pull,
 }
 
+pub(crate) struct Request<'a> {
+    remote: Remote,
+    name: &'a str,
+}
+
+impl<'a> Request<'a> {
+    pub(crate) fn new(remote: Remote, name: &'a str) -> io::Result<Self> {
+        let limit = match remote {
+            Remote::Push(_) => MAX_PUSH_NAME,
+            Remote::Pull => MAX_PULL_NAME,
+        };
+        if name.len() > limit || !crate::valid_name(name) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid remote name",
+            ));
+        }
+        Ok(Self { remote, name })
+    }
+}
+
 pub fn request(
     input: &mut impl Read,
     output: &mut impl Write,
@@ -40,17 +64,24 @@ pub fn request(
     remote: Remote,
     name: &str,
 ) -> io::Result<Result<Layout, Refusal>> {
-    let (direction, limit) = match remote {
-        Remote::Push(_) => (PUSH, MAX_PUSH_NAME),
-        Remote::Pull => (PULL, MAX_PULL_NAME),
+    send(input, output, ids, Request::new(remote, name)?)
+}
+
+pub(crate) fn send(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    ids: &PushPrincipals,
+    Request { remote, name }: Request,
+) -> io::Result<Result<Layout, Refusal>> {
+    let direction = match remote {
+        Remote::Push(_) => PUSH,
+        Remote::Pull => PULL,
     };
-    if name.len() > limit || !crate::valid_name(name) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "invalid remote name",
-        ));
-    }
-    let mut body = crate::linux::nonce()?.to_be_bytes().to_vec();
+    #[cfg(target_os = "linux")]
+    let nonce = crate::linux::nonce()?.to_be_bytes();
+    #[cfg(windows)]
+    let nonce = crate::windows_account::random_bytes::<16>()?;
+    let mut body = nonce.to_vec();
     body.push(direction);
     body.extend(ids.initiator);
     body.extend(ids.agent);
@@ -91,10 +122,21 @@ fn decode_size(bytes: &[u8]) -> io::Result<Layout> {
     Layout::new(u64::from_be_bytes(size)).ok_or_else(|| invalid("unsupported size"))
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn serve(
     body: &[u8],
     output: &mut impl Write,
     account: impl FnOnce() -> io::Result<File>,
+) -> io::Result<()> {
+    answer(body, output, |ids, remote, name| {
+        inspect(&account().map_err(|_| Refusal::Setup)?, ids, remote, name)
+    })
+}
+
+pub(super) fn answer(
+    body: &[u8],
+    output: &mut impl Write,
+    inspect: impl FnOnce(&PushPrincipals, Remote, &str) -> Result<Layout, Refusal>,
 ) -> io::Result<()> {
     let (prefix, rest) = body
         .split_first_chunk::<PREFIX>()
@@ -118,10 +160,7 @@ pub(super) fn serve(
         .filter(|name| crate::valid_name(name))
         .ok_or_else(|| invalid("invalid remote name"))?;
     let mut reply = prefix.to_vec();
-    match account()
-        .map_err(|_| Refusal::Setup)
-        .and_then(|directory| inspect(&directory, ids, remote, name))
-    {
+    match inspect(&ids, remote, name) {
         Ok(layout) => {
             reply.push(ACCEPTED);
             reply.extend(layout.size().to_be_bytes());
@@ -131,9 +170,10 @@ pub(super) fn serve(
     write_frame(output, &reply)
 }
 
+#[cfg(target_os = "linux")]
 fn inspect(
     directory: &File,
-    ids: PushPrincipals,
+    ids: &PushPrincipals,
     remote: Remote,
     name: &str,
 ) -> Result<Layout, Refusal> {

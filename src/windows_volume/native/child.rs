@@ -490,11 +490,12 @@ enum Operation<'a> {
     CreatePrivateFile(&'a Account),
     CreateJournal(&'a Account),
     CreateStage(&'a Account),
+    CreateImport(&'a Account),
     OpenStage(&'a Account),
     InspectStage(&'a Account),
     CreateMetadata(&'a Account),
     CreateSetup(&'a Account),
-    CreateRoot(&'a Account),
+    CreatePrivateDirectory(&'a Account),
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
@@ -534,7 +535,11 @@ pub(super) const SETUP: &str = ".xfer-agent.setup";
 
 pub(super) fn create_setup(parent: BorrowedHandle<'_>, account: &Account) -> io::Result<File> {
     let dir = open(parent, SETUP, Operation::CreateSetup(account))?;
-    open(dir.as_handle(), "root", Operation::CreateRoot(account))?;
+    open(
+        dir.as_handle(),
+        "root",
+        Operation::CreatePrivateDirectory(account),
+    )?;
     Ok(dir)
 }
 
@@ -546,6 +551,21 @@ pub(super) fn open_index_directory(parent: BorrowedHandle<'_>) -> io::Result<Opt
     try_open(parent, ".xfer", Operation::ProfileDirectory)
 }
 
+pub(super) fn create_index_directory(
+    parent: BorrowedHandle<'_>,
+    account: &Account,
+) -> io::Result<File> {
+    open(parent, ".xfer", Operation::CreatePrivateDirectory(account))
+}
+
+pub(super) fn create_import(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<File> {
+    open(parent, name, Operation::CreateImport(account))
+}
+
 pub(super) fn try_open_private_file(
     parent: BorrowedHandle<'_>,
     name: &str,
@@ -554,7 +574,7 @@ pub(super) fn try_open_private_file(
     try_open(
         parent,
         name,
-        Operation::Existing(ChildKind::File, Some(account)),
+        Operation::Existing(ChildKind::Source, Some(account)),
     )
 }
 
@@ -624,7 +644,9 @@ fn try_open(
             (ChildKind::Source, Some(account), None, None)
         }
         Operation::Existing(kind, account) => (kind, account, None, None),
-        Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
+        Operation::CreatePrivateFile(account)
+        | Operation::CreateImport(account)
+        | Operation::CreateStage(account) => (
             ChildKind::File,
             Some(account),
             Some(Descriptor::private(account)?),
@@ -638,7 +660,7 @@ fn try_open(
         ),
         Operation::CreateMetadata(account)
         | Operation::CreateSetup(account)
-        | Operation::CreateRoot(account) => (
+        | Operation::CreatePrivateDirectory(account) => (
             ChildKind::Directory,
             Some(account),
             Some(Descriptor::private(account)?),
@@ -683,7 +705,7 @@ fn try_open(
             FILE_DIRECTORY_FILE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         ),
-        ChildKind::File if stage => (
+        ChildKind::File if stage || matches!(operation, Operation::CreateImport(_)) => (
             FILE_READ_DATA | DELETE,
             FILE_NON_DIRECTORY_FILE,
             FILE_SHARE_READ,
@@ -938,6 +960,218 @@ mod tests {
             .share_mode(7)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
+    }
+
+    #[test]
+    fn pull_inspection_requires_a_private_parent_and_leaves_no_records() -> io::Result<()> {
+        use crate::windows_volume::inspect_local_destination;
+
+        let scratch = Scratch::at(format!("lucifer-pull-inspect-{}", std::process::id()).into());
+        let parent = scratch.0.join("dir");
+        let account = Account::current()?;
+        let inspect = |name: &str| inspect_local_destination(&parent.join(name), &account);
+        let file = parent.join("file.txt");
+        set_acl(&file, "");
+        set_acl(&parent, "");
+        assert_eq!(fs::read(&file)?, b"contents");
+        inspect("new")?;
+        assert_eq!(fs::read_dir(&parent)?.count(), 1);
+        assert_eq!(
+            inspect("FILE.txt").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&file)?, b"contents");
+        set_acl(&parent, "(A;;FR;;;WD)");
+        assert_eq!(
+            inspect("new").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_dir(&parent)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_preparation_reads_the_exact_alias_then_checks_the_local_side() -> io::Result<()> {
+        use super::super::{PrepareInspectError, ProfilePath};
+        use crate::{
+            control::inspect::Remote, recovery::reconcile::Direction, sender::SourceError,
+        };
+
+        let scratch = Scratch::new("prepare-inspect");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = ProfilePath::open_path(path).unwrap();
+        let pair = crate::account_format::PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        profile.import(&account, "lab", &pair, || Ok(()))?;
+        let chain = profile.open_index(&account).unwrap();
+        let index = path.join(".xfer");
+        let parent = path.join("dir");
+        let file = parent.join("file.txt");
+        set_acl(&file, "");
+        set_acl(&parent, "");
+        let records = |directory: &Path| -> io::Result<Vec<_>> {
+            fs::read_dir(directory)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect()
+        };
+        let before = (records(&index)?, records(&parent)?);
+        let prepare = |alias: &str, direction, local: &Path| {
+            chain.prepare_inspect(&account, alias, direction, local)
+        };
+
+        assert!(matches!(
+            prepare("Lab", Direction::Pull, &parent.join("FILE.txt")),
+            Err(PrepareInspectError::MissingPrincipals)
+        ));
+        let (ids, remote) = prepare("lab", Direction::Push, &file).unwrap();
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+        assert!(matches!(remote, Remote::Push(layout) if layout.size() == 8));
+        assert!(matches!(
+            prepare("lab", Direction::Push, &parent.join("missing")),
+            Err(PrepareInspectError::Source(SourceError::Io(e)))
+                if e.kind() == io::ErrorKind::NotFound
+        ));
+        let (ids, remote) = prepare("lab", Direction::Pull, &parent.join("new")).unwrap();
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+        assert!(matches!(remote, Remote::Pull));
+        assert!(matches!(
+            prepare("lab", Direction::Pull, &parent.join("FILE.txt")),
+            Err(PrepareInspectError::Destination(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!((records(&index)?, records(&parent)?), before);
+        assert_eq!(fs::read(&file)?, b"contents");
+        Ok(())
+    }
+
+    #[test]
+    fn dry_run_contacts_the_imported_peer_only_after_local_checks() -> io::Result<()> {
+        use super::super::{
+            InspectError, PrepareInspectError, ProfileError, ProfilePath, inspect_with,
+        };
+        use crate::{
+            account_format::PushPrincipals,
+            control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Refusal, Remote},
+            recovery::reconcile::Direction,
+        };
+
+        let scratch = Scratch::new("dry-run");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = || ProfilePath::open_path(path).unwrap();
+        let index = || profile().open_index(&account);
+        let parent = path.join("dir");
+        let file = parent.join("file.txt");
+        let over_push = format!("{}é", "x".repeat(MAX_PUSH_NAME - 1));
+        let over_pull = format!("{}é", "x".repeat(MAX_PULL_NAME - 1));
+        for (alias, direction, name) in [
+            ("-lab", Direction::Pull, "file"),
+            ("lab", Direction::Push, "../file"),
+            ("lab", Direction::Push, &over_push),
+            ("lab", Direction::Pull, &over_pull),
+        ] {
+            let result = inspect_with(
+                || panic!("unexpected index access"),
+                &account,
+                alias,
+                direction,
+                &file,
+                name,
+                |_, _, _, _, _| panic!("unexpected SSH"),
+            );
+            assert!(matches!(result, Err(InspectError::InvalidInput)));
+        }
+
+        let local_error = |alias, direction, name| {
+            inspect_with(
+                index,
+                &account,
+                alias,
+                direction,
+                &file,
+                name,
+                |_, _, _, _, _| panic!("unexpected SSH"),
+            )
+        };
+
+        assert!(matches!(
+            local_error("lab", Direction::Pull, &over_push),
+            Err(InspectError::Profile(ProfileError::MissingIndexDirectory))
+        ));
+        assert!(matches!(
+            local_error("lab", Direction::Push, "out/data"),
+            Err(InspectError::Profile(ProfileError::MissingIndexDirectory))
+        ));
+        let pair = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        profile().import(&account, "lab", &pair, || Ok(()))?;
+        assert!(matches!(
+            local_error("Lab", Direction::Push, "out/data"),
+            Err(InspectError::Prepare(
+                PrepareInspectError::MissingPrincipals
+            ))
+        ));
+        set_acl(&file, "");
+        set_acl(&parent, "");
+        assert!(matches!(
+            local_error("lab", Direction::Pull, "out/data"),
+            Err(InspectError::Prepare(PrepareInspectError::Destination(e)))
+                if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+
+        let result = inspect_with(
+            index,
+            &account,
+            "lab",
+            Direction::Push,
+            &file,
+            "out/data",
+            |_, alias, ids, remote, name| {
+                assert_eq!((alias, name), ("lab", "out/data"));
+                assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+                assert!(matches!(remote, Remote::Push(layout) if layout.size() == 8));
+                Ok(Err(Refusal::Denied))
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(InspectError::Refused(Refusal::Denied))
+        ));
+        let result = inspect_with(
+            index,
+            &account,
+            "lab",
+            Direction::Pull,
+            &parent.join("new"),
+            "in/data",
+            |_, _, _, remote, _| {
+                assert!(matches!(remote, Remote::Pull));
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        );
+        assert!(matches!(result, Err(InspectError::Ssh(e)) if e.kind() == io::ErrorKind::TimedOut));
+        let accepted = inspect_with(
+            index,
+            &account,
+            "lab",
+            Direction::Pull,
+            &parent.join("new"),
+            "in/data",
+            |_, alias, _, remote, name| {
+                assert_eq!((alias, name), ("lab", "in/data"));
+                assert!(matches!(remote, Remote::Pull));
+                Ok(Ok(crate::layout::Layout::new(42).unwrap()))
+            },
+        );
+        assert_eq!(accepted.unwrap().size(), 42);
+        assert!(!parent.join("new").try_exists()?);
+        Ok(())
     }
 
     #[test]
@@ -2766,7 +3000,8 @@ mod tests {
             job.started_push(&source, "host", principals, "out/file", None),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
-        let resume = |staged: bool| {
+        use crate::recovery::checkpoint::confirmation::QueryResult::{Receipt, Staging};
+        let resume = |reply| {
             let query = job
                 .started_push(&source, "host", principals, "in/file", None)
                 .unwrap();
@@ -2782,12 +3017,14 @@ mod tests {
             };
             frame(1, vec![0]);
             frame(1, [b"PRNT".as_slice(), &[7; 16]].concat());
-            if staged {
-                for number in [3, 4] {
-                    frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+            match reply {
+                Some(Staging) => {
+                    for number in [3, 4] {
+                        frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+                    }
                 }
-            } else {
-                frame(3, [b"DONE".as_slice(), &[7; 32]].concat());
+                Some(Receipt) => frame(3, [b"DONE".as_slice(), &[7; 32]].concat()),
+                None => {}
             }
 
             let mut sent = Vec::new();
@@ -2795,10 +3032,14 @@ mod tests {
             assert_eq!(&sent[54..62], b"\x03in/file");
             result
         };
-        resume(false).unwrap();
+        assert!(matches!(
+            resume(None),
+            Err(crate::sender::windows::StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        resume(Some(Receipt)).unwrap();
         fs::write(path.join("missing"), b"new").unwrap();
         assert!(matches!(
-            resume(true),
+            resume(Some(Staging)),
             Err(crate::sender::windows::StdioError::Source(
                 crate::sender::SourceError::Changed
             ))
@@ -2977,6 +3218,108 @@ mod tests {
     }
 
     #[test]
+    fn import_requires_confirmation_and_preserves_the_winning_pair() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::account_format::PushPrincipals;
+
+        let scratch = Scratch::new("index-import");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = || ProfilePath::open_path(path).unwrap();
+        let index = path.join(".xfer");
+        let first = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let other = PushPrincipals {
+            initiator: [1; 16],
+            agent: [3; 16],
+        };
+        let unexpected = || panic!("unexpected confirmation");
+        let invalid = PushPrincipals {
+            initiator: [1; 16],
+            agent: [1; 16],
+        };
+        assert_eq!(
+            profile()
+                .import(&account, "lab", &invalid, unexpected)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let cancel = || Err(io::ErrorKind::Interrupted.into());
+        assert_eq!(
+            profile()
+                .import(&account, "lab", &first, cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!index.try_exists()?);
+        profile().import(&account, "lab", &first, || Ok(()))?;
+        let pair = index.join(format!("principals-{}", blake3::hash(b"lab")));
+        let writer = OpenOptions::new().write(true).open(pair)?;
+        assert_eq!(
+            profile()
+                .import(&account, "lab", &first, unexpected)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION)
+        );
+        drop(writer);
+        profile().import(&account, "lab", &first, unexpected)?;
+        assert!(
+            profile()
+                .import(&account, "lab", &other, unexpected)
+                .is_err()
+        );
+        let read = |alias| {
+            profile()
+                .open_index(&account)
+                .unwrap()
+                .push_principals(&account, alias)
+        };
+        let saved = read("lab")?.unwrap();
+        assert_eq!((saved.initiator, saved.agent), ([1; 16], [2; 16]));
+        assert!(read("Lab")?.is_none());
+
+        assert!(
+            profile()
+                .import(&account, "Lab", &first, || {
+                    profile().import(&account, "Lab", &other, || Ok(()))
+                })
+                .is_err()
+        );
+        let winner = read("Lab")?.unwrap();
+        assert_eq!((winner.initiator, winner.agent), ([1; 16], [3; 16]));
+        let leftover = index.join(format!("principals-{}.setup", blake3::hash(b"Lab")));
+        assert_eq!(fs::read(&leftover)?, [[1; 16], [2; 16]].concat());
+        assert_eq!(
+            profile()
+                .import(&account, "Lab", &other, unexpected)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(leftover)?, [[1; 16], [2; 16]].concat());
+        profile().import(&account, "lab", &first, unexpected)?;
+        assert_eq!(
+            profile()
+                .import(&account, "new", &first, || {
+                    set_acl(&index, "(A;;FR;;;BU)");
+                    Ok(())
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        set_acl(&index, "");
+        assert!(read("new")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn setup_preserves_principals_and_refuses_interrupted_or_competing_installs() -> io::Result<()>
     {
         use super::super::ProfilePath;
@@ -3048,6 +3391,59 @@ mod tests {
         Ok(())
     }
 
+    fn open_test_agent(path: &Path) -> io::Result<(Account, super::super::ProfileChain)> {
+        let account = Account::current()?;
+        let chain = super::super::ProfilePath::open_path(path)
+            .unwrap()
+            .open_agent(&account)
+            .unwrap();
+        Ok((account, chain))
+    }
+
+    #[test]
+    fn import_serves_only_the_current_private_configuration() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{account_format::Access, control::serve_from};
+
+        let scratch = Scratch::new("agent-import");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let config = ProfilePath::open_path(path).unwrap().configure(
+            &account,
+            Some(Access::Create),
+            || Ok(()),
+        )?;
+        let hello = b"\0\0\0\x06XFER\x01\x09";
+        let mut output = Vec::new();
+        serve_from(&hello[..], &mut output, || open_test_agent(path))?;
+        let mut expected = hello.to_vec();
+        expected.extend([0, 0, 0, 33, 2]);
+        expected.extend(config.ids.initiator);
+        expected.extend(config.ids.agent);
+        assert_eq!(output, expected);
+
+        set_acl(&path.join(".xfer-agent/access"), "(A;;FR;;;BU)");
+        output.clear();
+        let error = serve_from(&hello[..], &mut output, || open_test_agent(path)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(output, hello);
+
+        output.clear();
+        let inspect = b"\0\0\0\x06XFER\x01\x41";
+        let mut body = b"nonce-0123456789\x02".to_vec();
+        body.extend(config.ids.initiator);
+        body.extend(config.ids.agent);
+        body.extend(b"data");
+        let input = [&inspect[..], &(body.len() as u32).to_be_bytes(), &body].concat();
+        serve_from(input.as_slice(), &mut output, || open_test_agent(path))?;
+        assert_eq!(
+            output,
+            [&inspect[..], b"\0\0\0\x12nonce-0123456789\x02\x05"].concat()
+        );
+        Ok(())
+    }
+
     #[test]
     fn inspect_requires_a_complete_private_agent_configuration() -> io::Result<()> {
         use super::super::ProfilePath;
@@ -3098,6 +3494,184 @@ mod tests {
             set_acl(changed, "");
             assert_eq!(inspect()?.access, Access::Read);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_inspection_checks_ids_and_access_before_lookup_and_leaves_no_records()
+    -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{
+            account_format::{Access, PushPrincipals},
+            control::inspect::{Refusal, Remote},
+            layout::Layout,
+        };
+
+        fn tree(dir: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) -> io::Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    out.push((path.clone(), None));
+                    tree(&path, out)?;
+                } else {
+                    out.push((path.clone(), Some(fs::read(&path)?)));
+                }
+            }
+            Ok(())
+        }
+
+        let scratch = Scratch::new("agent-dry-run");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&account, Some(Access::ReadCreate), || Ok(()))?
+            .ids;
+        let agent = path.join(".xfer-agent");
+        let root = agent.join("root");
+        fs::write(root.join("data"), b"abc")?;
+        set_acl(&root.join("data"), "");
+        fs::create_dir(root.join("dir"))?;
+        set_acl(&root.join("dir"), "");
+        fs::write(root.join("dir").join("file.txt"), b"contents")?;
+        fs::create_dir(root.join("shared"))?;
+        set_acl(&root.join("shared"), "(A;;FR;;;BU)");
+        let records = || -> io::Result<_> {
+            let mut out = Vec::new();
+            tree(&agent, &mut out)?;
+            out.sort();
+            Ok(out)
+        };
+        let before = records()?;
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_agent(&account)
+            .unwrap();
+        let inspect = |ids: &PushPrincipals, remote: Remote, name: &str| {
+            chain.inspect_remote(&account, ids, remote, name)
+        };
+        let layout = Layout::new(5).unwrap();
+        let push = Remote::Push(layout);
+        let pull = Remote::Pull;
+        let policy = agent.join("access");
+
+        fs::write(&policy, b"read\n")?;
+        for stale in [
+            PushPrincipals {
+                initiator: [9; 16],
+                agent: ids.agent,
+            },
+            PushPrincipals {
+                initiator: ids.initiator,
+                agent: [9; 16],
+            },
+        ] {
+            assert_eq!(inspect(&stale, push, "data"), Err(Refusal::Principals));
+            assert_eq!(inspect(&stale, pull, "missing"), Err(Refusal::Principals));
+        }
+        assert_eq!(inspect(&ids, push, "data"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, push, "missing/new"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, pull, "data"), Ok(Layout::new(3).unwrap()));
+        fs::write(&policy, b"create\n")?;
+        assert_eq!(inspect(&ids, pull, "missing"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, pull, "data"), Err(Refusal::Denied));
+        assert_eq!(inspect(&ids, push, "new"), Ok(layout));
+        fs::write(&policy, b"read-create\n")?;
+
+        assert_eq!(inspect(&ids, pull, "data"), Ok(Layout::new(3).unwrap()));
+        assert_eq!(
+            inspect(&ids, pull, "dir/file.txt"),
+            Ok(Layout::new(8).unwrap())
+        );
+        assert_eq!(inspect(&ids, push, "new"), Ok(layout));
+        assert_eq!(inspect(&ids, push, "dir/new"), Ok(layout));
+        assert_eq!(inspect(&ids, push, "data"), Err(Refusal::Collision));
+        assert_eq!(inspect(&ids, push, "dir/FILE.txt"), Err(Refusal::Collision));
+        assert_eq!(inspect(&ids, push, "missing/new"), Err(Refusal::Missing));
+        assert_eq!(inspect(&ids, pull, "missing"), Err(Refusal::Missing));
+        assert_eq!(inspect(&ids, pull, "dir/missing"), Err(Refusal::Missing));
+        assert_eq!(
+            inspect(&ids, pull, r"dir\file.txt"),
+            Err(Refusal::UnsupportedSource)
+        );
+        assert_eq!(inspect(&ids, push, r"dir\new"), Err(Refusal::Io));
+        assert_eq!(inspect(&ids, push, "shared/new"), Err(Refusal::Io));
+        set_acl(&root, "(A;;FR;;;BU)");
+        assert_eq!(inspect(&ids, pull, "data"), Err(Refusal::Setup));
+        set_acl(&root, "");
+
+        assert_eq!(records()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_wire_answers_one_exact_hello_from_the_profile() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{account_format::Access, control::serve_from};
+
+        const HELLO: &[u8] = b"\0\0\0\x06XFER\x01\x41";
+        let scratch = Scratch::new("agent-inspect-wire");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&account, Some(Access::ReadCreate), || Ok(()))?
+            .ids;
+        let data = path.join(".xfer-agent").join("root").join("data");
+        fs::write(&data, b"abc")?;
+        set_acl(&data, "");
+        let serve = |input: &[u8]| {
+            let mut output = Vec::new();
+            let result = serve_from(input, &mut output, || open_test_agent(path));
+            (result, output)
+        };
+        let exchange = |direction: u8, size: &[u8], name: &str| {
+            let mut body = b"nonce-0123456789".to_vec();
+            body.push(direction);
+            body.extend(ids.initiator);
+            body.extend(ids.agent);
+            body.extend(size);
+            body.extend(name.as_bytes());
+            let mut input = HELLO.to_vec();
+            input.extend((body.len() as u32).to_be_bytes());
+            input.extend(body);
+            let (result, output) = serve(&input);
+            result.map(|()| output)
+        };
+        let five = 5u64.to_be_bytes();
+
+        assert_eq!(
+            exchange(1, &five, "new")?,
+            [HELLO, b"\0\0\0\x1anonce-0123456789\x01\0\0\0\0\0\0\0\0\x05"].concat()
+        );
+        assert_eq!(
+            exchange(2, &[], "data")?,
+            [HELLO, b"\0\0\0\x1anonce-0123456789\x02\0\0\0\0\0\0\0\0\x03"].concat()
+        );
+        assert_eq!(
+            exchange(1, &five, "data")?,
+            [HELLO, b"\0\0\0\x12nonce-0123456789\x01\x02"].concat()
+        );
+
+        let import = b"\0\0\0\x06XFER\x01\x09";
+        let (result, output) = serve(import);
+        result?;
+        let pair = [ids.initiator, ids.agent].concat();
+        assert_eq!(output, [&import[..], b"\0\0\0\x21\x03", &pair].concat());
+
+        for (hello, kind) in [
+            (&b"\0\0\0\x06XFER\x01\x05"[..], io::ErrorKind::Unsupported),
+            (b"\0\0\0\x07XFER\x01\x41\0", io::ErrorKind::InvalidData),
+        ] {
+            let (result, output) = serve(hello);
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(output, b"\0\0\0\x06XFER\x01\x01");
+        }
+        let (result, output) = serve(&[HELLO, b"\0\x01\0\x01"].concat());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(output, HELLO);
         Ok(())
     }
 

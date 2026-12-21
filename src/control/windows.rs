@@ -1,0 +1,200 @@
+use super::*;
+use crate::{
+    windows_account::Account,
+    windows_volume::{ProfileChain, ProfileError},
+};
+
+/// Serve one exchange for the current account. Only import, inspect and the base
+/// feature are negotiated. Any other hello gets the base hello and fails. Base copy
+/// requests get status 8 without opening the profile. Import opens it after the
+/// hello. Inspect opens it after validating the request and refuses with setup
+/// when it cannot.
+pub fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
+    serve_from(input, output, || {
+        let account = Account::current()?;
+        let chain = ProfileChain::open(&account).map_err(|error| match error {
+            ProfileError::MissingAgentDirectory | ProfileError::MissingIndexDirectory => {
+                io::Error::from(ErrorKind::NotFound)
+            }
+            ProfileError::Setup(error)
+            | ProfileError::Path(error)
+            | ProfileError::Open(_, error)
+            | ProfileError::Acl(_, error) => error,
+        })?;
+        Ok((account, chain))
+    })
+}
+
+pub(crate) fn serve_from(
+    mut input: impl Read,
+    mut output: impl Write,
+    open: impl FnOnce() -> io::Result<(Account, ProfileChain)>,
+) -> io::Result<()> {
+    let hello = read_frame(&mut input)?;
+    if hello == IMPORT {
+        return answer_import(&mut output, || {
+            let (account, chain) = open()?;
+            let config = chain.inspect(&account)?;
+            Ok((config.access, config.ids))
+        });
+    }
+    let feature = if hello == inspect::HELLO {
+        inspect::HELLO
+    } else {
+        HELLO
+    };
+    write_frame(&mut output, feature)?;
+    check_hello(&hello, feature)?;
+    let request = read_frame(&mut input)?;
+    if feature == inspect::HELLO {
+        return inspect::answer(&request, &mut output, |ids, remote, name| {
+            let (account, chain) = open().map_err(|_| inspect::Refusal::Setup)?;
+            chain.inspect_remote(&account, ids, remote, name)
+        });
+    }
+    let request =
+        CopyRequest::decode(&request, HELLO).ok_or_else(|| invalid("malformed request"))?;
+    write_frame(&mut output, &reply(request.attempt, UNSUPPORTED))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pull_tests::ATTEMPT;
+    use super::*;
+
+    fn frames(bodies: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for body in bodies {
+            write_frame(&mut out, body).unwrap();
+        }
+        out
+    }
+
+    fn unopened() -> io::Result<(Account, ProfileChain)> {
+        panic!("opened the profile")
+    }
+
+    fn inspection(direction: u8, size: &[u8], name: &str) -> Vec<u8> {
+        let mut body = b"nonce-0123456789".to_vec();
+        body.push(direction);
+        body.extend([[1; 16], [2; 16]].concat());
+        body.extend(size);
+        body.extend(name.as_bytes());
+        body
+    }
+
+    #[test]
+    fn import_returns_the_open_error_after_only_the_hello() {
+        let input = frames(&[IMPORT]);
+        for (kind, message) in [
+            (ErrorKind::PermissionDenied, "profile ACL"),
+            (ErrorKind::Unsupported, "profile volume"),
+        ] {
+            let mut output = Vec::new();
+            let error = serve_from(input.as_slice(), &mut output, || {
+                Err(io::Error::new(kind, message))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), message);
+            assert!(!is_unsupported_hello(&error));
+            assert_eq!(output, input);
+        }
+    }
+
+    #[test]
+    fn inspection_refuses_setup_when_the_profile_cannot_open() -> io::Result<()> {
+        for body in [
+            inspection(PULL, &[], "data"),
+            inspection(PUSH, &5u64.to_be_bytes(), "new"),
+        ] {
+            let mut output = Vec::new();
+            serve_from(
+                frames(&[inspect::HELLO, &body]).as_slice(),
+                &mut output,
+                || Err(io::Error::from(ErrorKind::NotFound)),
+            )?;
+            let refusal = [&body[..17], &[inspect::Refusal::Setup as u8]].concat();
+            assert_eq!(output, frames(&[inspect::HELLO, &refusal]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_inspection_fails_before_opening_the_profile() {
+        let mut same_ids = inspection(PULL, &[], "data");
+        same_ids[17..33].fill(2);
+        for body in [
+            inspection(PULL, &[], "data")[..40].to_vec(),
+            same_ids,
+            inspection(0, &[], "data"),
+            inspection(PUSH, &[], "new"),
+            inspection(PUSH, &u64::MAX.to_be_bytes(), "new"),
+            inspection(PULL, &[], "../data"),
+            inspection(PULL, &[], "data\u{0}"),
+            [inspection(PULL, &[], "data"), vec![0xff]].concat(),
+        ] {
+            let mut output = Vec::new();
+            let input = frames(&[inspect::HELLO, &body]);
+            let error = serve_from(input.as_slice(), &mut output, unopened).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{body:?}");
+            assert_eq!(output, frames(&[inspect::HELLO]), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn other_hellos_get_the_base_hello_before_failing() {
+        for (hello, kind) in [
+            (&PULL_HELLO[..], ErrorKind::Unsupported),
+            (PUSH_HELLO, ErrorKind::Unsupported),
+            (HASH_PUSH_HELLO, ErrorKind::Unsupported),
+            (b"XFER\x02\x09", ErrorKind::Unsupported),
+            (b"XFER\x02\x41", ErrorKind::Unsupported),
+            (b"XFER\x01\x09\0", ErrorKind::InvalidData),
+            (b"XFER\x01\x41\0", ErrorKind::InvalidData),
+            (b"", ErrorKind::InvalidData),
+        ] {
+            let mut output = Vec::new();
+            let error = serve_from(frames(&[hello]).as_slice(), &mut output, unopened).unwrap_err();
+            assert_eq!(error.kind(), kind, "{hello:?}");
+            assert_eq!(is_unsupported_hello(&error), kind == ErrorKind::Unsupported);
+            assert_eq!(output, frames(&[HELLO]), "{hello:?}");
+        }
+    }
+
+    #[test]
+    fn base_copy_requests_get_status_8_without_opening_the_profile() -> io::Result<()> {
+        for operation in [Operation::Push, Operation::Pull, Operation::QueryPush] {
+            let request = CopyRequest {
+                attempt: ATTEMPT,
+                operation,
+                name: "dir/data",
+                expected: None,
+            };
+            let input = frames(&[HELLO, &request.encode()]);
+            let mut output = Vec::new();
+            serve_from(input.as_slice(), &mut output, unopened)?;
+            assert_eq!(output, frames(&[HELLO, &reply(ATTEMPT, UNSUPPORTED)]));
+            let mut sent = Vec::new();
+            initiate(output.as_slice(), &mut sent, ATTEMPT, operation, "dir/data")?;
+            assert_eq!(sent, input);
+        }
+        let pull = |name: &[u8]| [reply(ATTEMPT, PULL), name.to_vec()].concat();
+        let mut later = pull(b"data");
+        later[32..40].copy_from_slice(&2u64.to_be_bytes());
+        for request in [
+            identity(ATTEMPT),
+            [reply(ATTEMPT, 4), b"data".to_vec()].concat(),
+            later,
+            pull(b""),
+            pull(b"../data"),
+        ] {
+            let mut output = Vec::new();
+            let input = frames(&[HELLO, &request]);
+            let error = serve_from(input.as_slice(), &mut output, unopened).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{request:?}");
+            assert_eq!(output, frames(&[HELLO]), "{request:?}");
+        }
+        Ok(())
+    }
+}

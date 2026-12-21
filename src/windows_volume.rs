@@ -7,9 +7,10 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    AgentConfiguration, ChildKind, IndexChain, LockedJob, LockedReceiverParent, OpenPushError,
-    ParentLock, PendingJob, PlanPushError, PreparedPush, ProfileChain, ProfileError,
-    ProfileLocation, TransferPushError, VolumeRoot, open_child, open_private_child,
+    AgentConfiguration, ChildKind, IndexChain, InspectError, LockedJob, LockedReceiverParent,
+    OpenPushError, ParentLock, PendingJob, PlanPushError, PrepareInspectError, PreparedPush,
+    ProfileChain, ProfileError, ProfileLocation, TransferPushError, VolumeRoot,
+    inspect_local_destination, inspect_over_ssh, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -76,6 +77,7 @@ mod native {
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
         account_format::{Access, PushPrincipals},
+        control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Refusal, Remote},
         job_format::{self, JobState},
         layout::Layout,
         recovery::{
@@ -90,7 +92,10 @@ mod native {
             readback,
             reconcile::{Action, Binding, Direction, Record, reconcile},
         },
-        sender::windows::{RootedSource, StdioError},
+        sender::{
+            SourceError,
+            windows::{RootedSource, StdioError},
+        },
         windows_account::{Account, generate_push_principals, random_bytes},
         windows_acl::{require_ancestor_acl, require_private_acl},
     };
@@ -209,6 +214,38 @@ mod native {
         fn drop(&mut self) {
             let _ = self.file.unlock();
         }
+    }
+
+    /// Check a local pull destination without creating transfer records.
+    /// Check again under the receiver lock before transferring.
+    pub fn inspect_local_destination(path: &Path, account: &Account) -> io::Result<()> {
+        let (drive, name) =
+            crate::windows_path::resolve_local(path)?.ok_or(io::ErrorKind::InvalidInput)?;
+        if !name.contains('/') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let root = VolumeRoot::open(drive)?;
+        require_absent_beneath(root.as_handle(), &name, account)
+    }
+
+    fn require_absent_beneath(
+        anchor: BorrowedHandle<'_>,
+        name: &str,
+        account: &Account,
+    ) -> io::Result<()> {
+        let mut parts = name.split('/');
+        let leaf = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
+        let Some(directory) = parts.next_back() else {
+            return child::require_absent(anchor, leaf);
+        };
+        let mut ancestors = Vec::<File>::new();
+        for part in parts {
+            let parent = ancestors.last().map_or(anchor, AsHandle::as_handle);
+            ancestors.push(open_child(parent, part, ChildKind::Directory)?);
+        }
+        let held = ancestors.last().map_or(anchor, AsHandle::as_handle);
+        let parent = open_private_child(held, directory, ChildKind::Directory, account)?;
+        child::require_absent(parent.as_handle(), leaf)
     }
 
     /// An existing private destination parent and its locked metadata directory.
@@ -569,7 +606,53 @@ mod native {
 
         /// Read the current setup without creating or repairing missing entries.
         pub fn inspect(&self, account: &Account) -> io::Result<AgentConfiguration> {
-            Self::inspect_directory(self.agent_directory(), account)
+            Self::inspect_directory(self.agent_directory(), account).map(|(config, _root)| config)
+        }
+
+        /// Answer a dry run beneath the configured root without creating,
+        /// locking or reserving anything. Refuse other principals and
+        /// directions the policy denies before looking up `name`.
+        /// Check again before transferring.
+        pub fn inspect_remote(
+            &self,
+            account: &Account,
+            ids: &PushPrincipals,
+            remote: Remote,
+            name: &str,
+        ) -> Result<Layout, Refusal> {
+            let (config, root) = Self::inspect_directory(self.agent_directory(), account)
+                .map_err(|_| Refusal::Setup)?;
+            if config.ids.initiator != ids.initiator || config.ids.agent != ids.agent {
+                return Err(Refusal::Principals);
+            }
+            let allowed = match remote {
+                Remote::Pull => matches!(config.access, Access::Read | Access::ReadCreate),
+                Remote::Push(_) => matches!(config.access, Access::Create | Access::ReadCreate),
+            };
+            if !allowed {
+                return Err(Refusal::Denied);
+            }
+            let lookup = |error: io::Error| match error.kind() {
+                io::ErrorKind::AlreadyExists if matches!(remote, Remote::Push(_)) => {
+                    Refusal::Collision
+                }
+                io::ErrorKind::NotFound => Refusal::Missing,
+                _ => Refusal::Io,
+            };
+            match remote {
+                Remote::Pull => {
+                    RootedSource::inspect(root.as_handle(), name).map_err(|error| match error {
+                        SourceError::Io(error) => lookup(error),
+                        SourceError::Unsupported => Refusal::UnsupportedSource,
+                        SourceError::Changed => Refusal::SourceChanged,
+                        SourceError::Plan(_) | SourceError::Send(_) => Refusal::Io,
+                    })
+                }
+                Remote::Push(_) if !crate::windows_path::wire(name) => Err(Refusal::Io),
+                Remote::Push(layout) => require_absent_beneath(root.as_handle(), name, account)
+                    .map(|()| layout)
+                    .map_err(lookup),
+            }
         }
 
         pub fn configure(
@@ -585,15 +668,16 @@ mod native {
         fn inspect_directory(
             dir: BorrowedHandle<'_>,
             account: &Account,
-        ) -> io::Result<AgentConfiguration> {
+        ) -> io::Result<(AgentConfiguration, File)> {
             require_private_acl(dir, account)?;
-            let _root = open_private_child(dir, "root", ChildKind::Directory, account)?;
+            let root = open_private_child(dir, "root", ChildKind::Directory, account)?;
             let principals = open_private_child(dir, "principals", ChildKind::Source, account)?;
             let policy = open_private_child(dir, "access", ChildKind::Source, account)?;
-            Ok(AgentConfiguration {
+            let config = AgentConfiguration {
                 ids: PushPrincipals::read(&principals)?,
                 access: Access::read(&policy)?,
-            })
+            };
+            Ok((config, root))
         }
 
         /// Includes the volume root and the profile.
@@ -637,6 +721,72 @@ mod native {
         Source(crate::sender::SourceError),
     }
 
+    #[derive(Debug)]
+    pub enum PrepareInspectError {
+        Index(io::Error),
+        MissingPrincipals,
+        Source(crate::sender::SourceError),
+        Destination(io::Error),
+    }
+
+    #[derive(Debug)]
+    pub enum InspectError {
+        InvalidInput,
+        Profile(ProfileError),
+        Prepare(PrepareInspectError),
+        Ssh(io::Error),
+        Refused(Refusal),
+    }
+
+    pub fn inspect_over_ssh(
+        account: &Account,
+        alias: &str,
+        direction: Direction,
+        path: &Path,
+        name: &str,
+    ) -> Result<Layout, InspectError> {
+        inspect_with(
+            || IndexChain::open(account),
+            account,
+            alias,
+            direction,
+            path,
+            name,
+            crate::ssh::inspect,
+        )
+    }
+
+    fn inspect_with(
+        open_index: impl FnOnce() -> Result<IndexChain, ProfileError>,
+        account: &Account,
+        alias: &str,
+        direction: Direction,
+        path: &Path,
+        name: &str,
+        inspect: impl FnOnce(
+            &Account,
+            &str,
+            &PushPrincipals,
+            Remote,
+            &str,
+        ) -> io::Result<Result<Layout, Refusal>>,
+    ) -> Result<Layout, InspectError> {
+        let limit = match direction {
+            Direction::Push => MAX_PUSH_NAME,
+            Direction::Pull => MAX_PULL_NAME,
+        };
+        if !crate::valid_alias(alias) || name.len() > limit || !crate::valid_name(name) {
+            return Err(InspectError::InvalidInput);
+        }
+        let (ids, remote) = open_index()
+            .map_err(InspectError::Profile)?
+            .prepare_inspect(account, alias, direction, path)
+            .map_err(InspectError::Prepare)?;
+        inspect(account, alias, &ids, remote, name)
+            .map_err(InspectError::Ssh)?
+            .map_err(InspectError::Refused)
+    }
+
     /// A fresh push planned under its job lock, with the attempt for request 1.
     #[must_use = "dropping the prepared push releases the index lock"]
     pub struct PreparedPush<'a, 'r> {
@@ -644,6 +794,7 @@ mod native {
         file: RootedSource<'static>,
         attempt: Attempt,
         source: &'r job_format::WindowsPushSource,
+        alias: &'r str,
         principals: crate::push_binding::Principals<'r>,
         remote: &'r str,
         expected: Option<crate::manifest::Digest>,
@@ -652,15 +803,35 @@ mod native {
     /// Either error releases the lock. Reopen the job before retrying.
     #[derive(Debug)]
     pub enum TransferPushError {
-        /// Request 1, SRCE or PRNT failed. Nothing was saved or started.
+        /// SSH setup, request 1, SRCE or PRNT failed. Nothing was saved or started.
         Handshake(io::Error),
         /// The plan or the locked job failed before manifest 2.
         Index(io::Error),
     }
 
+    impl From<io::Error> for TransferPushError {
+        fn from(error: io::Error) -> Self {
+            Self::Handshake(error)
+        }
+    }
+
     impl<'a> PreparedPush<'a, '_> {
         pub fn attempt(&self) -> Attempt {
             self.attempt
+        }
+
+        /// Start SSH with the account and alias of the locked request.
+        /// Keep the returned job locked until the caller handles the push status.
+        pub fn transfer_over_ssh(
+            self,
+        ) -> Result<(PendingJob<'a>, crate::ssh::PushStatus), TransferPushError> {
+            crate::ssh::push(
+                self.job.index.account,
+                self.alias,
+                self.expected,
+                self.attempt,
+                |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),
+            )
         }
 
         /// Supply fresh SSH streams. Request 1 negotiates push before SRCE and
@@ -718,7 +889,7 @@ mod native {
         pub fn started_push<'a>(
             &'a self,
             source: &'a job_format::WindowsPushSource,
-            alias: &str,
+            alias: &'a str,
             principals: crate::push_binding::Principals<'_>,
             remote: &'a str,
             expected: Option<crate::manifest::Digest>,
@@ -737,6 +908,8 @@ mod native {
                 plan,
                 remote,
                 source,
+                account: self.index.account,
+                alias,
             })
         }
 
@@ -783,7 +956,7 @@ mod native {
         pub fn prepare_push<'r>(
             self,
             source: &'r job_format::WindowsPushSource,
-            alias: &str,
+            alias: &'r str,
             principals: crate::push_binding::Principals<'r>,
             remote: &'r str,
             expected: Option<crate::manifest::Digest>,
@@ -795,6 +968,7 @@ mod native {
                 file,
                 attempt,
                 source,
+                alias,
                 principals,
                 remote,
                 expected,
@@ -857,6 +1031,10 @@ mod native {
 
     fn job_name(request: &[u8]) -> String {
         format!("job-{}", blake3::hash(request))
+    }
+
+    fn principals_name(alias: &str) -> String {
+        format!("principals-{}", blake3::hash(alias.as_bytes()))
     }
 
     impl IndexChain {
@@ -1002,6 +1180,17 @@ mod native {
             ProfilePath::open_verified(account)?.open_index(account)
         }
 
+        pub fn import(
+            account: &Account,
+            alias: &str,
+            ids: &PushPrincipals,
+            confirm: impl FnOnce() -> io::Result<()>,
+        ) -> Result<(), ProfileError> {
+            ProfilePath::open_verified(account)?
+                .import(account, alias, ids, confirm)
+                .map_err(ProfileError::Setup)
+        }
+
         pub fn index_directory(&self) -> BorrowedHandle<'_> {
             self.index.as_handle()
         }
@@ -1014,10 +1203,37 @@ mod native {
             alias: &str,
         ) -> io::Result<Option<PushPrincipals>> {
             require_private_acl(self.index.as_handle(), account)?;
-            let name = format!("principals-{}", blake3::hash(alias.as_bytes()));
+            let name = principals_name(alias);
             child::try_open_private_file(self.index.as_handle(), &name, account)?
                 .map(PushPrincipals::read)
                 .transpose()
+        }
+
+        /// Read the pair for exactly `alias`, then check the local push source
+        /// or pull destination. Neither step creates a job or receiver record.
+        /// Check both again before transferring.
+        pub fn prepare_inspect(
+            &self,
+            account: &Account,
+            alias: &str,
+            direction: Direction,
+            path: &Path,
+        ) -> Result<(PushPrincipals, Remote), PrepareInspectError> {
+            let ids = self
+                .push_principals(account, alias)
+                .map_err(PrepareInspectError::Index)?
+                .ok_or(PrepareInspectError::MissingPrincipals)?;
+            let remote = match direction {
+                Direction::Push => Remote::Push(
+                    RootedSource::inspect_local(path).map_err(PrepareInspectError::Source)?,
+                ),
+                Direction::Pull => {
+                    inspect_local_destination(path, account)
+                        .map_err(PrepareInspectError::Destination)?;
+                    Remote::Pull
+                }
+            };
+            Ok((ids, remote))
         }
     }
 
@@ -1038,6 +1254,50 @@ mod native {
             Ok(path)
         }
 
+        fn import(
+            &self,
+            account: &Account,
+            alias: &str,
+            ids: &PushPrincipals,
+            confirm: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
+            let pair = [ids.initiator, ids.agent].concat();
+            PushPrincipals::decode(&pair)?;
+            let name = principals_name(alias);
+            let temp = format!("{name}.setup");
+            let index = child::open_index_directory(self.profile())?;
+            if let Some(dir) = &index {
+                let dir = dir.as_handle();
+                require_private_acl(dir, account)?;
+                child::require_absent(dir, &temp).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("inspect {temp} before retrying import: {error}"),
+                    )
+                })?;
+                if let Some(file) = child::try_open_private_file(dir, &name, account)? {
+                    let old = PushPrincipals::read(file)?;
+                    if old.initiator != ids.initiator || old.agent != ids.agent {
+                        return Err(io::Error::other(
+                            "different principals for this alias, refusing to replace",
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+            confirm()?;
+            let index = match index {
+                Some(dir) => dir,
+                None => child::create_index_directory(self.profile(), account)?,
+            };
+            let dir = index.as_handle();
+            require_private_acl(dir, account)?;
+            let mut file = child::create_import(dir, &temp, account)?;
+            file.write_all(&pair)?;
+            file.sync_all()?;
+            child::rename_noreplace(dir, &file, &name)
+        }
+
         fn configure(
             &self,
             account: &Account,
@@ -1052,7 +1312,7 @@ mod native {
                 )
             })?;
             if let Some(dir) = child::open_agent_directory(profile)? {
-                let config = ProfileChain::inspect_directory(dir.as_handle(), account)?;
+                let (config, _) = ProfileChain::inspect_directory(dir.as_handle(), account)?;
                 if request.is_some_and(|access| access != config.access) {
                     return Err(io::Error::other("access differs, refusing to replace"));
                 }
@@ -1076,7 +1336,7 @@ mod native {
             writeln!(policy, "{}", access.label())?;
             policy.sync_all()?;
             drop(policy);
-            let config = ProfileChain::inspect_directory(dir.as_handle(), account)?;
+            let (config, _) = ProfileChain::inspect_directory(dir.as_handle(), account)?;
             if config.access != access
                 || config.ids.initiator != ids.initiator
                 || config.ids.agent != ids.agent

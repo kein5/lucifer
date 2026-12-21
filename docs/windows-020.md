@@ -6,13 +6,30 @@ over SSH stdio. Windows promises recovery from process interruption only.
 No power-loss, reboot or storage-controller guarantee. [Fast mode](fast-mode.md)
 is a separate proposal. Every 0.2.0 publication here requires full readback.
 
+Linux and Windows share the inspect client. It sends a bounded request and
+checks the reply against the nonce and direction. The platform summary
+covers running both ends of `--dry-run` after CLI setup.
+On Windows, `xfer push --dry-run` and `xfer pull --dry-run` can use an
+existing pair. The Windows CLI cannot import it yet. A missing pair or
+index returns 8 before SSH starts. Neither command creates a transfer record.
+
 ## Split at owned handles
 
-The agent, initiator, inspect, progress and push binding acceptance remain Linux-only.
-Windows can negotiate push and result queries, send SRCE and check PRNT
+On Windows, `xfer agent --stdio` accepts import and inspect over pipes.
+It replies to valid base copy requests with status 8. It returns the base
+hello and exits with code 8 for incompatible versions or features.
+The copy CLI, full `--dry-run` operation and push binding acceptance remain Linux-only.
+Linux and Windows share progress negotiation and record decoding.
+Only the Linux agent emits progress records.
+Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
-The Windows CLI returns 8 for a valid copy. A green Windows build currently
-exercises shared primitives without exercising a Windows transfer.
+On Windows, `PreparedPush::transfer_over_ssh` starts a fresh push and returns
+the locked job even if the transfer fails after the start record. Only an
+unexpected transport EOF before CONF lets the sender report receiver exit
+6 as a destination conflict or 7 as insufficient space. A missing DONE
+leaves publication unconfirmed.
+The Windows CLI still returns 8 for a valid copy. The Windows tests use
+local child processes. They do not establish interoperability over SSH.
 
 | Current dependency | Boundary to introduce |
 | --- | --- |

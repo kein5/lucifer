@@ -1,0 +1,439 @@
+use super::{Stage, label_timeout, records};
+use crate::{
+    account_format::PushPrincipals,
+    control::{
+        inspect::{self, Refusal, Remote},
+        progress::Transfer,
+    },
+    layout::Layout,
+    manifest::Digest,
+    recovery::checkpoint::batch::Attempt,
+    sender::windows::StdioError,
+    valid_alias,
+    windows_account::Account,
+    windows_pipe::Child,
+};
+use std::{
+    io::{self, Read, Write},
+    time::Instant,
+};
+
+/// Return the completed operation and the SSH shutdown status separately.
+/// A failed shutdown does not undo a confirmed transfer.
+pub fn transfer<T, E: From<io::Error>>(
+    account: &Account,
+    alias: &str,
+    transfer: Transfer,
+    attempt: Attempt,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
+) -> Result<(T, io::Result<()>), E> {
+    let (child, greeting) = connect(account, alias)?;
+    exchange(child, greeting, Some((transfer, attempt)), operation)
+}
+
+/// Dry-run one remote name. Acceptance and refusal both count only after
+/// the agent closes its output and exits cleanly.
+pub fn inspect(
+    account: &Account,
+    alias: &str,
+    ids: &PushPrincipals,
+    remote: Remote,
+    name: &str,
+) -> io::Result<Result<Layout, Refusal>> {
+    inspect_exchange(|| connect(account, alias), ids, remote, name)
+}
+
+fn inspect_exchange(
+    connect: impl FnOnce() -> io::Result<(Child, Instant)>,
+    ids: &PushPrincipals,
+    remote: Remote,
+    name: &str,
+) -> io::Result<Result<Layout, Refusal>> {
+    let request = inspect::Request::new(remote, name)?;
+    let (child, greeting) = connect()?;
+    let (reply, shutdown) = exchange(child, greeting, None, |mut input, mut output| {
+        inspect::send(&mut input, &mut output, ids, request)
+    })?;
+    shutdown.map(|()| reply)
+}
+
+fn connect(account: &Account, alias: &str) -> io::Result<(Child, Instant)> {
+    if !valid_alias(alias) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let greeting = Stage::Greeting.deadline();
+    let child = Child::spawn(account, &super::system_ssh()?, &super::args(alias))?;
+    Ok((child, greeting))
+}
+
+#[derive(Debug)]
+pub enum PushStatus {
+    Complete(io::Result<()>),
+    Conflict,
+    InsufficientSpace,
+    Failed(StdioError),
+}
+
+pub(crate) fn push<T, E: From<io::Error>>(
+    account: &Account,
+    alias: &str,
+    expected: Option<Digest>,
+    attempt: Attempt,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+) -> Result<(T, PushStatus), E> {
+    let (child, greeting) = connect(account, alias)?;
+    push_exchange(child, greeting, expected, attempt, operation)
+}
+
+fn push_exchange<T, E: From<io::Error>>(
+    child: Child,
+    greeting: Instant,
+    expected: Option<Digest>,
+    attempt: Attempt,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+) -> Result<(T, PushStatus), E> {
+    use crate::sender::{Error::Transport, SourceError::Send};
+    let (job, result) = run(
+        child,
+        greeting,
+        Some((Transfer::push(expected), attempt)),
+        operation,
+    )?;
+    let (child, error) = match result {
+        Exchange::Complete(shutdown) => return Ok((job, PushStatus::Complete(shutdown))),
+        Exchange::Failed(child, error) => (child, error),
+    };
+    let status = if matches!(&error, StdioError::Source(Send(Transport(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
+    {
+        match child.wait(Instant::now() + std::time::Duration::from_secs(1)) {
+            Ok(6) => PushStatus::Conflict,
+            Ok(7) => PushStatus::InsufficientSpace,
+            _ => PushStatus::Failed(error),
+        }
+    } else {
+        let _ = child.terminate();
+        PushStatus::Failed(error)
+    };
+    Ok((job, status))
+}
+
+fn exchange<T, E: From<io::Error>>(
+    child: Child,
+    greeting: Instant,
+    request: Option<(Transfer, Attempt)>,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
+) -> Result<(T, io::Result<()>), E> {
+    let (value, result) = run(child, greeting, request, |input, output| {
+        operation(input, output).map(|value| (value, Ok::<_, std::convert::Infallible>(())))
+    })?;
+    match result {
+        Exchange::Complete(shutdown) => Ok((value, shutdown)),
+        Exchange::Failed(_, never) => match never {},
+    }
+}
+
+enum Exchange<F> {
+    Complete(io::Result<()>),
+    Failed(Child, F),
+}
+
+fn run<T, E: From<io::Error>, F>(
+    mut child: Child,
+    greeting: Instant,
+    request: Option<(Transfer, Attempt)>,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
+) -> Result<(T, Exchange<F>), E> {
+    let result = (|| -> Result<_, E> {
+        let (mut input, mut output) = records::open(
+            &mut child.stdout,
+            child.stdin.as_mut().unwrap(),
+            greeting,
+            request,
+        )?;
+        let (value, transfer) = operation(&mut input, &mut output)?;
+        drop(output);
+        child.stdin = None;
+        Ok((value, transfer.map(|()| input.check_eof())))
+    })();
+    let (value, shutdown) = match result {
+        Ok((value, Ok(shutdown))) => (value, shutdown),
+        Ok((value, Err(failure))) => return Ok((value, Exchange::Failed(child, failure))),
+        Err(error) => {
+            let _ = child.terminate();
+            return Err(error);
+        }
+    };
+    let status = match shutdown {
+        Ok(deadline) => match child.wait(deadline) {
+            Ok(0) => Ok(()),
+            Ok(_) => Err(io::Error::other("SSH agent failed")),
+            Err(error) => Err(label_timeout(Stage::Shutdown, error)),
+        },
+        Err(error) => {
+            let _ = child.terminate();
+            Err(error)
+        }
+    };
+    Ok((value, Exchange::Complete(status)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        env,
+        os::windows::io::{AsHandle, AsRawHandle, RawHandle},
+        process, thread,
+        time::Duration,
+    };
+
+    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x15";
+    const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x35";
+    const PUSH_SIZE: u64 = 0x01_0203_0405;
+
+    #[test]
+    #[ignore = "transfer peer"]
+    fn peer() -> io::Result<()> {
+        let Some(mode) = env::args().skip_while(|s| s != "--skip").nth(1) else {
+            return Ok(());
+        };
+        let (mut stdin, mut stdout) = (io::stdin(), io::stdout());
+        stdout.write_all(&[0])?;
+        stdout.flush()?;
+        let mut request = [0; 10];
+        stdin.read_exact(&mut request)?;
+        if let Some(inspect) = mode.strip_prefix("inspect-") {
+            assert_eq!(&request, b"\0\0\0\x06XFER\x01\x41");
+            if inspect != "mixed" && inspect != "stall" {
+                stdout.write_all(&request)?;
+                stdout.flush()?;
+                let push = inspect == "push";
+                let mut header = [0; 53];
+                stdin.read_exact(&mut header)?;
+                let len: u32 = if push { 58 } else { 50 };
+                assert_eq!(&header[..4], &len.to_be_bytes());
+                assert_eq!(header[20], if push { 1 } else { 2 });
+                assert_eq!(header[21..37], [1; 16]);
+                assert_eq!(header[37..53], [2; 16]);
+                if push {
+                    let mut size = [0; 8];
+                    stdin.read_exact(&mut size)?;
+                    assert_eq!(size, PUSH_SIZE.to_be_bytes());
+                }
+                let mut name = [0; 1];
+                stdin.read_exact(&mut name)?;
+                assert_eq!(name, *b"x");
+                let denied = inspect == "denied";
+                stdout.write_all(&(if denied { 18u32 } else { 26u32 }).to_be_bytes())?;
+                stdout.write_all(&header[4..21])?;
+                stdout.write_all(&[u8::from(denied)])?;
+                if !denied {
+                    let size = if push { PUSH_SIZE } else { 42 };
+                    stdout.write_all(&size.to_be_bytes())?;
+                }
+                stdout.flush()?;
+                assert_eq!(stdin.read(&mut [0])?, 0);
+                process::exit(i32::from(inspect == "fail"));
+            }
+        } else {
+            assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
+        }
+        if !mode.ends_with("stall") {
+            stdout.write_all(HELLO)?;
+        }
+        if mode.ends_with("mixed") || mode.ends_with("stall") {
+            stdout.flush()?;
+            thread::sleep(Duration::from_secs(10));
+            process::exit(1);
+        }
+        stdout.write_all(b"\0\0\0\x01a")?;
+        stdout.flush()?;
+        let mut byte = [0];
+        stdin.read_exact(&mut byte)?;
+        assert_eq!(byte, *b"q");
+        assert_eq!(stdin.read(&mut byte)?, 0);
+        if mode == "extra" {
+            stdout.write_all(b"!")?;
+            stdout.flush()?;
+        }
+        process::exit(if mode == "fail" { 1 } else { 0 });
+    }
+
+    fn run_with<T>(
+        mode: &str,
+        transfer: Transfer,
+        operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<T>,
+    ) -> io::Result<(T, io::Result<()>)> {
+        with_peer(mode, |child, greeting| {
+            let attempt = Attempt { job: 1, nonce: 2 };
+            exchange(child, greeting, Some((transfer, attempt)), operation)
+        })
+    }
+
+    fn with_peer<T>(
+        mode: &str,
+        operation: impl FnOnce(Child, Instant) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut child = Child::spawn(
+            &Account::current()?,
+            &env::current_exe()?,
+            &[
+                "--ignored",
+                "--exact",
+                "ssh::transfer::tests::peer",
+                "--skip",
+                mode,
+            ],
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut byte = [1];
+        while byte != [0] {
+            assert_eq!(child.stdout.read(&mut byte, deadline)?, 1, "peer not ready");
+        }
+        let process = child.as_handle().try_clone_to_owned()?;
+        let greeting = if mode.ends_with("stall") {
+            Instant::now() + Duration::from_millis(50)
+        } else {
+            deadline
+        };
+        let result = operation(child, greeting);
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
+        }
+        // SAFETY: The duplicate process handle remains live for this call.
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
+            0,
+            "peer still running after {mode}"
+        );
+        result
+    }
+
+    #[test]
+    fn inspect_requires_clean_shutdown_before_reporting_the_reply() -> io::Result<()> {
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let inspect = |mode| {
+            with_peer(mode, |child, greeting| {
+                inspect_exchange(|| Ok((child, greeting)), &ids, Remote::Pull, "x")
+            })
+        };
+        assert_eq!(inspect("inspect-ok")?, Ok(Layout::new(42).unwrap()));
+        assert_eq!(inspect("inspect-denied")?, Err(Refusal::Denied));
+        assert_eq!(
+            inspect("inspect-fail").unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_verifies_push_size_and_handles_mixed_or_stalled_greetings() -> io::Result<()> {
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let layout = Layout::new(PUSH_SIZE).unwrap();
+        let inspect = |mode, remote| {
+            with_peer(mode, |child, greeting| {
+                inspect_exchange(|| Ok((child, greeting)), &ids, remote, "x")
+            })
+        };
+        assert_eq!(inspect("inspect-push", Remote::Push(layout))?, Ok(layout));
+        for remote in [Remote::Push(layout), Remote::Pull] {
+            let error = inspect("inspect-mixed", remote).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(crate::control::is_unsupported_hello(&error));
+
+            let error = inspect("inspect-stall", remote).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_rejects_invalid_names_before_connecting() {
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let push = Remote::Push(Layout::new(0).unwrap());
+        for (remote, name) in [
+            (Remote::Pull, ""),
+            (Remote::Pull, "../data"),
+            (push, "a/./b"),
+            (push, "c:data"),
+            (Remote::Pull, "NUL"),
+        ] {
+            let connect = || panic!("connected for {name:?}");
+            let error = inspect_exchange(connect, &ids, remote, name).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        for (remote, limit) in [
+            (Remote::Pull, inspect::MAX_PULL_NAME),
+            (push, inspect::MAX_PUSH_NAME),
+        ] {
+            let name = "a".repeat(limit + 1);
+            let connect = || panic!("connected for {limit}");
+            let error = inspect_exchange(connect, &ids, remote, &name).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let fits = inspect_exchange(
+                || Err(io::ErrorKind::NotConnected.into()),
+                &ids,
+                remote,
+                &name[1..],
+            );
+            assert_eq!(fits.unwrap_err().kind(), io::ErrorKind::NotConnected);
+        }
+    }
+
+    fn run(mode: &str) -> io::Result<(u8, io::Result<()>)> {
+        run_with(mode, Transfer::Push, |input, output| {
+            output.write_all(b"q")?;
+            let mut byte = [0];
+            input.read_exact(&mut byte)?;
+            Ok(byte[0])
+        })
+    }
+
+    #[test]
+    fn transfer_requires_stdin_eof_and_successful_exit() -> io::Result<()> {
+        let (value, shutdown) = run("ok")?;
+        assert_eq!(value, b'a');
+        shutdown?;
+        for (mode, kind) in [
+            ("fail", io::ErrorKind::Other),
+            ("extra", io::ErrorKind::InvalidData),
+        ] {
+            let (value, shutdown) = run(mode)?;
+            assert_eq!(value, b'a');
+            assert_eq!(shutdown.unwrap_err().kind(), kind);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_or_stalled_greeting_never_runs_operation() {
+        let mut ran = false;
+        let mixed = run_with("mixed", Transfer::HashPush, |_, _| {
+            ran = true;
+            Ok(())
+        });
+        let stall = run_with("stall", Transfer::Push, |_, _| {
+            ran = true;
+            Ok(())
+        });
+        assert!(!ran, "operation ran before an agreed greeting");
+        assert_eq!(mixed.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let error = stall.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+    }
+}
+
+#[cfg(test)]
+mod push_tests;

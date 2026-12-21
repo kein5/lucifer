@@ -643,6 +643,88 @@ fn explicit_relative_prefix_does_not_allow_windows_streams() {
 }
 
 #[cfg(windows)]
+fn without_setup(alias: &str) -> (i32, String) {
+    use lucifer_xfer::{
+        windows_account::Account,
+        windows_volume::{IndexChain, ProfileError},
+    };
+
+    match IndexChain::open(&Account::current().unwrap()) {
+        Ok(_) | Err(ProfileError::MissingIndexDirectory) => {
+            (8, format!("xfer: no setup for {alias}\n"))
+        }
+        Err(_) => (9, "xfer: cannot open the pending copy index\n".into()),
+    }
+}
+
+#[cfg(windows)]
+fn expect(args: &[&str], code: i32, message: &str) {
+    let output = xfer().args(args).output().unwrap();
+    assert_eq!(output.status.code(), Some(code), "{args:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), message);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dry_run_without_setup_stops_before_ssh() {
+    let alias = format!("xfer-cli-dry-run-{}", std::process::id());
+    let remote = format!("{alias}:dir/file");
+    let (code, message) = without_setup(&alias);
+    expect(
+        &["push", "--dry-run", "missing-source", &remote],
+        code,
+        &message,
+    );
+    expect(
+        &["pull", "--dry-run", &remote, "destination"],
+        code,
+        &message,
+    );
+    check(&["push", "missing-source", &remote], 8);
+    check(&["pull", &remote, "destination"], 8);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dry_run_rejects_hash_and_invalid_forms_before_setup() {
+    use lucifer_xfer::control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME};
+
+    let alias = format!("xfer-cli-dry-run-{}", std::process::id());
+    let remote = format!("{alias}:file");
+    let hash = format!("blake3:{}", "0".repeat(64));
+    for (command, from, to) in [("push", "file", &*remote), ("pull", &*remote, "file")] {
+        check(&[command, "--hash", &hash, from, to], 2);
+        check(&[command, "--dry-run", "--hash", &hash, from, to], 2);
+        check(&[command, "--hash", &hash, "--dry-run", from, to], 2);
+        check(&[command, "--dry-run", "--dry-run", from, to], 2);
+        check(&[command, "--dry-run", from, to, "extra"], 2);
+        check(&[command, "--dry-run", from], 2);
+        check(&[command, from, "--dry-run", to], 2);
+    }
+    check(&["push", "--dry-run", "-file", &remote], 2);
+    check(&["pull", "--dry-run", &remote, "C:file"], 2);
+    let (code, message) = without_setup(&alias);
+    let remote_at_limit = |bytes: usize| {
+        format!(
+            "{alias}:{}{}",
+            "界".repeat(bytes / 3),
+            "a".repeat(bytes % 3)
+        )
+    };
+    let push = remote_at_limit(MAX_PUSH_NAME);
+    let pull = remote_at_limit(MAX_PULL_NAME);
+    expect(&["push", "--dry-run", "file", &push], code, &message);
+    expect(&["pull", "--dry-run", &pull, "file"], code, &message);
+    check(&["push", "--dry-run", "file", &format!("{push}a")], 2);
+    check(&["pull", "--dry-run", &format!("{pull}a"), "file"], 2);
+    let usage = xfer().arg("push").output().unwrap();
+    let usage = String::from_utf8(usage.stderr).unwrap();
+    assert!(usage.contains("xfer push --dry-run LOCAL HOST:FILE"));
+    assert!(!usage.contains("--hash"));
+}
+
+#[cfg(windows)]
 #[test]
 fn reject_unsafe_local_paths_before_attempting_a_copy() {
     for path in [

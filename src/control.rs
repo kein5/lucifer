@@ -18,32 +18,36 @@
 //! then carry a status and, on success, the source size as a u64 BE.
 //! Configured CLI transfers wrap the copy exchange in the progress record layer.
 
+use crate::account_format::PushPrincipals;
 use crate::job_format::Retry;
 use crate::manifest::Digest;
 use crate::recovery::checkpoint::batch::Attempt;
 #[cfg(target_os = "linux")]
 use crate::{
-    agent::{AgentRoot, PrepareError, PushPrincipals, open_account_directory},
+    agent::{AgentRoot, PrepareError, open_account_directory},
     recovery::reconcile::Direction,
     sender::linux::rooted::StdioError,
 };
 use std::io::{self, ErrorKind, Read, Write};
 
-#[cfg(target_os = "linux")]
 pub mod inspect;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
 pub mod progress;
+#[cfg(windows)]
+mod windows;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::serve_from;
 #[cfg(target_os = "linux")]
 pub use linux::{AgentError, fetch, serve};
 #[cfg(target_os = "linux")]
 use linux::{serve_hello, serve_request};
+#[cfg(windows)]
+pub use windows::serve;
+#[cfg(all(test, windows))]
+pub(crate) use windows::serve_from;
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
-#[cfg(target_os = "linux")]
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
 const PUSH_HELLO: &[u8; 6] = b"XFER\x01\x05";
 const HASH_PUSH_HELLO: &[u8; 6] = b"XFER\x01\x25";
@@ -82,10 +86,12 @@ pub fn initiate(
     negotiate(&mut input, &mut output, HELLO, request, UNSUPPORTED)
 }
 
-#[cfg(target_os = "linux")]
 /// Use an attempt from a pending job that has not started. Bind the same remote
 /// source and attempt when receiving the file.
-/// After this succeeds, pass the same streams to [`crate::initiator::AuthenticatedPull::receive_over_stdio`].
+#[cfg_attr(
+    target_os = "linux",
+    doc = "After this succeeds, pass the same streams to [`crate::initiator::AuthenticatedPull::receive_over_stdio`]."
+)]
 pub fn initiate_pull(
     input: &mut impl Read,
     output: &mut impl Write,
@@ -136,11 +142,8 @@ pub(crate) fn import_hello(input: &mut impl Read, output: &mut impl Write) -> io
 
 pub(crate) fn import_response(
     input: &mut impl Read,
-) -> io::Result<(
-    crate::account_format::Access,
-    crate::account_format::PushPrincipals,
-)> {
-    use crate::account_format::{Access, PushPrincipals};
+) -> io::Result<(crate::account_format::Access, PushPrincipals)> {
+    use crate::account_format::Access;
     let frame = read_frame(input)?;
     let Some((&mode, raw)) = frame.split_first() else {
         return Err(invalid("empty configuration"));
@@ -152,6 +155,23 @@ pub(crate) fn import_response(
         _ => return Err(invalid("invalid access")),
     };
     Ok((access, PushPrincipals::decode(raw)?))
+}
+
+fn answer_import(
+    output: &mut impl Write,
+    configuration: impl FnOnce() -> io::Result<(crate::account_format::Access, PushPrincipals)>,
+) -> io::Result<()> {
+    use crate::account_format::Access;
+    write_frame(output, IMPORT)?;
+    let (access, ids) = configuration()?;
+    let mut frame = vec![match access {
+        Access::Read => 1,
+        Access::Create => 2,
+        Access::ReadCreate => 3,
+    }];
+    frame.extend(ids.initiator);
+    frame.extend(ids.agent);
+    write_frame(output, &frame)
 }
 
 const NO_ACCOUNT: u8 = 10;
@@ -243,7 +263,6 @@ impl<'a> CopyRequest<'a> {
         body
     }
 
-    #[cfg(target_os = "linux")]
     fn decode(body: &'a [u8], hello: &[u8; 6]) -> Option<Self> {
         let (job, body) = body.split_first_chunk()?;
         let (nonce, body) = body.split_first_chunk()?;
@@ -292,13 +311,29 @@ fn reply(attempt: Attempt, status: u8) -> Vec<u8> {
     reply
 }
 
+#[derive(Debug)]
+struct UnsupportedHello;
+
+impl std::fmt::Display for UnsupportedHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported version or features")
+    }
+}
+
+impl std::error::Error for UnsupportedHello {}
+
+pub fn is_unsupported_hello(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<UnsupportedHello>())
+}
+
 fn check_hello(body: &[u8], expected: &[u8]) -> io::Result<()> {
     match body {
         _ if body == expected => Ok(()),
-        [b'X', b'F', b'E', b'R', _, _] => Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "unsupported version or features",
-        )),
+        [b'X', b'F', b'E', b'R', _, _] => {
+            Err(io::Error::new(ErrorKind::Unsupported, UnsupportedHello))
+        }
         _ => Err(invalid("malformed hello")),
     }
 }
@@ -360,11 +395,154 @@ mod import_tests {
         assert_eq!(access, Access::ReadCreate);
         assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
     }
+
+    #[test]
+    fn import_distinguishes_an_incompatible_peer_from_unsupported_configuration() {
+        let mut peer = Vec::new();
+        write_frame(&mut peer, HELLO).unwrap();
+        let mismatch = import_hello(&mut peer.as_slice(), &mut io::sink()).unwrap_err();
+        let configuration = answer_import(&mut io::sink(), || {
+            Err(io::Error::new(ErrorKind::Unsupported, mismatch.to_string()))
+        })
+        .unwrap_err();
+
+        assert_eq!(mismatch.kind(), ErrorKind::Unsupported);
+        assert!(is_unsupported_hello(&mismatch));
+        assert!(!is_unsupported_hello(&configuration));
+    }
+
+    #[test]
+    fn import_answer_sends_only_the_hello_when_configuration_fails() {
+        let mut output = Vec::new();
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        answer_import(&mut output, || Ok((Access::Create, ids))).unwrap();
+        let mut expected = b"\0\0\0\x06XFER\x01\x09\0\0\0\x21\x02".to_vec();
+        expected.extend([[1; 16], [2; 16]].concat());
+        assert_eq!(output, expected);
+
+        output.clear();
+        let error = answer_import(&mut output, || Err(ErrorKind::NotFound.into())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(output, b"\0\0\0\x06XFER\x01\x09");
+    }
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::*;
+
+    pub(super) const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
+
+    pub(super) fn pull_from(hello: &[u8], status: &[u8]) -> io::Result<Vec<u8>> {
+        let mut agent = Vec::new();
+        write_frame(&mut agent, hello)?;
+        write_frame(&mut agent, status)?;
+        let mut sent = Vec::new();
+        initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").map(|()| sent)
+    }
+
+    #[test]
+    fn invalid_remote_names_fail_before_the_first_byte() {
+        for name in ["../file", &"x".repeat(MAX_NAME + 1)] {
+            let mut sent = Vec::new();
+            let error = initiate_pull(&mut io::empty(), &mut sent, ATTEMPT, name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(sent.is_empty());
+            let error =
+                initiate(io::empty(), &mut sent, ATTEMPT, Operation::Push, name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn pull_initiation_refuses_an_agent_without_exactly_the_pull_feature() {
+        for hello in [HELLO, b"XFER\x01\x07", b"XFER\x02\x03"] {
+            let mut agent = Vec::new();
+            write_frame(&mut agent, hello).unwrap();
+            let mut sent = Vec::new();
+            let error =
+                initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            let mut frames = sent.as_slice();
+            assert_eq!(read_frame(&mut frames).unwrap(), PULL_HELLO);
+            assert!(frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn pull_initiation_accepts_only_status_0_for_request_1_of_its_attempt() -> io::Result<()> {
+        let mut later = reply(ATTEMPT, ACCEPTED);
+        later[32..40].copy_from_slice(&2u64.to_be_bytes());
+        let mut trailing = reply(ATTEMPT, ACCEPTED);
+        trailing.push(0);
+        for wrong in [
+            reply(ATTEMPT, UNSUPPORTED),
+            reply(Attempt { job: 7, nonce: 10 }, ACCEPTED),
+            reply(Attempt { job: 8, nonce: 9 }, ACCEPTED),
+            later,
+            trailing,
+            identity(ATTEMPT),
+        ] {
+            let error = pull_from(PULL_HELLO, &wrong).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+        let sent = pull_from(PULL_HELLO, &reply(ATTEMPT, ACCEPTED))?;
+        let mut frames = sent.as_slice();
+        assert_eq!(read_frame(&mut frames)?, PULL_HELLO);
+        let request = read_frame(&mut frames)?;
+        let request = CopyRequest::decode(&request, PULL_HELLO).unwrap();
+        assert!(request.attempt == ATTEMPT);
+        assert!(request.operation == Operation::Pull);
+        assert_eq!(request.name, "data");
+        assert!(frames.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+    use crate::layout::Layout;
+    use inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Remote, request};
+
+    pub(super) const IDS: PushPrincipals = PushPrincipals {
+        initiator: [1; 16],
+        agent: [2; 16],
+    };
+
+    #[test]
+    fn inspection_rejects_oversized_names_and_incompatible_peers() -> io::Result<()> {
+        for (remote, limit) in [
+            (Remote::Pull, MAX_PULL_NAME),
+            (Remote::Push(Layout::new(0).unwrap()), MAX_PUSH_NAME),
+        ] {
+            let mut output = Vec::new();
+            let name = "a".repeat(limit + 1);
+            let error = request(&mut io::empty(), &mut output, &IDS, remote, &name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(output.is_empty());
+        }
+        let mut legacy = Vec::new();
+        write_frame(&mut legacy, HELLO)?;
+        let mut sent = Vec::new();
+        let push = Remote::Push(Layout::new(5).unwrap());
+        let error = request(&mut legacy.as_slice(), &mut sent, &IDS, push, "new").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let mut frames = sent.as_slice();
+        assert_eq!(read_frame(&mut frames)?, b"XFER\x01\x41");
+        assert!(frames.is_empty());
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     mod inspection;
+    use super::pull_tests::{ATTEMPT, pull_from};
     use super::*;
     use crate::{
         initiator::{AuthenticatedPull, PendingJob},
@@ -376,8 +554,6 @@ mod tests {
         path::PathBuf,
         time::Duration,
     };
-
-    const ATTEMPT: Attempt = Attempt { job: 7, nonce: 9 };
 
     struct Dir(PathBuf);
 
@@ -441,72 +617,6 @@ mod tests {
             let e = pull_from(PULL_HELLO, &reply(stale, status)).unwrap_err();
             assert_eq!(refusal(&e), None);
         }
-        Ok(())
-    }
-
-    fn pull_from(hello: &[u8], status: &[u8]) -> io::Result<Vec<u8>> {
-        let mut agent = Vec::new();
-        write_frame(&mut agent, hello)?;
-        write_frame(&mut agent, status)?;
-        let mut sent = Vec::new();
-        initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").map(|()| sent)
-    }
-
-    #[test]
-    fn invalid_remote_names_fail_before_the_first_byte() {
-        for name in ["../file", &"x".repeat(MAX_NAME + 1)] {
-            let mut sent = Vec::new();
-            let error = initiate_pull(&mut io::empty(), &mut sent, ATTEMPT, name).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
-            assert!(sent.is_empty());
-            let error =
-                initiate(io::empty(), &mut sent, ATTEMPT, Operation::Push, name).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
-            assert!(sent.is_empty());
-        }
-    }
-
-    #[test]
-    fn pull_initiation_refuses_an_agent_without_exactly_the_pull_feature() {
-        for hello in [HELLO, b"XFER\x01\x07", b"XFER\x02\x03"] {
-            let mut agent = Vec::new();
-            write_frame(&mut agent, hello).unwrap();
-            let mut sent = Vec::new();
-            let error =
-                initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Unsupported);
-            let mut frames = sent.as_slice();
-            assert_eq!(read_frame(&mut frames).unwrap(), PULL_HELLO);
-            assert!(frames.is_empty());
-        }
-    }
-
-    #[test]
-    fn pull_initiation_accepts_only_status_0_for_request_1_of_its_attempt() -> io::Result<()> {
-        let mut later = reply(ATTEMPT, ACCEPTED);
-        later[32..40].copy_from_slice(&2u64.to_be_bytes());
-        let mut trailing = reply(ATTEMPT, ACCEPTED);
-        trailing.push(0);
-        for wrong in [
-            reply(ATTEMPT, UNSUPPORTED),
-            reply(Attempt { job: 7, nonce: 10 }, ACCEPTED),
-            reply(Attempt { job: 8, nonce: 9 }, ACCEPTED),
-            later,
-            trailing,
-            identity(ATTEMPT),
-        ] {
-            let error = pull_from(PULL_HELLO, &wrong).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidData);
-        }
-        let sent = pull_from(PULL_HELLO, &reply(ATTEMPT, ACCEPTED))?;
-        let mut frames = sent.as_slice();
-        assert_eq!(read_frame(&mut frames)?, PULL_HELLO);
-        let request = read_frame(&mut frames)?;
-        let request = CopyRequest::decode(&request, PULL_HELLO).unwrap();
-        assert!(request.attempt == ATTEMPT);
-        assert!(request.operation == Operation::Pull);
-        assert_eq!(request.name, "data");
-        assert!(frames.is_empty());
         Ok(())
     }
 

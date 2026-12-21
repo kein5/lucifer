@@ -1,3 +1,51 @@
+pub mod records;
+
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    Greeting,
+    Response,
+    Transfer,
+    Shutdown,
+}
+impl Stage {
+    fn seconds(self) -> u64 {
+        match self {
+            Self::Greeting | Self::Response => 30,
+            Self::Transfer => 120,
+            Self::Shutdown => 5,
+        }
+    }
+
+    pub fn deadline(self) -> Instant {
+        Instant::now() + Duration::from_secs(self.seconds())
+    }
+
+    pub fn timeout(self) -> io::Error {
+        let label = match self {
+            Self::Greeting => "SSH greeting",
+            Self::Response => "response or progress",
+            Self::Transfer => "transfer progress",
+            Self::Shutdown => "SSH shutdown",
+        };
+        let message = format!("{label} timeout after {}s", self.seconds());
+        io::Error::new(io::ErrorKind::TimedOut, message)
+    }
+}
+
+#[cfg(windows)]
+fn label_timeout(stage: Stage, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::TimedOut {
+        stage.timeout()
+    } else {
+        error
+    }
+}
+
 pub fn args(alias: &str) -> [&str; 12] {
     [
         "-T",
@@ -17,7 +65,7 @@ pub fn args(alias: &str) -> [&str; 12] {
 
 #[cfg(windows)]
 pub fn system_ssh() -> std::io::Result<std::path::PathBuf> {
-    use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf};
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -75,6 +123,12 @@ fn system_ssh_ignores_environment() -> std::io::Result<()> {
 mod import;
 #[cfg(windows)]
 pub use import::fetch;
+#[cfg(windows)]
+mod transfer;
+#[cfg(windows)]
+pub(crate) use transfer::push;
+#[cfg(windows)]
+pub use transfer::{PushStatus, inspect, transfer};
 
 #[test]
 fn agent_command_disables_interactive_login_and_forwarding() {

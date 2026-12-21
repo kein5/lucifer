@@ -1,15 +1,14 @@
+#[cfg(any(target_os = "linux", windows))]
+use lucifer_xfer::recovery::reconcile::Direction;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
     control::{self, Operation, progress::Transfer},
     initiator::{PendingJob, open_index_directory, valid_local_path},
     job_format::Retry,
     manifest::Digest,
-    recovery::{
-        checkpoint::{
-            batch::Attempt,
-            publication::linux::{FinishError, receiver::ReceiveNewError},
-        },
-        reconcile::Direction,
+    recovery::checkpoint::{
+        batch::Attempt,
+        publication::linux::{FinishError, receiver::ReceiveNewError},
     },
 };
 use lucifer_xfer::{valid_alias, valid_name};
@@ -43,7 +42,26 @@ fn main() -> ExitCode {
             (first, Mode::Copy(None))
         }
     };
+    #[cfg(windows)]
+    let (first, dry_run) = match command.as_deref().and_then(OsStr::to_str) {
+        Some("push" | "pull") if first.as_deref() == Some(OsStr::new("--dry-run")) => {
+            (args.next(), true)
+        }
+        _ => (first, false),
+    };
     match (command, first, args.next(), args.next()) {
+        #[cfg(windows)]
+        (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
+            use lucifer_xfer::{control, windows_pipe::agent_stdio};
+
+            return match agent_stdio().and_then(|(input, output)| control::serve(input, output)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if control::is_unsupported_hello(&error) => {
+                    diagnostic(8, "unsupported SSH agent protocol")
+                }
+                Err(_) => diagnostic(4, "SSH agent exchange failed"),
+            };
+        }
         #[cfg(target_os = "linux")]
         (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
             return match control::progress::serve_cli() {
@@ -66,15 +84,20 @@ fn main() -> ExitCode {
                 _ => None,
             };
             if let Some((alias, name)) = target {
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 let _ = (alias, name);
+                #[cfg(any(target_os = "linux", windows))]
+                let (direction, path) = if command == "push" {
+                    (Direction::Push, &source)
+                } else {
+                    (Direction::Pull, &destination)
+                };
+                #[cfg(windows)]
+                if dry_run {
+                    return inspect(direction, path.as_ref(), alias, name);
+                }
                 #[cfg(target_os = "linux")]
                 {
-                    let (direction, path) = if command == "push" {
-                        (Direction::Push, &source)
-                    } else {
-                        (Direction::Pull, &destination)
-                    };
                     let limit = match (direction, mode) {
                         (Direction::Push, Mode::Copy(Some(_))) => control::MAX_HASH_NAME,
                         (Direction::Push, Mode::Inspect) => control::inspect::MAX_PUSH_NAME,
@@ -298,10 +321,10 @@ fn parse_hash(value: &OsStr) -> Option<Digest> {
 fn usage() -> ExitCode {
     diagnostic(
         2,
-        #[cfg(windows)]
-        "usage: xfer setup (--access read|create|read-create | --check)",
         #[cfg(not(any(target_os = "linux", windows)))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
+        #[cfg(windows)]
+        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull --dry-run HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check)",
         #[cfg(target_os = "linux")]
         "usage: xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
@@ -350,11 +373,11 @@ fn agent_failure(error: control::AgentError) -> ExitCode {
     source_failure(source, "pull")
 }
 
-#[cfg(target_os = "linux")]
-fn source_failure(source: lucifer_xfer::sender::linux::Error, operation: &str) -> ExitCode {
+#[cfg(any(target_os = "linux", windows))]
+fn source_failure(source: lucifer_xfer::sender::SourceError, operation: &str) -> ExitCode {
     use lucifer_xfer::{
         plan,
-        sender::{self, linux::Error},
+        sender::{self, SourceError as Error},
     };
     match source {
         Error::Changed
@@ -533,6 +556,62 @@ fn inspect(direction: Direction, path: &std::path::Path, alias: &str, name: &str
         Ok(Err(refusal)) => return inspect_refusal(refusal, direction, alias),
         Err(error) => return failure(error),
     };
+    inspected(layout)
+}
+
+#[cfg(windows)]
+fn inspect(direction: Direction, path: &std::path::Path, alias: &str, name: &str) -> ExitCode {
+    use lucifer_xfer::{
+        control::{
+            inspect::{MAX_PULL_NAME, MAX_PUSH_NAME},
+            is_unsupported_hello,
+        },
+        windows_account::Account,
+        windows_volume::{InspectError, PrepareInspectError, ProfileError, inspect_over_ssh},
+    };
+
+    let (operation, limit) = match direction {
+        Direction::Push => ("push", MAX_PUSH_NAME),
+        Direction::Pull => ("pull", MAX_PULL_NAME),
+    };
+    if name.len() > limit {
+        return usage();
+    }
+    let Ok(account) = Account::current() else {
+        return diagnostic(9, "cannot identify current account");
+    };
+    match inspect_over_ssh(&account, alias, direction, path, name) {
+        Ok(layout) => inspected(layout),
+        Err(InspectError::InvalidInput) => usage(),
+        Err(
+            InspectError::Profile(ProfileError::MissingIndexDirectory)
+            | InspectError::Prepare(PrepareInspectError::MissingPrincipals),
+        ) => diagnostic(8, &format!("no setup for {alias}")),
+        Err(InspectError::Profile(_)) => diagnostic(9, "cannot open the pending copy index"),
+        Err(InspectError::Prepare(PrepareInspectError::Index(_))) => {
+            diagnostic(9, &format!("cannot read {operation} principals"))
+        }
+        Err(InspectError::Prepare(PrepareInspectError::Source(error))) => {
+            source_failure(error, operation)
+        }
+        Err(InspectError::Prepare(PrepareInspectError::Destination(error)))
+            if error.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            diagnostic(6, "pull destination conflict")
+        }
+        Err(InspectError::Prepare(PrepareInspectError::Destination(_))) => {
+            diagnostic(9, "cannot open pull destination")
+        }
+        Err(InspectError::Ssh(error)) if is_unsupported_hello(&error) => {
+            diagnostic(8, "unsupported SSH agent protocol")
+        }
+        Err(InspectError::Ssh(_)) => diagnostic(4, "SSH agent exchange failed"),
+        Err(InspectError::Refused(refusal)) => inspect_refusal(refusal, direction, alias),
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn inspected(layout: lucifer_xfer::layout::Layout) -> ExitCode {
     let _ = writeln!(
         std::io::stderr(),
         "xfer: dry-run: size={} access=allowed collision=none reuse=unknown",
@@ -541,13 +620,13 @@ fn inspect(direction: Direction, path: &std::path::Path, alias: &str, name: &str
     ExitCode::SUCCESS
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn inspect_refusal(
-    refusal: control::inspect::Refusal,
+    refusal: lucifer_xfer::control::inspect::Refusal,
     direction: Direction,
     alias: &str,
 ) -> ExitCode {
-    use control::inspect::Refusal;
+    use lucifer_xfer::control::inspect::Refusal;
     match (refusal, direction) {
         (Refusal::Denied, Direction::Push) => diagnostic(3, "push denied"),
         (Refusal::Denied, Direction::Pull) => diagnostic(3, "pull denied"),
