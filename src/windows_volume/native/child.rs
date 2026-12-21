@@ -419,6 +419,18 @@ impl<'a> StageFile<'a> {
     /// Rename within the held parent and return the original file for the final flush.
     /// The caller must verify the stage and persist intent under the parent lock first.
     pub fn rename_noreplace(self, name: &str) -> io::Result<File> {
+        self.rename_held(name)?;
+        Ok(self.file)
+    }
+
+    pub(super) fn recheck_renamed(&self, name: &str, account: &Account) -> io::Result<()> {
+        if inspect_stage(self.parent, &self.name, account)?.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        recheck_final(self.parent, name, &self.file, account)
+    }
+
+    pub(super) fn rename_held(&self, name: &str) -> io::Result<()> {
         if !single_component(name) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -453,7 +465,7 @@ impl<'a> StageFile<'a> {
             let error = unsafe { RtlNtStatusToDosError(code) };
             return Err(io::Error::from_raw_os_error(error as i32));
         }
-        Ok(self.file)
+        Ok(())
     }
 }
 
@@ -1099,14 +1111,14 @@ mod tests {
     }
 
     #[test]
-    fn repaired_chunk_survives_exit_after_ack() -> io::Result<()> {
+    fn repaired_chunk_survives_exit_after_ack_and_publishes_after_restart() -> io::Result<()> {
         use crate::{
             layout::Layout,
             manifest::{self, Manifest},
             recovery::{
-                checkpoint::batch::Attempt,
-                journal,
-                reconcile::{Binding, Direction},
+                checkpoint::{SourceConfirmation, batch::Attempt, confirmation},
+                journal::{self, receiver::Publication},
+                reconcile::{Action, Binding, Direction},
             },
             windows_volume::LockedReceiverParent,
         };
@@ -1118,7 +1130,7 @@ mod tests {
         if scratch.is_some() {
             let status = Command::new(std::env::current_exe()?)
                 .arg("--exact")
-                .arg("windows_volume::native::child::tests::repaired_chunk_survives_exit_after_ack")
+                .arg("windows_volume::native::child::tests::repaired_chunk_survives_exit_after_ack_and_publishes_after_restart")
                 .env(CHILD, std::process::id().to_string())
                 .status()?;
             assert_eq!(status.code(), Some(ACKED));
@@ -1174,10 +1186,102 @@ mod tests {
         assert_eq!(replay.valid_end, saved.len());
         assert_eq!(replay.checkpoints.generation, 3);
         assert_eq!(replay.checkpoints.recorded, [0]);
-        let (_stage, map, generation) = held.resume_staging(&request).unwrap();
-        assert_eq!(generation, 4);
-        assert_eq!(map.missing().next(), None);
-        super::require_absent(held.parent(), request.final_name)
+        let attempt = Attempt {
+            job: request.job,
+            nonce: 43,
+        };
+        let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
+        assert_eq!(receiver.bitmap().missing().next(), None);
+        super::require_absent(held.parent(), request.final_name)?;
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        let completion = receiver.commit(&manifest, Some(confirmed), None).unwrap();
+        drop(receiver);
+        let mut done = Vec::new();
+        completion.write(&mut done, 1)?;
+        confirmation::read_completion(&mut done.as_slice(), attempt, 1, digest)?;
+
+        let published = held.read_journal(request.job)?;
+        let (_, replay) = held.replay(&published, &request)?;
+        assert_eq!(replay.publication, Publication::Receipt);
+        assert_eq!(replay.valid_end, published.len());
+        assert_eq!(replay.checkpoints.generation, 4);
+        assert_eq!(replay.checkpoints.recorded, [0]);
+        assert_eq!(held.query_publication(&request).unwrap(), Action::Completed);
+        let path = scratch.as_ref().unwrap().0.join("destination");
+        assert!(!path.join(STAGE_NAME).try_exists()?);
+        assert_eq!(fs::read(path.join(request.final_name))?, b"a");
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_commit_reports_a_late_final_name_as_conflict() -> io::Result<()> {
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                checkpoint::{SourceConfirmation, batch::Attempt, publication::Error},
+                journal::{self, receiver::Publication},
+                reconcile::{Binding, Direction},
+            },
+            windows_volume::LockedReceiverParent,
+        };
+
+        let account = Account::current()?;
+        let (scratch, anchor) =
+            receiver_fixture("publish-conflict", "LUCIFER_TEST_NO_CHILD", &account)?;
+        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        let layout = Layout::new(1).unwrap();
+        let digest = *blake3::hash(b"a").as_bytes();
+        let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = Binding {
+            job: 1,
+            initiator: b"alice",
+            agent: b"bob",
+            direction: Direction::Push,
+            source: b"source",
+            parent: held.parent_id(),
+            final_name: "result",
+            manifest_id: manifest.id(),
+            expected: None,
+            no_replace: true,
+        };
+        {
+            let stage = StageFile::create(held.parent(), 0xab, &account)?;
+            stage.file().write_all(b"a")?;
+            stage.file().sync_all()?;
+            let name = format!("job-{:032x}", request.job);
+            let mut file = create_private_file(held.metadata(), &name, &account)?;
+            file.write_all(&stage.receiver_header(&request, &canonical)?)?;
+            file.write_all(&journal::encode(layout, 1, &[0])?)?;
+            file.sync_all()?;
+        }
+        let attempt = Attempt {
+            job: request.job,
+            nonce: 42,
+        };
+        let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
+        let path = scratch.as_ref().unwrap().0.join("destination");
+        fs::write(path.join(request.final_name), b"other")?;
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        assert!(matches!(
+            receiver.commit(&manifest, Some(confirmed), None),
+            Err(Error::Conflict(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        drop(receiver);
+        assert_eq!(fs::read(path.join(request.final_name))?, b"other");
+        assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
+        let saved = held.read_journal(request.job)?;
+        let (_, replay) = held.replay(&saved, &request)?;
+        assert_eq!(replay.publication, Publication::Intent);
+        assert_eq!(replay.valid_end, saved.len());
+        Ok(())
     }
 
     #[test]
