@@ -1,13 +1,14 @@
 //! Initiator-side deadlines. Nonblocking pipes keep a large write from
 //! blocking past poll readiness. Local disk work is outside the I/O wait.
 use super::{Attempt, control};
-use lucifer_xfer::ssh::Stage;
+use lucifer_xfer::ssh::{
+    Stage,
+    records::{self, Clock},
+};
 use std::{
-    cell::Cell,
     io::{self, Read, Write},
     os::fd::AsRawFd,
     process::{Child, ChildStdin, ChildStdout},
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -17,12 +18,7 @@ fn timeout(stage: Stage) -> io::Error {
     error
 }
 
-type Clock = Rc<Cell<(Stage, Instant)>>;
-fn begin(clock: &Clock, stage: Stage) {
-    clock.set((stage, stage.deadline()))
-}
-
-struct Pipe<T> {
+pub struct Pipe<T> {
     inner: T,
     clock: Clock,
 }
@@ -73,72 +69,28 @@ impl Read for Pipe<ChildStdout> {
         self.perform(libc::POLLIN, |p| p.read(buf))
     }
 }
-pub struct Output(Pipe<ChildStdin>);
-impl Write for Output {
+impl Write for Pipe<ChildStdin> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.0.clock.get().0 == Stage::Transfer {
-            begin(&self.0.clock, Stage::Transfer)
-        }
-        self.0.perform(libc::POLLOUT, |p| p.write(buf))
+        self.perform(libc::POLLOUT, |p| p.write(buf))
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
-pub struct Input {
-    pipe: Pipe<ChildStdout>,
-    decoder: Option<control::progress::Decoder>,
-    received: usize,
-}
-impl Read for Input {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let clock = self.pipe.clock.clone();
-        if clock.get().0 == Stage::Transfer {
-            begin(&clock, Stage::Transfer)
-        }
-        let n = if let Some(decoder) = &mut self.decoder {
-            decoder.read(&mut self.pipe, buf, || begin(&clock, Stage::Transfer))?
-        } else {
-            self.pipe.read(buf)?
-        };
-        self.received += n;
-        // Legacy and import streams start directly with the 10-byte greeting.
-        // Record streams have already agreed on their outer greeting. Their
-        // inner control hello plus the bound status reply occupy 10+45 bytes.
-        match clock.get().0 {
-            Stage::Greeting if self.received == 10 => begin(&clock, Stage::Response),
-            Stage::Response if self.received >= 55 => begin(&clock, Stage::Transfer),
-            _ => {}
-        }
-        Ok(n)
-    }
-}
+
+pub type Input = records::Input<Pipe<ChildStdout>>;
+pub type Output = records::Output<Pipe<ChildStdin>>;
 
 pub fn open(
     alias: &str,
     request: Option<(control::progress::Transfer, Attempt)>,
 ) -> io::Result<(Child, Input, Output)> {
-    let clock = Rc::new(Cell::new((Stage::Greeting, Instant::now())));
-    begin(&clock, Stage::Greeting);
+    let clock = Clock::new(Stage::Greeting, Stage::Greeting.deadline());
     let mut child = super::ssh(alias)?;
     let result = (|| {
-        let mut pipe = Pipe::new(child.stdout.take().unwrap(), &clock)?;
-        let mut output = Output(Pipe::new(child.stdin.take().unwrap(), &clock)?);
-        let decoder = if let Some((transfer, attempt)) = request {
-            control::progress::start(&mut pipe, &mut output, transfer)?;
-            begin(&clock, Stage::Response);
-            Some(control::progress::Decoder::new(attempt))
-        } else {
-            None
-        };
-        Ok((
-            Input {
-                pipe,
-                decoder,
-                received: 0,
-            },
-            output,
-        ))
+        let pipe = Pipe::new(child.stdout.take().unwrap(), &clock)?;
+        let output = Pipe::new(child.stdin.take().unwrap(), &clock)?;
+        clock.open(pipe, output, request)
     })();
     match result {
         Ok((input, output)) => Ok((child, input, output)),
@@ -156,13 +108,10 @@ fn terminate(mut child: Child) {
 
 pub fn finish(mut child: Child, mut input: Input, success: bool) -> io::Result<()> {
     let result = (|| {
-        if !success || input.decoder.is_some_and(|d| !d.at_boundary()) {
+        if !success {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        begin(&input.pipe.clock, Stage::Shutdown);
-        if input.pipe.read(&mut [0])? != 0 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let shutdown = input.check_eof()?;
         loop {
             if let Some(status) = child.try_wait()? {
                 return if status.success() {
@@ -171,12 +120,7 @@ pub fn finish(mut child: Child, mut input: Input, success: bool) -> io::Result<(
                     Err(io::Error::other("SSH agent failed"))
                 };
             }
-            let remaining = input
-                .pipe
-                .clock
-                .get()
-                .1
-                .saturating_duration_since(Instant::now());
+            let remaining = shutdown.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(timeout(Stage::Shutdown));
             }
@@ -197,10 +141,7 @@ mod tests {
     #[test]
     fn silent_read_and_full_write_obey_the_same_absolute_limit() -> io::Result<()> {
         let (socket, _peer) = UnixStream::pair()?;
-        let clock = Rc::new(Cell::new((
-            Stage::Greeting,
-            Instant::now() + Duration::from_millis(20),
-        )));
+        let clock = Clock::new(Stage::Greeting, Instant::now() + Duration::from_millis(20));
         let mut pipe = Pipe::new(socket, &clock)?;
         let read = pipe
             .perform(libc::POLLIN, |s| s.read(&mut [0]))
@@ -208,7 +149,7 @@ mod tests {
         assert_eq!(read.kind(), io::ErrorKind::TimedOut);
         let bytes = [1; 65536];
         while pipe.inner.write(&bytes).is_ok() {}
-        clock.set((Stage::Transfer, Instant::now() + Duration::from_millis(20)));
+        pipe.clock = Clock::new(Stage::Transfer, Instant::now() + Duration::from_millis(20));
         let write = pipe
             .perform(libc::POLLOUT, |s| s.write(&bytes))
             .unwrap_err();
