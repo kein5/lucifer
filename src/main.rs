@@ -516,6 +516,245 @@ fn receive_failure(
     }
 }
 
+#[cfg(all(windows, test))]
+fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u8, &'static str) {
+    use lucifer_xfer::{
+        control,
+        manifest::{self, wire::ReadError},
+        recovery::{
+            checkpoint::{
+                batch::{self, ReceiveError},
+                publication::{Error, StdioError},
+            },
+            readback,
+        },
+        windows_volume::NewPullError::*,
+    };
+    use std::io::ErrorKind;
+
+    fn local(kind: ErrorKind, other: &'static str) -> (u8, &'static str) {
+        match kind {
+            ErrorKind::AlreadyExists | ErrorKind::WouldBlock => (6, "pull destination conflict"),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
+            _ => (9, other),
+        }
+    }
+
+    match error {
+        Handshake(e) => match control::refusal(e) {
+            Some(reason) => (4, reason),
+            None if control::is_unsupported_hello(e) => (8, "unsupported SSH agent protocol"),
+            None => (4, "SSH agent exchange failed"),
+        },
+        Index(e) | Start(e) => match e.kind() {
+            ErrorKind::AlreadyExists => (6, "pull conflicts with saved plan"),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
+            _ => (9, "cannot save pull to pending copy index"),
+        },
+        Manifest(ReadError::Io(_))
+        | Receive(ReceiveError::Transport(_))
+        | Commit(StdioError::Confirmation(_)) => (4, "pull exchange failed"),
+        Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)) => {
+            (5, "pull source does not match --hash")
+        }
+        Manifest(_) => (5, "invalid pull manifest"),
+        Destination(e) => local(e.kind(), "cannot open pull destination"),
+        Create(e)
+        | Receive(ReceiveError::Checkpoint(e) | ReceiveError::Batch(batch::Error::Io(e)))
+        | Commit(StdioError::Publication(
+            Error::Unpublished(e) | Error::Verification(readback::Error::Io(e)),
+        )) => local(e.kind(), "cannot store pull"),
+        Receive(ReceiveError::Batch(_))
+        | Commit(StdioError::Publication(Error::Verification(_))) => {
+            (5, "pull verification failed")
+        }
+        Commit(StdioError::Publication(Error::Conflict(_))) => (6, "pull destination conflict"),
+        Commit(StdioError::Publication(Error::Unknown(_))) => {
+            (4, "unknown: pull completion unconfirmed")
+        }
+        Commit(StdioError::Publication(Error::PublishedUncertain(_))) => {
+            (4, "pull published with uncertain durability")
+        }
+        Published { .. } | Commit(StdioError::Published(_)) => {
+            (4, "pull published but cannot send completion")
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_handshake_keeps_refusals_and_separates_unsupported_hello() {
+    use lucifer_xfer::{
+        control, recovery::checkpoint::batch::Attempt, windows_volume::NewPullError::Handshake,
+    };
+    use std::io::{self, ErrorKind};
+
+    let handshake = |frames: &[&[u8]]| {
+        let mut input = Vec::new();
+        for body in frames {
+            input.extend((body.len() as u32).to_be_bytes());
+            input.extend(*body);
+        }
+        let attempt = Attempt { job: 7, nonce: 9 };
+        control::initiate_pull(&mut input.as_slice(), &mut io::sink(), attempt, "data").unwrap_err()
+    };
+    let refused = [
+        &7u128.to_be_bytes()[..],
+        &9u128.to_be_bytes(),
+        &1u64.to_be_bytes(),
+        &[10],
+    ]
+    .concat();
+    assert_eq!(
+        new_pull_diagnostic(&Handshake(handshake(&[b"XFER\x01\x03", &refused]))),
+        (
+            4,
+            "remote .xfer-agent missing: ask the account owner to run xfer setup"
+        )
+    );
+    assert_eq!(
+        new_pull_diagnostic(&Handshake(handshake(&[b"XFER\x01\x01"]))),
+        (8, "unsupported SSH agent protocol")
+    );
+    for error in [
+        ErrorKind::Unsupported.into(),
+        io::Error::new(ErrorKind::Unsupported, "unsupported version or features"),
+        ErrorKind::UnexpectedEof.into(),
+    ] {
+        assert_eq!(
+            new_pull_diagnostic(&Handshake(error)),
+            (4, "SSH agent exchange failed")
+        );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_start_failure_reports_index_persistence() {
+    use lucifer_xfer::windows_volume::NewPullError::{Create, Start};
+    use std::io::ErrorKind;
+
+    for (kind, start, create) in [
+        (
+            ErrorKind::AlreadyExists,
+            (6, "pull conflicts with saved plan"),
+            (6, "pull destination conflict"),
+        ),
+        (
+            ErrorKind::StorageFull,
+            (7, "insufficient space"),
+            (7, "insufficient space"),
+        ),
+        (
+            ErrorKind::BrokenPipe,
+            (9, "cannot save pull to pending copy index"),
+            (9, "cannot store pull"),
+        ),
+    ] {
+        assert_eq!(new_pull_diagnostic(&Start(kind.into())), start, "{kind:?}");
+        assert_eq!(
+            new_pull_diagnostic(&Create(kind.into())),
+            create,
+            "{kind:?}"
+        );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_distinguishes_publication_outcomes_and_failure_causes() {
+    use lucifer_xfer::{
+        manifest::{self, wire::ReadError},
+        recovery::{
+            checkpoint::{
+                batch::{self, ReceiveError},
+                publication::{Error, StdioError},
+            },
+            readback,
+        },
+        windows_volume::NewPullError::*,
+    };
+    use std::io::{self, ErrorKind};
+
+    let error = || io::Error::other("cause");
+    let published = (4, "pull published but cannot send completion");
+    for (result, expected) in [
+        (
+            Published {
+                digest: [0xab; 32],
+                source: error(),
+            },
+            published,
+        ),
+        (Commit(StdioError::Published(error())), published),
+        (
+            Commit(StdioError::Publication(Error::PublishedUncertain(error()))),
+            (4, "pull published with uncertain durability"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unknown(error()))),
+            (4, "unknown: pull completion unconfirmed"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Conflict(error()))),
+            (6, "pull destination conflict"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unpublished(error()))),
+            (9, "cannot store pull"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Verification(
+                readback::Error::Digest,
+            ))),
+            (5, "pull verification failed"),
+        ),
+        (
+            Commit(StdioError::Confirmation(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Transport(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Batch(batch::Error::Digest)),
+            (5, "pull verification failed"),
+        ),
+        (
+            Receive(ReceiveError::Checkpoint(ErrorKind::QuotaExceeded.into())),
+            (7, "insufficient space"),
+        ),
+        (
+            Destination(ErrorKind::WouldBlock.into()),
+            (6, "pull destination conflict"),
+        ),
+        (Destination(error()), (9, "cannot open pull destination")),
+        (
+            Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)),
+            (5, "pull source does not match --hash"),
+        ),
+        (
+            Manifest(ReadError::InvalidFrame),
+            (5, "invalid pull manifest"),
+        ),
+        (
+            Manifest(ReadError::Io(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Index(ErrorKind::AlreadyExists.into()),
+            (6, "pull conflicts with saved plan"),
+        ),
+        (
+            Index(error()),
+            (9, "cannot save pull to pending copy index"),
+        ),
+    ] {
+        assert_eq!(new_pull_diagnostic(&result), expected, "{result:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn failure(error: std::io::Error) -> ExitCode {
     if let Some(reason) = control::refusal(&error) {
