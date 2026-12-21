@@ -71,6 +71,8 @@ impl LockedReceiverParent<'_> {
             layout: header.manifest.layout(),
             final_name: request.final_name.to_owned(),
             header: bytes[..header.consumed].to_vec(),
+            #[cfg(test)]
+            before_checkpoint_sync: None,
             intent: Some(bytes[..end].to_vec()),
         };
         publication::commit_intent(
@@ -169,6 +171,8 @@ impl LockedReceiverParent<'_> {
             layout,
             final_name: request.final_name.to_owned(),
             header: saved,
+            #[cfg(test)]
+            before_checkpoint_sync: None,
             intent: None,
         };
         Ok((store, map, generation))
@@ -244,6 +248,8 @@ pub(super) struct ResumedStore<'a> {
     layout: crate::layout::Layout,
     final_name: String,
     header: Vec<u8>,
+    #[cfg(test)]
+    pub(super) before_checkpoint_sync: Option<&'a BeforeCheckpointSync<'a>>,
     intent: Option<Vec<u8>>,
 }
 
@@ -307,21 +313,23 @@ impl StageStore for ResumedStore<'_> {
 }
 
 #[cfg(test)]
-pub(super) static CHECKPOINT_SYNC: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
-    std::sync::OnceLock::new();
-
-fn sync_checkpoint(file: &File) -> io::Result<()> {
-    #[cfg(test)]
-    if let Some(sync) = CHECKPOINT_SYNC.get() {
-        return sync(file);
-    }
-    file.sync_all()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Flush {
+    Data,
+    Journal,
 }
+
+#[cfg(test)]
+type BeforeCheckpointSync<'a> = dyn Fn(Flush) -> io::Result<()> + Sync + 'a;
 
 impl CheckpointStore for ResumedStore<'_> {
     fn sync_data(&mut self) -> io::Result<()> {
         self.recheck()?;
-        sync_checkpoint(self.stage.file())
+        #[cfg(test)]
+        if let Some(sync) = self.before_checkpoint_sync {
+            sync(Flush::Data)?;
+        }
+        self.stage.file().sync_all()
     }
 
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
@@ -333,7 +341,11 @@ impl CheckpointStore for ResumedStore<'_> {
     }
 
     fn sync_journal(&mut self) -> io::Result<()> {
-        sync_checkpoint(&self.journal)?;
+        #[cfg(test)]
+        if let Some(sync) = self.before_checkpoint_sync {
+            sync(Flush::Journal)?;
+        }
+        self.journal.sync_all()?;
         self.recheck()
     }
 }
