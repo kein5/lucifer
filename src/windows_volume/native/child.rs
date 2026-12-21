@@ -1395,7 +1395,7 @@ mod tests {
 
     #[test]
     fn interrupted_push_keeps_the_lock_and_reopens_for_query() {
-        use super::super::{PlanPushError, ProfilePath};
+        use super::super::{PlanPushError, ProfilePath, TransferPushError};
         use crate::sender::{Error::Transport, SourceError::Send, windows::StdioError};
         use crate::{
             job_format::{JobState, Retry, WindowsPushSource},
@@ -1456,16 +1456,60 @@ mod tests {
         assert!(matches!(rejected, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
         assert!(output.is_empty());
 
+        let prepared = open()
+            .unwrap()
+            .0
+            .prepare_push(&source, "host", principals, "in/file", None)
+            .unwrap();
+        assert!(matches!(
+            prepared.transfer_over_stdio(&mut io::empty(), &mut output),
+            Err(TransferPushError::Handshake(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        output.clear();
+
         let (job, _) = open().unwrap();
         assert!(matches!(job.state(), JobState::Requested));
-        let file = job.plan_push(&source, "host", "in/file", None).unwrap();
-        let (locked, transfer) = job
-            .push_over_stdio(&binding, attempt, file, &mut io::empty(), &mut output)
+        let prepared = job
+            .prepare_push(&source, "host", principals, "in/file", None)
+            .unwrap();
+        let attempt = prepared.attempt();
+        assert_eq!(attempt.job, binding.job);
+        let hello = b"\0\0\0\x06XFER\x01\x05";
+        let mut identity = attempt.job.to_be_bytes().to_vec();
+        identity.extend(attempt.nonce.to_be_bytes());
+        identity.extend(1u64.to_be_bytes());
+        let mut replies = hello.to_vec();
+        replies.extend(41u32.to_be_bytes());
+        replies.extend(&identity);
+        replies.push(0);
+        replies.extend(60u32.to_be_bytes());
+        replies.extend(&identity);
+        replies.extend(b"PRNT");
+        replies.extend([7; 16]);
+        let (locked, transfer) = prepared
+            .transfer_over_stdio(&mut replies.as_slice(), &mut output)
             .unwrap();
         assert!(
             matches!(transfer, Err(StdioError::Source(Send(Transport(e)))) if e.kind() == io::ErrorKind::UnexpectedEof)
         );
-        let mut frames = output.as_slice();
+        let mut request = hello.to_vec();
+        request.extend(48u32.to_be_bytes());
+        request.extend(&identity);
+        request.extend(b"\x01in/file");
+        request.extend(108u32.to_be_bytes());
+        request.extend(&identity);
+        request.extend(b"SRCE");
+        request.extend(source.source_id());
+        let mut material = identity[..32].to_vec();
+        for principal in [principals.initiator, principals.agent] {
+            material.extend((principal.len() as u64).to_be_bytes());
+            material.extend(principal);
+        }
+        request.extend(blake3::derive_key(
+            "lucifer xfer push principals v1",
+            &material,
+        ));
+        let mut frames = output.strip_prefix(request.as_slice()).unwrap();
         let bytes = wire::read(&mut frames, attempt, 2, None).unwrap();
         confirmation::read_start(&mut frames, attempt, 3, binding.manifest_id).unwrap();
         assert!(frames.is_empty());

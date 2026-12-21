@@ -8,7 +8,8 @@ mod listing;
 #[cfg(windows)]
 pub use native::{
     ChildKind, IndexChain, LockedJob, OpenPushError, ParentLock, PendingJob, PlanPushError,
-    ProfileChain, ProfileError, ProfileLocation, VolumeRoot, open_child, open_private_child,
+    PreparedPush, ProfileChain, ProfileError, ProfileLocation, TransferPushError, VolumeRoot,
+    open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -271,7 +272,69 @@ mod native {
         Source(crate::sender::SourceError),
     }
 
-    impl PendingJob<'_> {
+    /// A fresh push planned under its job lock, with the attempt for request 1.
+    #[must_use = "dropping the prepared push releases the index lock"]
+    pub struct PreparedPush<'a, 'r> {
+        job: PendingJob<'a>,
+        file: RootedSource<'static>,
+        attempt: Attempt,
+        source: &'r job_format::WindowsPushSource,
+        principals: crate::push_binding::Principals<'r>,
+        remote: &'r str,
+        expected: Option<crate::manifest::Digest>,
+    }
+
+    /// Either error releases the lock. Reopen the job before retrying.
+    #[derive(Debug)]
+    pub enum TransferPushError {
+        /// Request 1, SRCE or PRNT failed. Nothing was saved or started.
+        Handshake(io::Error),
+        /// The plan or the locked job failed before manifest 2.
+        Index(io::Error),
+    }
+
+    impl<'a> PreparedPush<'a, '_> {
+        pub fn attempt(&self) -> Attempt {
+            self.attempt
+        }
+
+        /// Supply fresh SSH streams. Request 1 negotiates push before SRCE and
+        /// PRNT, then the binding and start record are saved before manifest 2
+        /// and start 3. The returned job holds the lock even if the transfer
+        /// fails. Query it before retrying.
+        pub fn transfer_over_stdio(
+            self,
+            input: &mut impl io::Read,
+            output: &mut impl Write,
+        ) -> Result<(PendingJob<'a>, Result<(), StdioError>), TransferPushError> {
+            let manifest =
+                crate::manifest::Manifest::parse(self.file.canonical(), self.expected.as_ref())
+                    .map_err(|_| TransferPushError::Index(io::ErrorKind::InvalidInput.into()))?;
+            let push = self
+                .source
+                .initiate_transfer(
+                    self.attempt,
+                    self.principals,
+                    self.remote,
+                    self.expected,
+                    input,
+                    output,
+                )
+                .map_err(TransferPushError::Handshake)?;
+            let binding = push.binding(
+                self.attempt.job,
+                self.principals,
+                self.remote,
+                &manifest,
+                self.expected,
+            );
+            self.job
+                .push_over_stdio(&binding, self.attempt, self.file, input, output)
+                .map_err(TransferPushError::Index)
+        }
+    }
+
+    impl<'j> PendingJob<'j> {
         pub fn job(&self) -> u128 {
             self.id
         }
@@ -348,6 +411,29 @@ mod native {
             source
                 .plan(expected.as_ref())
                 .map_err(PlanPushError::Source)
+        }
+
+        /// Plan a fresh push and draw its attempt before connecting. Supply a
+        /// validated alias and remote path and the authenticated principals.
+        pub fn prepare_push<'r>(
+            self,
+            source: &'r job_format::WindowsPushSource,
+            alias: &str,
+            principals: crate::push_binding::Principals<'r>,
+            remote: &'r str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<PreparedPush<'j, 'r>, PlanPushError> {
+            let file = self.plan_push(source, alias, remote, expected)?;
+            let attempt = self.new_attempt().map_err(PlanPushError::Index)?;
+            Ok(PreparedPush {
+                job: self,
+                file,
+                attempt,
+                source,
+                principals,
+                remote,
+                expected,
+            })
         }
 
         /// Supply the authenticated binding and attempt from request 1.
