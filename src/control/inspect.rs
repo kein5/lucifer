@@ -36,6 +36,27 @@ pub enum Remote {
     Pull,
 }
 
+pub(crate) struct Request<'a> {
+    remote: Remote,
+    name: &'a str,
+}
+
+impl<'a> Request<'a> {
+    pub(crate) fn new(remote: Remote, name: &'a str) -> io::Result<Self> {
+        let limit = match remote {
+            Remote::Push(_) => MAX_PUSH_NAME,
+            Remote::Pull => MAX_PULL_NAME,
+        };
+        if name.len() > limit || !crate::valid_name(name) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid remote name",
+            ));
+        }
+        Ok(Self { remote, name })
+    }
+}
+
 pub fn request(
     input: &mut impl Read,
     output: &mut impl Write,
@@ -43,16 +64,19 @@ pub fn request(
     remote: Remote,
     name: &str,
 ) -> io::Result<Result<Layout, Refusal>> {
-    let (direction, limit) = match remote {
-        Remote::Push(_) => (PUSH, MAX_PUSH_NAME),
-        Remote::Pull => (PULL, MAX_PULL_NAME),
+    send(input, output, ids, Request::new(remote, name)?)
+}
+
+pub(crate) fn send(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    ids: &PushPrincipals,
+    Request { remote, name }: Request,
+) -> io::Result<Result<Layout, Refusal>> {
+    let direction = match remote {
+        Remote::Push(_) => PUSH,
+        Remote::Pull => PULL,
     };
-    if name.len() > limit || !crate::valid_name(name) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "invalid remote name",
-        ));
-    }
     #[cfg(target_os = "linux")]
     let nonce = crate::linux::nonce()?.to_be_bytes();
     #[cfg(windows)]
