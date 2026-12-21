@@ -18,6 +18,9 @@ pub struct Replay {
 /// journal, the decoded header length and its manifest. The header participates
 /// in the checksums. Rehash recorded chunks before reuse.
 pub fn replay(bytes: &[u8], header_len: usize, manifest: &Manifest<'_>) -> io::Result<Replay> {
+    if header_len == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let layout = manifest.layout();
     let mut checkpoints = journal::ReplayState::new(layout, 0);
     let mut valid_end = header_len;
@@ -85,6 +88,9 @@ mod tests {
         let manifest = Manifest::parse(&canonical, None).unwrap();
         let mut bytes = b"job and stage identity".to_vec();
         let header_len = bytes.len();
+        assert!(
+            matches!(replay(&[], 0, &manifest), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
         assert!(matches!(
             replay(&bytes, header_len + 1, &manifest),
             Err(e) if e.kind() == io::ErrorKind::InvalidData
@@ -93,6 +99,7 @@ mod tests {
         bytes.extend(b"LCS1\0\0\0\0\0\0\0\x02\0");
         bytes.extend(blake3::hash(&bytes).as_bytes());
         let saved = replay(&bytes, header_len, &manifest)?;
+        assert_eq!(saved.publication, Publication::Staging);
         assert_eq!(saved.valid_end, bytes.len());
         assert!(saved.checkpoints.recorded.is_empty());
         bytes[header_len - 1] ^= 1;
