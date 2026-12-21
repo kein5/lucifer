@@ -3052,6 +3052,34 @@ pub(super) mod tests {
             job.started_push(&source, "host", principals, "out/file", None),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
+        drop(job);
+
+        use crate::{control::progress::Transfer, ssh::run_with_attempt};
+        for mode in ["stall", "push-inner-mixed"] {
+            let (job, retry) = open("in/file", principals).unwrap();
+            assert_eq!((job.job(), retry), (id, Retry::Query));
+            let query = job
+                .started_push(&source, "host", principals, "in/file", None)
+                .unwrap();
+            let result = run_with_attempt(
+                mode,
+                Transfer::Push,
+                query.attempt(),
+                |mut input, mut output| {
+                    Ok::<_, io::Error>(query.query_over_stdio(&mut input, &mut output))
+                },
+            );
+            if mode == "stall" {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            } else {
+                let (reply, shutdown) = result.unwrap();
+                shutdown.unwrap();
+                assert!(crate::control::is_unsupported_hello(&reply.unwrap_err()));
+            }
+        }
+
+        let (job, retry) = open("in/file", principals).unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
         use crate::recovery::checkpoint::confirmation::QueryResult::{Receipt, Staging};
         let peer = |reply, send_done| {
             let query = job
