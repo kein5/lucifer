@@ -126,12 +126,17 @@ fn run(
                 }
                 #[cfg(all(windows, test))]
                 if let (Direction::Pull, Mode::Copy(expected)) = (direction, mode) {
-                    let Ok(cwd) = env::current_dir() else {
-                        return diagnostic(9, "cannot read the current directory");
+                    let cwd = if std::path::Path::new(path).is_absolute() {
+                        std::path::PathBuf::new()
+                    } else {
+                        match env::current_dir() {
+                            Ok(cwd) => cwd,
+                            Err(_) => return diagnostic(9, "cannot read the current directory"),
+                        }
                     };
                     let Ok(destination) = WindowsPullDestination::resolve(path, cwd.as_os_str())
                     else {
-                        return usage();
+                        return diagnostic(9, "cannot open pull destination");
                     };
                     return pull(&destination, alias, name, expected);
                 }
@@ -1765,19 +1770,23 @@ fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
     let source = format!("host:{remote}");
     let hash = format!("blake3:{}", "ab".repeat(32));
     let local = r".\destination\file";
-    for (args, digest) in [
-        (&["pull", &source, local][..], None),
-        (&["pull", "--hash", &hash, &source, local], Some([0xab; 32])),
+    let relative = env::current_dir().unwrap().join(r"destination\file");
+    let absolute = std::path::Path::new(r"C:\destination\file");
+    for (args, digest, resolved) in [
+        (&["pull", &source, local][..], None, relative.as_path()),
+        (
+            &["pull", "--hash", &hash, &source, local],
+            Some([0xab; 32]),
+            relative.as_path(),
+        ),
+        (&["pull", &source, r"c:\destination\file"], None, absolute),
     ] {
         let mut output = Vec::new();
         let code = run(
             args.iter().copied().map(Into::into),
             |destination, alias, name, expected| {
                 assert_eq!(expected, digest);
-                assert_eq!(
-                    destination.path(),
-                    env::current_dir().unwrap().join(r"destination\file")
-                );
+                assert_eq!(destination.path(), resolved);
                 assert_eq!(alias, "host");
                 assert_eq!(name, remote);
                 write_pull(&mut output, destination, alias, name, expected)
