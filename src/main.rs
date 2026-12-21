@@ -44,6 +44,18 @@ fn main() -> ExitCode {
         }
     };
     match (command, first, args.next(), args.next()) {
+        #[cfg(windows)]
+        (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
+            use lucifer_xfer::{control, windows_pipe::agent_stdio};
+
+            return match agent_stdio().and_then(|(input, output)| control::serve(input, output)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if control::is_unsupported_hello(&error) => {
+                    diagnostic(8, "unsupported SSH agent protocol")
+                }
+                Err(_) => diagnostic(4, "SSH agent exchange failed"),
+            };
+        }
         #[cfg(target_os = "linux")]
         (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
             return match control::progress::serve_cli() {
