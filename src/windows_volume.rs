@@ -92,7 +92,10 @@ mod native {
             readback,
             reconcile::{Action, Binding, Direction, Record, reconcile},
         },
-        sender::windows::{RootedSource, StdioError},
+        sender::{
+            SourceError,
+            windows::{RootedSource, StdioError},
+        },
         windows_account::{Account, generate_push_principals, random_bytes},
         windows_acl::{require_ancestor_acl, require_private_acl},
     };
@@ -218,21 +221,30 @@ mod native {
     pub fn inspect_local_destination(path: &Path, account: &Account) -> io::Result<()> {
         let (drive, name) =
             crate::windows_path::resolve_local(path)?.ok_or(io::ErrorKind::InvalidInput)?;
+        if !name.contains('/') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let root = VolumeRoot::open(drive)?;
+        require_absent_beneath(root.as_handle(), &name, account)
+    }
+
+    fn require_absent_beneath(
+        anchor: BorrowedHandle<'_>,
+        name: &str,
+        account: &Account,
+    ) -> io::Result<()> {
         let mut parts = name.split('/');
         let leaf = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
-        let directory = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
-        let root = VolumeRoot::open(drive)?;
+        let Some(directory) = parts.next_back() else {
+            return child::require_absent(anchor, leaf);
+        };
         let mut ancestors = Vec::<File>::new();
         for part in parts {
-            let parent = ancestors
-                .last()
-                .map_or(root.as_handle(), AsHandle::as_handle);
+            let parent = ancestors.last().map_or(anchor, AsHandle::as_handle);
             ancestors.push(open_child(parent, part, ChildKind::Directory)?);
         }
-        let anchor = ancestors
-            .last()
-            .map_or(root.as_handle(), AsHandle::as_handle);
-        let parent = open_private_child(anchor, directory, ChildKind::Directory, account)?;
+        let held = ancestors.last().map_or(anchor, AsHandle::as_handle);
+        let parent = open_private_child(held, directory, ChildKind::Directory, account)?;
         child::require_absent(parent.as_handle(), leaf)
     }
 
@@ -594,7 +606,53 @@ mod native {
 
         /// Read the current setup without creating or repairing missing entries.
         pub fn inspect(&self, account: &Account) -> io::Result<AgentConfiguration> {
-            Self::inspect_directory(self.agent_directory(), account)
+            Self::inspect_directory(self.agent_directory(), account).map(|(config, _root)| config)
+        }
+
+        /// Answer a dry run beneath the configured root without creating,
+        /// locking or reserving anything. Refuse other principals and
+        /// directions the policy denies before looking up `name`.
+        /// Check again before transferring.
+        pub fn inspect_remote(
+            &self,
+            account: &Account,
+            ids: &PushPrincipals,
+            remote: Remote,
+            name: &str,
+        ) -> Result<Layout, Refusal> {
+            let (config, root) = Self::inspect_directory(self.agent_directory(), account)
+                .map_err(|_| Refusal::Setup)?;
+            if config.ids.initiator != ids.initiator || config.ids.agent != ids.agent {
+                return Err(Refusal::Principals);
+            }
+            let allowed = match remote {
+                Remote::Pull => matches!(config.access, Access::Read | Access::ReadCreate),
+                Remote::Push(_) => matches!(config.access, Access::Create | Access::ReadCreate),
+            };
+            if !allowed {
+                return Err(Refusal::Denied);
+            }
+            let lookup = |error: io::Error| match error.kind() {
+                io::ErrorKind::AlreadyExists if matches!(remote, Remote::Push(_)) => {
+                    Refusal::Collision
+                }
+                io::ErrorKind::NotFound => Refusal::Missing,
+                _ => Refusal::Io,
+            };
+            match remote {
+                Remote::Pull => {
+                    RootedSource::inspect(root.as_handle(), name).map_err(|error| match error {
+                        SourceError::Io(error) => lookup(error),
+                        SourceError::Unsupported => Refusal::UnsupportedSource,
+                        SourceError::Changed => Refusal::SourceChanged,
+                        SourceError::Plan(_) | SourceError::Send(_) => Refusal::Io,
+                    })
+                }
+                Remote::Push(_) if !crate::windows_path::wire(name) => Err(Refusal::Io),
+                Remote::Push(layout) => require_absent_beneath(root.as_handle(), name, account)
+                    .map(|()| layout)
+                    .map_err(lookup),
+            }
         }
 
         pub fn configure(
@@ -610,15 +668,16 @@ mod native {
         fn inspect_directory(
             dir: BorrowedHandle<'_>,
             account: &Account,
-        ) -> io::Result<AgentConfiguration> {
+        ) -> io::Result<(AgentConfiguration, File)> {
             require_private_acl(dir, account)?;
-            let _root = open_private_child(dir, "root", ChildKind::Directory, account)?;
+            let root = open_private_child(dir, "root", ChildKind::Directory, account)?;
             let principals = open_private_child(dir, "principals", ChildKind::Source, account)?;
             let policy = open_private_child(dir, "access", ChildKind::Source, account)?;
-            Ok(AgentConfiguration {
+            let config = AgentConfiguration {
                 ids: PushPrincipals::read(&principals)?,
                 access: Access::read(&policy)?,
-            })
+            };
+            Ok((config, root))
         }
 
         /// Includes the volume root and the profile.
@@ -1245,7 +1304,7 @@ mod native {
                 )
             })?;
             if let Some(dir) = child::open_agent_directory(profile)? {
-                let config = ProfileChain::inspect_directory(dir.as_handle(), account)?;
+                let (config, _) = ProfileChain::inspect_directory(dir.as_handle(), account)?;
                 if request.is_some_and(|access| access != config.access) {
                     return Err(io::Error::other("access differs, refusing to replace"));
                 }
@@ -1264,7 +1323,7 @@ mod native {
             writeln!(policy, "{}", access.label())?;
             policy.sync_all()?;
             drop(policy);
-            let config = ProfileChain::inspect_directory(dir.as_handle(), account)?;
+            let (config, _) = ProfileChain::inspect_directory(dir.as_handle(), account)?;
             if config.access != access
                 || config.ids.initiator != ids.initiator
                 || config.ids.agent != ids.agent
