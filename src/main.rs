@@ -2011,14 +2011,36 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     assert_eq!(std::fs::read(resumed_file)?, data);
     drop(job);
 
-    let (job, retry) = chain
-        .open_pull(&account, &destination, "lab", "source", hash)
-        .unwrap();
-    assert_eq!(retry, Retry::Transfer);
-    let pull = job
-        .new_pull(&destination, "lab", principals, "source", hash)
-        .unwrap();
+    let open_new_pull = || {
+        let (job, retry) = chain
+            .open_pull(&account, &destination, "lab", "source", hash)
+            .unwrap();
+        assert_eq!(retry, Retry::Transfer);
+        job.new_pull(&destination, "lab", principals, "source", hash)
+            .unwrap()
+    };
+    let pull = open_new_pull();
+    let attempted = pull.attempt();
+    let old_hello = [&6u32.to_be_bytes()[..], b"XFER\x01\x01"].concat();
+    let mut output = Vec::new();
+    let code = write_new_pull(&mut output, Ok(pull), |pull| {
+        let (lock, result) = pull.initiate_over_stdio(&mut old_hello.as_slice(), &mut sink());
+        (lock, result.map(|digest| (digest, Ok(()))))
+    });
+    assert_eq!(code, ExitCode::from(8));
+    assert_eq!(
+        output,
+        format!(
+            "xfer: job {:032x}\nxfer: unsupported SSH agent protocol\n",
+            attempted.job
+        )
+        .as_bytes()
+    );
+    assert!(!file.try_exists()?);
+
+    let pull = open_new_pull();
     let attempt = pull.attempt();
+    assert_eq!(attempt.job, attempted.job);
     let mut replies = chunk_replies(attempt)?;
     confirmation::write(
         &mut replies,

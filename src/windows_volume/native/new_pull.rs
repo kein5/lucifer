@@ -119,6 +119,17 @@ impl<'j> NewPull<'j, '_> {
         self.receive(input, output)
     }
 
+    /// Supply fresh streams. Send request 1, then receive as
+    /// [`Self::receive_over_stdio`] does.
+    pub fn initiate_over_stdio(
+        mut self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> (LockedJob<'j>, Result<Digest, NewPullError>) {
+        let result = self.transfer_over_stdio(input, output);
+        (self.job.index, result)
+    }
+
     /// Supply the streams after request 1. Check manifest 2 against the
     /// expected hash before touching the destination, then lock its parent,
     /// save the plan and start record, receive and commit with completion 3.
