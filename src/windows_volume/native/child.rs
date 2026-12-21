@@ -607,10 +607,15 @@ pub(super) fn inspect_final(
 }
 
 pub(super) fn require_absent(parent: BorrowedHandle<'_>, name: &str) -> io::Result<()> {
-    match try_open(parent, name, Operation::ProbeDestination)? {
-        None => Ok(()),
-        Some(_) => Err(io::ErrorKind::AlreadyExists.into()),
+    if absent(parent, name)? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::AlreadyExists.into())
     }
+}
+
+pub(super) fn absent(parent: BorrowedHandle<'_>, name: &str) -> io::Result<bool> {
+    Ok(try_open(parent, name, Operation::ProbeDestination)?.is_none())
 }
 
 fn try_open(
@@ -1349,6 +1354,47 @@ pub(super) mod tests {
         assert_eq!(fs::read(scratch.0.join("saved")).unwrap(), b"original");
     }
 
+    #[test]
+    fn fresh_receiver_initializes_only_missing_metadata_and_keeps_one_lock() -> io::Result<()> {
+        use crate::windows_volume::LockedReceiverParent;
+
+        let account = Account::current()?;
+        let scratch = Scratch::new("fresh-receiver");
+        let anchor = scratch.open();
+        let destination = scratch.0.join("destination");
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            &account,
+        )?);
+        fs::rename(scratch.0.join(".lucifer"), &destination)?;
+        let metadata = destination.join(".lucifer");
+        let lock = metadata.join("lock");
+        let query = || LockedReceiverParent::open(anchor.as_handle(), "destination", &account);
+        let fresh =
+            || LockedReceiverParent::open_or_create(anchor.as_handle(), "destination", &account);
+
+        assert!(matches!(query(), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(!metadata.try_exists()?);
+        let held = fresh()?;
+        assert_eq!(fs::metadata(&lock)?.len(), 0);
+        assert!(matches!(fresh(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert!(matches!(query(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(held);
+        drop(query()?);
+
+        fs::remove_file(&lock)?;
+        assert!(matches!(query(), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(!lock.try_exists()?);
+        drop(fresh()?);
+        let id = super::ntfs_identity(&File::open(&lock)?)?;
+        drop(fresh()?);
+        assert_eq!(super::ntfs_identity(&File::open(&lock)?)?, id);
+        fs::write(&lock, b"keep")?;
+        assert!(matches!(fresh(), Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(fs::read(lock)?, b"keep");
+        Ok(())
+    }
+
     fn receiver_fixture(
         label: &str,
         variable: &str,
@@ -1357,28 +1403,30 @@ pub(super) mod tests {
         let child = std::env::var(variable)
             .ok()
             .map(|pid| pid.parse::<u32>().unwrap());
-        let scratch = child.is_none().then(|| Scratch::new(label));
-        let anchor = if let Some(pid) = child {
+        if let Some(pid) = child {
             let root = Scratch::path(label, pid);
-            open_with(&root, DIRECTORY_ACCESS)?
-        } else {
-            let scratch = scratch.as_ref().unwrap();
-            let anchor = scratch.open();
-            drop(super::create_metadata_directory(
-                anchor.as_handle(),
-                account,
-            )?);
-            fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
-            let parent = super::open_private_child(
-                anchor.as_handle(),
-                "destination",
-                ChildKind::Directory,
-                account,
-            )?;
-            let metadata = super::create_metadata_directory(parent.as_handle(), account)?;
-            create_private_file(metadata.as_handle(), "lock", account)?;
-            anchor
-        };
+            return Ok((None, open_with(&root, DIRECTORY_ACCESS)?));
+        }
+        let (scratch, anchor) = new_receiver_fixture(label, account)?;
+        Ok((Some(scratch), anchor))
+    }
+
+    fn new_receiver_fixture(label: &str, account: &Account) -> io::Result<(Scratch, File)> {
+        let scratch = Scratch::new(label);
+        let anchor = scratch.open();
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            account,
+        )?);
+        fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
+        let parent = super::open_private_child(
+            anchor.as_handle(),
+            "destination",
+            ChildKind::Directory,
+            account,
+        )?;
+        let metadata = super::create_metadata_directory(parent.as_handle(), account)?;
+        create_private_file(metadata.as_handle(), "lock", account)?;
         Ok((scratch, anchor))
     }
 
@@ -2919,10 +2967,12 @@ pub(super) mod tests {
     fn open_push_routes_retries_without_the_source_and_checks_started_plans() {
         use super::super::{OpenPushError, ProfilePath};
         use crate::{
+            chunk,
             job_format::{JobState, Retry, WindowsPushSource},
             layout::Layout,
             manifest::{self, Manifest},
             push_binding::Principals,
+            recovery::checkpoint::{batch::Request, confirmation},
             recovery::reconcile::{Binding, Direction},
         };
 
@@ -2949,7 +2999,9 @@ pub(super) mod tests {
         let id = job.job();
         assert_eq!(retry, Retry::Transfer);
         assert!(matches!(job.state(), JobState::Requested));
-        let encoded = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+        let digest = *blake3::hash(b"old").as_bytes();
+        let layout = Layout::new(3).unwrap();
+        let encoded = manifest::encode(layout, &digest, &[digest]).unwrap();
         let source_id = source.source_id();
         let binding = Binding {
             job: id,
@@ -3001,41 +3053,97 @@ pub(super) mod tests {
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
         use crate::recovery::checkpoint::confirmation::QueryResult::{Receipt, Staging};
-        let resume = |reply| {
+        let peer = |reply, send_done| {
             let query = job
                 .started_push(&source, "host", principals, "in/file", None)
                 .unwrap();
             let attempt = query.attempt();
             assert_eq!(attempt.job, id);
             let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
-            let mut frame = |number: u64, payload: Vec<u8>| {
+            let frame = |replies: &mut Vec<u8>, number: u64, payload: Vec<u8>| {
                 replies.extend((40 + payload.len() as u32).to_be_bytes());
                 replies.extend(id.to_be_bytes());
                 replies.extend(attempt.nonce.to_be_bytes());
                 replies.extend(number.to_be_bytes());
                 replies.extend(payload);
             };
-            frame(1, vec![0]);
-            frame(1, [b"PRNT".as_slice(), &[7; 16]].concat());
+            frame(&mut replies, 1, vec![0]);
+            frame(&mut replies, 1, [b"PRNT".as_slice(), &[7; 16]].concat());
+            let request = Request {
+                attempt,
+                number: 1,
+                index: 0,
+            };
             match reply {
                 Some(Staging) => {
                     for number in [3, 4] {
-                        frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+                        frame(
+                            &mut replies,
+                            number,
+                            [b"STAG".as_slice(), &binding.manifest_id].concat(),
+                        );
+                    }
+                    chunk::request(&mut replies, request).unwrap();
+                    chunk::finish(&mut replies, attempt, 1).unwrap();
+                    if send_done {
+                        frame(&mut replies, 5, [b"DONE".as_slice(), &digest].concat());
                     }
                 }
-                Some(Receipt) => frame(3, [b"DONE".as_slice(), &[7; 32]].concat()),
+                Some(Receipt) => frame(&mut replies, 3, [b"DONE".as_slice(), &digest].concat()),
                 None => {}
             }
 
+            (query, replies, request)
+        };
+        let resume = |reply| {
+            let staged = reply == Some(Staging);
+            let (query, replies, request) = peer(reply, true);
+            let attempt = query.attempt();
             let mut sent = Vec::new();
-            let result = query.resume_over_stdio(&mut replies.as_slice(), &mut sent);
+            let mut input = replies.as_slice();
+            let result = query.resume_over_stdio(&mut input, &mut sent);
             assert_eq!(&sent[54..62], b"\x03in/file");
+            if staged && result.is_ok() {
+                assert!(input.is_empty());
+                let source_frame = &sent[62..];
+                let source_len = u32::from_be_bytes(source_frame[..4].try_into().unwrap()) as usize;
+                let mut frames = &source_frame[4 + source_len..];
+                assert_eq!(
+                    manifest::wire::read(&mut frames, attempt, 2, None).unwrap(),
+                    encoded
+                );
+                confirmation::read_start(&mut frames, attempt, 4, binding.manifest_id).unwrap();
+                assert_eq!(
+                    chunk::read_reply(&mut frames, request, layout).unwrap(),
+                    b"old"
+                );
+                confirmation::read(&mut frames, attempt, 5, binding.manifest_id).unwrap();
+                assert!(frames.is_empty());
+            }
             result
         };
         assert!(matches!(
             resume(None),
             Err(crate::sender::windows::StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
+        use crate::ssh::PushFailure;
+        let (query, replies, _) = peer(None, false);
+        assert!(matches!(
+            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink()),
+            Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        let (query, mut replies, _) = peer(None, false);
+        let attempt = query.attempt();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        confirmation::write_staging(&mut replies, attempt, 3, &manifest).unwrap();
+        let mut sent = Vec::new();
+        assert!(matches!(
+            query.resume_for_ssh(&mut replies.as_slice(), &mut sent),
+            Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        let mut start = Vec::new();
+        confirmation::write_start(&mut start, attempt, 4, binding.manifest_id).unwrap();
+        assert!(sent.ends_with(&start));
         resume(Some(Receipt)).unwrap();
         fs::write(path.join("missing"), b"new").unwrap();
         assert!(matches!(
@@ -3044,6 +3152,14 @@ pub(super) mod tests {
                 crate::sender::SourceError::Changed
             ))
         ));
+        fs::write(path.join("missing"), b"old").unwrap();
+        let (query, replies, _) = peer(Some(Staging), false);
+        assert!(matches!(
+            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink()),
+            Err(PushFailure::Transfer(crate::sender::StdioError::OutcomeUnknown(e)))
+                if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        resume(Some(Staging)).unwrap();
         drop(job);
 
         let changed = Principals {
@@ -3060,6 +3176,431 @@ pub(super) mod tests {
         assert_eq!(retry, Retry::Transfer);
         assert_ne!(other.job(), id);
         assert!(matches!(other.state(), JobState::Requested));
+    }
+
+    #[test]
+    fn open_pull_locks_equivalent_destinations_and_routes_started_jobs_to_query() {
+        use super::super::{
+            OpenPullError, ProfilePath, PullDestinationChain, RecoverPullError, RecoveredPull,
+            ResumePullError, StartedPull,
+        };
+        use crate::{
+            chunk,
+            job_format::{JobState, Retry, WindowsPullDestination},
+            layout::Layout,
+            manifest::{self, Digest, Manifest, wire},
+            push_binding::Principals,
+            recovery::{
+                checkpoint::{
+                    SourceConfirmation, batch::Request, confirmation, publication::Error,
+                },
+                readback,
+                reconcile::{Action, Binding, Direction},
+            },
+        };
+
+        let account = Account::current().unwrap();
+        let (scratch, _) = new_receiver_fixture("job-pull", &account).unwrap();
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let relative =
+            WindowsPullDestination::resolve(r".\destination\file".as_ref(), path.as_os_str())
+                .unwrap();
+        let absolute = WindowsPullDestination::resolve(
+            path.join("destination/file").as_os_str(),
+            r"Z:\".as_ref(),
+        )
+        .unwrap();
+        assert_eq!(relative.path(), absolute.path());
+        let digest = *blake3::hash(b"abc").as_bytes();
+        let hash = Some(digest);
+        let open = |destination: &WindowsPullDestination, expected: Option<Digest>| {
+            chain.open_pull(&account, destination, "host", "out/file", expected)
+        };
+
+        let (job, retry) = open(&relative, hash).unwrap();
+        let id = job.job();
+        assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(job.state(), JobState::Requested));
+        assert!(
+            matches!(open(&absolute, hash), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let encoded = manifest::encode(Layout::new(3).unwrap(), &digest, &[digest]).unwrap();
+        let destination = PullDestinationChain::open(&absolute).unwrap();
+        let held = destination.lock(&account).unwrap();
+        let parent = *held.parent_id();
+        let binding = Binding {
+            job: id,
+            initiator: b"alice",
+            agent: b"server",
+            direction: Direction::Pull,
+            source: b"out/file",
+            parent: &parent,
+            final_name: "file",
+            manifest_id: Manifest::parse(&encoded, None).unwrap().id(),
+            expected: hash,
+            no_replace: true,
+        };
+        drop(job.save_plan(&binding, &encoded).unwrap());
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        assert!(matches!(
+            open(&absolute, None),
+            Err(OpenPullError::HashConflict { started: false })
+        ));
+        let (planned, retry) = open(&relative, hash).unwrap();
+        assert_eq!((planned.job(), retry), (id, Retry::Transfer));
+        assert!(matches!(
+            planned.query_started_pull(&relative, "host", principals, "out/file", hash),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        let started = planned.record_start().unwrap();
+        drop(held);
+        assert_eq!(
+            started
+                .classify_started_pull(&relative, "host", principals, "out/file", hash)
+                .unwrap(),
+            StartedPull::NoJournal
+        );
+        assert!(matches!(
+            started.resume_started_pull(&relative, "host", principals, "out/file", hash),
+            Err(ResumePullError::NotStaging(StartedPull::NoJournal))
+        ));
+        assert!(matches!(
+            started.recover_started_pull(&relative, "host", principals, "out/file", hash),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::NoJournal
+            )))
+        ));
+        let final_path = path.join("destination/file");
+        fs::write(&final_path, b"abc").unwrap();
+        assert_eq!(
+            started
+                .classify_started_pull(&absolute, "host", principals, "out/file", hash)
+                .unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        assert!(matches!(
+            started.recover_started_pull(&absolute, "host", principals, "out/file", hash),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Unknown)
+            )))
+        ));
+        fs::remove_file(&final_path).unwrap();
+        let held = destination.lock(&account).unwrap();
+        drop(held.create_receiver(&binding, &encoded, 42).unwrap());
+        drop(started);
+        drop(held);
+
+        let (job, retry) = open(&absolute, hash).unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+        assert!(matches!(job.state(), JobState::Started(_)));
+        assert!(
+            matches!(open(&relative, hash), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let changed = Principals {
+            agent: b"other",
+            ..principals
+        };
+        assert!(matches!(
+            job.query_started_pull(&absolute, "host", changed, "out/file", hash),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(matches!(
+            job.query_started_pull(&absolute, "other", principals, "out/file", hash),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(
+            job.query_started_pull(&relative, "host", principals, "out/file", hash)
+                .unwrap(),
+            Action::Unknown
+        );
+        let classify = |who| job.classify_started_pull(&relative, "host", who, "out/file", hash);
+        assert_eq!(classify(principals).unwrap(), StartedPull::Staging);
+        assert!(matches!(
+            classify(changed),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        let held = destination.lock(&account).unwrap();
+        let bytes = held.read_journal(id).unwrap();
+        let name = super::stage_record::decode(&bytes).unwrap().name;
+        let stage = path.join("destination").join(name);
+        let saved = path.join("destination/saved");
+        let other = path.join("destination/other");
+        drop(create_private_file(held.parent(), "other", &account).unwrap());
+        drop(held);
+        fs::rename(&stage, &saved).unwrap();
+        fs::rename(&other, &stage).unwrap();
+        assert_eq!(
+            classify(principals).unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        fs::remove_file(&stage).unwrap();
+        fs::rename(&saved, &stage).unwrap();
+        let moved = path.join("moved");
+        fs::rename(path.join("destination"), &moved).unwrap();
+        assert!(matches!(
+            classify(principals),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        fs::rename(&moved, path.join("destination")).unwrap();
+        assert_eq!(classify(principals).unwrap(), StartedPull::Staging);
+        let resume = job
+            .resume_started_pull(&relative, "host", principals, "out/file", hash)
+            .unwrap();
+        fs::write(&final_path, b"abc").unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            resume.receive_over_stdio(&mut &[][..], &mut output),
+            Err(ResumePullError::NotStaging(StartedPull::Publication(
+                Action::Unknown
+            )))
+        ));
+        assert!(output.is_empty());
+        assert_eq!(fs::read(&final_path).unwrap(), b"abc");
+        assert_eq!(
+            classify(principals).unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        fs::remove_file(&final_path).unwrap();
+        assert_eq!(classify(principals).unwrap(), StartedPull::Staging);
+        drop(job);
+        for expected in [Some([8; 32]), None] {
+            assert!(matches!(
+                open(&relative, expected),
+                Err(OpenPullError::HashConflict { started: true })
+            ));
+        }
+        let (job, retry) = open(&relative, hash).unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+        let journal = path
+            .join("destination/.lucifer")
+            .join(format!("job-{id:032x}"));
+        let staged = fs::read(&journal).unwrap();
+        let handshake = |nonce: u128| {
+            let hello = b"\0\0\0\x06XFER\x01\x03";
+            let mut identity = id.to_be_bytes().to_vec();
+            identity.extend(nonce.to_be_bytes());
+            identity.extend(1u64.to_be_bytes());
+            let request = [
+                hello.as_slice(),
+                &49u32.to_be_bytes(),
+                &identity,
+                b"\x02out/file",
+            ]
+            .concat();
+            let reply = [hello.as_slice(), &41u32.to_be_bytes(), &identity, &[0]].concat();
+            (request, reply)
+        };
+        let resume = job
+            .resume_started_pull(&relative, "host", principals, "out/file", hash)
+            .unwrap();
+        let nonce = resume.attempt().nonce;
+        let (request, _) = handshake(nonce);
+        let (_, stale) = handshake(nonce ^ 1);
+        let mut output = Vec::new();
+        assert!(matches!(
+            resume.transfer_over_stdio(&mut stale.as_slice(), &mut output),
+            Err(ResumePullError::Handshake(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(output, request);
+        assert_eq!(fs::read(&journal).unwrap(), staged);
+
+        let resume = job
+            .resume_started_pull(&relative, "host", principals, "out/file", hash)
+            .unwrap();
+        let attempt = resume.attempt();
+        assert_eq!(attempt.job, id);
+        let other = *blake3::hash(b"abd").as_bytes();
+        let replaced = manifest::encode(Layout::new(3).unwrap(), &other, &[other]).unwrap();
+        let replaced = Manifest::parse(&replaced, None).unwrap();
+        let mut replies = Vec::new();
+        wire::write(&mut replies, attempt, 2, &replaced).unwrap();
+        output.clear();
+        assert!(matches!(
+            resume.receive_over_stdio(&mut replies.as_slice(), &mut output),
+            Err(ResumePullError::SourceChanged)
+        ));
+        assert!(output.is_empty());
+        assert_eq!(fs::read(&journal).unwrap(), staged);
+
+        let recover = || job.recover_started_pull(&absolute, "host", principals, "out/file", hash);
+        let RecoveredPull::Resume(resume) = recover().unwrap() else {
+            panic!("staging job should resume");
+        };
+        assert_eq!(resume.saved_job_and_digest().unwrap(), (id, digest));
+        let attempt = resume.attempt();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut sent = Vec::new();
+        chunk::request(
+            &mut sent,
+            Request {
+                attempt,
+                number: 1,
+                index: 0,
+            },
+        )
+        .unwrap();
+        let (request, mut replies) = handshake(attempt.nonce);
+        wire::write(&mut replies, attempt, 2, &manifest).unwrap();
+        replies.extend([&sent[4..], &3u32.to_be_bytes(), b"abc"].concat());
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        confirmation::write(&mut replies, 3, confirmed).unwrap();
+        chunk::finish(&mut sent, attempt, 1).unwrap();
+        let mut input = replies.as_slice();
+        output.clear();
+        resume.transfer_over_stdio(&mut input, &mut output).unwrap();
+        assert!(input.is_empty());
+        let body = output.strip_prefix(request.as_slice()).unwrap();
+        let mut done = body.strip_prefix(sent.as_slice()).unwrap();
+        confirmation::read_completion(&mut done, attempt, 3, digest).unwrap();
+        assert!(done.is_empty());
+        assert_eq!(fs::read(&final_path).unwrap(), b"abc");
+        assert_eq!(
+            job.query_started_pull(&absolute, "host", principals, "out/file", hash)
+                .unwrap(),
+            Action::Completed
+        );
+        let receipt = fs::read(&journal).unwrap();
+        let intent = receipt.len() - (4 + 32);
+        assert_eq!(&receipt[intent..intent + 4], b"LCR1");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(intent as u64)
+            .unwrap();
+        assert_eq!(
+            job.query_started_pull(&absolute, "host", principals, "out/file", hash)
+                .unwrap(),
+            Action::FinishSync
+        );
+        fs::rename(&final_path, &stage).unwrap();
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::ReverifyStage)
+            )))
+        ));
+        let held = destination.lock(&account).unwrap();
+        drop(create_private_file(held.parent(), "file", &account).unwrap());
+        drop(held);
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Conflict)
+            )))
+        ));
+        fs::remove_file(&final_path).unwrap();
+        fs::rename(&stage, &final_path).unwrap();
+        let finish = |who| job.finish_started_pull(&relative, "host", who, "out/file", hash);
+        let held = destination.lock(&account).unwrap();
+        assert!(
+            matches!(finish(principals), Err(Error::Unknown(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(held);
+        assert!(
+            matches!(finish(changed), Err(Error::Unknown(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(matches!(
+            job.finish_started_pull(&relative, "other", principals, "out/file", hash),
+            Err(Error::Unknown(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(fs::read(&journal).unwrap(), &receipt[..intent]);
+        for _ in 0..2 {
+            let RecoveredPull::Completed { job, digest: saved } = recover().unwrap() else {
+                panic!("published job should complete");
+            };
+            assert_eq!((job, saved), (id, digest));
+            assert_eq!(fs::read(&journal).unwrap(), receipt);
+            assert_eq!(finish(principals).unwrap(), Action::Completed);
+            assert_eq!(fs::read(&journal).unwrap(), receipt);
+        }
+        let classify =
+            || job.classify_started_pull(&absolute, "host", principals, "out/file", hash);
+        assert_eq!(
+            classify().unwrap(),
+            StartedPull::Publication(Action::Completed)
+        );
+        let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
+        assert_eq!(
+            classify().unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Unknown)
+            )))
+        ));
+        assert_eq!(fs::read(&journal).unwrap(), receipt);
+    }
+
+    #[test]
+    fn pull_destination_chain_locks_the_nested_parent_until_drop() -> io::Result<()> {
+        use crate::{
+            job_format::WindowsPullDestination,
+            windows_volume::{LockedReceiverParent, PullDestinationChain},
+        };
+
+        fn blocked<T>(result: io::Result<T>) -> bool {
+            matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        }
+
+        let account = Account::current()?;
+        let (scratch, anchor) = new_receiver_fixture("pull-chain", &account)?;
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let resolve =
+            |local: &Path| WindowsPullDestination::resolve(local.as_os_str(), r"Z:\".as_ref());
+        let root_level = resolve(&path.ancestors().last().unwrap().join("result"))?;
+        assert!(matches!(
+            PullDestinationChain::open(&root_level),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let chain =
+            PullDestinationChain::open(&resolve(&path.join("destination").join("result"))?)?;
+        assert_eq!(chain.leaf(), "result");
+        let metadata = path.join("destination").join(".lucifer");
+        fs::remove_file(metadata.join("lock"))?;
+        fs::remove_dir(&metadata)?;
+        assert!(matches!(chain.lock(&account), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(!metadata.try_exists()?);
+        let held = chain.lock_for_new_pull(&account)?;
+        let parent = *held.parent_id();
+        assert!(blocked(chain.lock(&account)));
+        assert!(blocked(LockedReceiverParent::open(
+            anchor.as_handle(),
+            "destination",
+            &account
+        )));
+        drop(held);
+
+        let direct = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        assert_eq!(direct.parent_id(), &parent);
+        assert!(blocked(chain.lock(&account)));
+        drop(direct);
+        assert_eq!(chain.lock(&account)?.parent_id(), &parent);
+        assert!(!path.join("destination").join("result").try_exists()?);
+        Ok(())
     }
 
     #[test]
@@ -3199,6 +3740,365 @@ pub(super) mod tests {
             saved.manifest.id(),
             Manifest::parse(&bytes, None).unwrap().id()
         );
+    }
+
+    #[test]
+    fn new_pull_retries_failed_greetings_and_publishes_over_pipes() -> io::Result<()> {
+        use super::super::{NewPullError, ProfilePath, RecoveredPull};
+        use crate::{
+            account_format::PushPrincipals,
+            control::progress::Transfer,
+            job_format::{JobState, Retry, WindowsPullDestination},
+            push_binding::Principals,
+            recovery::reconcile::Action,
+            ssh::run_with_attempt,
+        };
+
+        let account = Account::current()?;
+        let (scratch, _) = new_receiver_fixture("new-pull-pipes", &account)?;
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let metadata = path.join("destination/.lucifer");
+        fs::remove_file(metadata.join("lock"))?;
+        fs::remove_dir(&metadata)?;
+        let profile = || ProfilePath::open_path(path).unwrap();
+        let pair = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        profile().import(&account, "host", &pair, || Ok(()))?;
+        let chain = profile().open_index(&account).unwrap();
+        let destination =
+            WindowsPullDestination::resolve(r"destination\file".as_ref(), path.as_os_str())
+                .unwrap();
+        let file = path.join("destination/file");
+        let ids = chain.push_principals(&account, "host")?.unwrap();
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let data = b"\0\r\n\x1a\xff";
+        let digest = *blake3::hash(data).as_bytes();
+        let hash = Some(digest);
+        let open = || {
+            chain
+                .open_pull(&account, &destination, "host", "data", hash)
+                .unwrap()
+        };
+        let id = open().0.job();
+        let transfer = |mode: &str| {
+            let (job, retry) = open();
+            assert_eq!((job.job(), retry), (id, Retry::Transfer));
+            assert!(matches!(job.state(), JobState::Requested));
+            let mut pull = job
+                .new_pull(&destination, "host", principals, "data", hash)
+                .unwrap();
+            run_with_attempt(
+                mode,
+                Transfer::Pull,
+                pull.attempt(),
+                |mut input, mut output| pull.transfer_over_stdio(&mut input, &mut output),
+            )
+        };
+        for (mode, kind) in [
+            ("pull-mixed", io::ErrorKind::Unsupported),
+            ("pull-stall", io::ErrorKind::TimedOut),
+            ("pull-inner-mixed", io::ErrorKind::Unsupported),
+        ] {
+            let error = transfer(mode).unwrap_err();
+            assert!(
+                matches!(error, NewPullError::Handshake(ref e) if e.kind() == kind),
+                "{mode}: {error:?}"
+            );
+            assert!(!metadata.try_exists()?);
+            assert!(!file.try_exists()?);
+        }
+
+        let (received, shutdown) = transfer("pull-agent").unwrap();
+        shutdown?;
+        assert_eq!(received, digest);
+        assert_eq!(fs::read(file)?, data);
+        drop(chain);
+        let chain = profile().open_index(&account).unwrap();
+        let ids = chain.push_principals(&account, "host")?.unwrap();
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let (job, retry) = chain
+            .open_pull(&account, &destination, "host", "data", hash)
+            .unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+        assert_eq!(
+            job.query_started_pull(&destination, "host", principals, "data", hash)
+                .unwrap(),
+            Action::Completed
+        );
+        assert!(matches!(
+            job.recover_started_pull(&destination, "host", principals, "data", hash),
+            Ok(RecoveredPull::Completed { job, digest: saved }) if job == id && saved == digest
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn new_pull_reads_manifest_2_before_the_destination_and_reopens_for_query() {
+        use super::super::{NewPullError, OpenPullError, ProfilePath};
+        use crate::{
+            chunk,
+            job_format::{JobState, Retry, WindowsPullDestination},
+            layout::Layout,
+            manifest::{self, Manifest, wire},
+            push_binding::Principals,
+            recovery::{
+                checkpoint::{
+                    SourceConfirmation,
+                    batch::{Attempt, Request},
+                    confirmation,
+                },
+                reconcile::Action,
+            },
+        };
+
+        let account = Account::current().unwrap();
+        let (scratch, _) = new_receiver_fixture("new-pull", &account).unwrap();
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let metadata = path.join("destination/.lucifer");
+        fs::remove_file(metadata.join("lock")).unwrap();
+        fs::remove_dir(&metadata).unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let destination =
+            WindowsPullDestination::resolve(r"destination\file".as_ref(), path.as_os_str())
+                .unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let digest = *blake3::hash(b"abc").as_bytes();
+        let hash = Some(digest);
+        let invalid = || chain.open_pull(&account, &destination, "bad alias", "out/file", hash);
+        let pull = invalid()
+            .unwrap()
+            .0
+            .new_pull(&destination, "bad alias", principals, "out/file", hash)
+            .unwrap();
+        let (lock, result) = pull.transfer_over_ssh();
+        assert!(matches!(
+            result,
+            Err(NewPullError::Handshake(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(
+            matches!(invalid(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(lock);
+        assert_eq!(invalid().unwrap().1, Retry::Transfer);
+        assert!(!metadata.try_exists().unwrap());
+
+        let open = || chain.open_pull(&account, &destination, "host", "out/file", hash);
+
+        let (job, retry) = open().unwrap();
+        assert_eq!(retry, Retry::Transfer);
+        let id = job.job();
+        assert!(matches!(
+            job.new_pull(&destination, "host", principals, "in/file", hash),
+            Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        let pull = open()
+            .unwrap()
+            .0
+            .new_pull(&destination, "host", principals, "out/file", hash)
+            .unwrap();
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let attempt = pull.attempt();
+        assert_eq!(attempt.job, id);
+        let other = *blake3::hash(b"abd").as_bytes();
+        let replaced = manifest::encode(Layout::new(3).unwrap(), &other, &[other]).unwrap();
+        let mut replies = Vec::new();
+        wire::write(
+            &mut replies,
+            attempt,
+            2,
+            &Manifest::parse(&replaced, None).unwrap(),
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut output);
+        assert!(matches!(
+            result,
+            Err(NewPullError::Manifest(wire::ReadError::Manifest(
+                manifest::Error::ExpectationMismatch
+            )))
+        ));
+        assert!(output.is_empty());
+        assert!(!metadata.try_exists().unwrap());
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(lock);
+
+        let (job, retry) = open().unwrap();
+        assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(job.state(), JobState::Requested));
+        let mut pull = job
+            .new_pull(&destination, "host", principals, "out/file", hash)
+            .unwrap();
+        let mut stale = pull.attempt();
+        stale.nonce ^= 1;
+        let hello = b"\0\0\0\x06XFER\x01\x03";
+        let identity = |attempt: Attempt| {
+            let mut identity = attempt.job.to_be_bytes().to_vec();
+            identity.extend(attempt.nonce.to_be_bytes());
+            identity.extend(1u64.to_be_bytes());
+            identity
+        };
+        let request = |attempt: Attempt| {
+            let body = [&identity(attempt)[..], b"\x02out/file"].concat();
+            [&hello[..], &49u32.to_be_bytes(), &body].concat()
+        };
+        let accepted = |attempt: Attempt| {
+            [&hello[..], &41u32.to_be_bytes(), &identity(attempt), b"\0"].concat()
+        };
+        assert!(matches!(
+            pull.transfer_over_stdio(&mut accepted(stale).as_slice(), &mut output),
+            Err(NewPullError::Handshake(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(output, request(pull.attempt()));
+        assert!(!metadata.try_exists().unwrap());
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(pull);
+        output.clear();
+
+        let (job, retry) = open().unwrap();
+        assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(job.state(), JobState::Requested));
+        let mut pull = job
+            .new_pull(&destination, "host", principals, "out/file", hash)
+            .unwrap();
+        let attempt = pull.attempt();
+        let encoded = manifest::encode(Layout::new(3).unwrap(), &digest, &[digest]).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let exchange = |attempt, mut replies: Vec<u8>| {
+            let mut sent = Vec::new();
+            chunk::request(
+                &mut sent,
+                Request {
+                    attempt,
+                    number: 1,
+                    index: 0,
+                },
+            )
+            .unwrap();
+            wire::write(&mut replies, attempt, 2, &manifest).unwrap();
+            replies.extend([&sent[4..], &3u32.to_be_bytes(), b"abc"].concat());
+            let confirmed = SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            };
+            confirmation::write(&mut replies, 3, confirmed).unwrap();
+            chunk::finish(&mut sent, attempt, 1).unwrap();
+            (sent, replies)
+        };
+        let (sent, replies) = exchange(attempt, accepted(attempt));
+        let mut input = replies.as_slice();
+        let result = pull.transfer_over_stdio(&mut input, &mut output);
+        assert_eq!(result.unwrap(), digest);
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(pull);
+        assert!(input.is_empty());
+        let mut done = output
+            .strip_prefix(request(attempt).as_slice())
+            .unwrap()
+            .strip_prefix(sent.as_slice())
+            .unwrap();
+        confirmation::read_completion(&mut done, attempt, 3, digest).unwrap();
+        assert!(done.is_empty());
+        assert_eq!(fs::read(path.join("destination/file")).unwrap(), b"abc");
+
+        let (job, retry) = open().unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+        assert_eq!(
+            job.query_started_pull(&destination, "host", principals, "out/file", hash)
+                .unwrap(),
+            Action::Completed
+        );
+        assert!(matches!(
+            job.new_pull(&destination, "host", principals, "out/file", hash),
+            Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+
+        let collision = || {
+            chain
+                .open_pull(&account, &destination, "host", "other", None)
+                .unwrap()
+        };
+        let pull = collision()
+            .0
+            .new_pull(&destination, "host", principals, "other", None)
+            .unwrap();
+        let mut replies = Vec::new();
+        wire::write(&mut replies, pull.attempt(), 2, &manifest).unwrap();
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut Vec::new());
+        assert!(
+            matches!(result, Err(NewPullError::Create(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        drop(lock);
+        let (job, retry) = collision();
+        assert_eq!(retry, Retry::Query);
+        assert!(matches!(
+            job.new_pull(&destination, "host", principals, "other", None),
+            Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(path.join("destination/file")).unwrap(), b"abc");
+
+        let lost = WindowsPullDestination::resolve(r"destination\lost".as_ref(), path.as_os_str())
+            .unwrap();
+        let open_lost = || {
+            chain
+                .open_pull(&account, &lost, "host", "out/file", None)
+                .unwrap()
+        };
+        let pull = open_lost()
+            .0
+            .new_pull(&lost, "host", principals, "out/file", None)
+            .unwrap();
+        let attempt = pull.attempt();
+        let (sent, replies) = exchange(attempt, Vec::new());
+        let mut written = vec![0; sent.len()];
+        let mut input = replies.as_slice();
+        let (lock, result) = pull.receive_over_stdio(&mut input, &mut written.as_mut_slice());
+        assert!(matches!(
+            result,
+            Err(NewPullError::Published { digest: found, source })
+                if found == digest && source.kind() == io::ErrorKind::WriteZero
+        ));
+        assert!(input.is_empty());
+        assert_eq!(written, sent);
+        drop(lock);
+        let (job, retry) = open_lost();
+        assert_eq!(retry, Retry::Query);
+        assert_eq!(
+            job.query_started_pull(&lost, "host", principals, "out/file", None)
+                .unwrap(),
+            Action::Completed
+        );
+        assert!(matches!(
+            job.recover_started_pull(&lost, "host", principals, "out/file", None),
+            Ok(super::super::RecoveredPull::Completed { job, digest: saved })
+                if job == attempt.job && saved == digest
+        ));
+        assert_eq!(fs::read(path.join("destination/lost")).unwrap(), b"abc");
     }
 
     fn set_acl(path: &Path, extra: &str) {
@@ -3388,6 +4288,105 @@ pub(super) mod tests {
         assert_eq!(fs::read(staging.join("access"))?, b"read\n");
         assert_eq!(fs::read(agent.join("principals"))?, pair);
         assert_eq!(fs::read(agent.join("access"))?, b"read-create\n");
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_pull_stays_complete_after_agent_exit_failure() -> io::Result<()> {
+        resume_over_pipes("pull-agent")?;
+        resume_over_pipes("pull-agent-fail")
+    }
+
+    fn resume_over_pipes(mode: &str) -> io::Result<()> {
+        use super::super::{NewPullError, ProfilePath};
+        use crate::{
+            job_format::{Retry, WindowsPullDestination},
+            layout::Layout,
+            manifest::{self, Manifest, wire},
+            push_binding::Principals,
+            recovery::{checkpoint::batch::ReceiveError, reconcile::Action},
+            ssh::{PULL_DATA, run_pull_agent},
+        };
+
+        let account = Account::current()?;
+        let (scratch, anchor) = new_receiver_fixture(mode, &account)?;
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            &account,
+        )?);
+        fs::rename(path.join(".lucifer"), path.join(".xfer"))?;
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let destination =
+            WindowsPullDestination::resolve(r"destination\file".as_ref(), path.as_os_str())
+                .unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let digest = *blake3::hash(PULL_DATA).as_bytes();
+        let hash = Some(digest);
+        let open = || {
+            chain
+                .open_pull(&account, &destination, "host", "data", hash)
+                .unwrap()
+        };
+        let (job, retry) = open();
+        assert_eq!(retry, Retry::Transfer);
+        let pull = job
+            .new_pull(&destination, "host", principals, "data", hash)
+            .unwrap();
+        let first = pull.attempt();
+        let encoded = manifest::encode(
+            Layout::new(PULL_DATA.len() as u64).unwrap(),
+            &digest,
+            &[digest],
+        )
+        .unwrap();
+        let mut replies = Vec::new();
+        wire::write(
+            &mut replies,
+            first,
+            2,
+            &Manifest::parse(&encoded, None).unwrap(),
+        )
+        .unwrap();
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut io::sink());
+        assert!(
+            matches!(result, Err(NewPullError::Receive(ReceiveError::Transport(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        drop(lock);
+        let file = path.join("destination/file");
+        assert!(!file.try_exists()?);
+
+        let (job, retry) = open();
+        assert_eq!((job.job(), retry), (first.job, Retry::Query));
+        let resume = job
+            .resume_started_pull(&destination, "host", principals, "data", hash)
+            .unwrap();
+        assert_ne!(resume.attempt().nonce, first.nonce);
+        let shutdown = run_pull_agent(mode, resume.attempt(), |mut input, mut output| {
+            resume.transfer_over_stdio(&mut input, &mut output).unwrap();
+            Ok(())
+        })?;
+        if mode == "pull-agent" {
+            shutdown?;
+        } else {
+            assert_eq!(shutdown.unwrap_err().kind(), io::ErrorKind::Other);
+        }
+        drop(job);
+        assert_eq!(fs::read(file)?, PULL_DATA);
+        let (job, retry) = open();
+        assert_eq!((job.job(), retry), (first.job, Retry::Query));
+        assert_eq!(
+            job.query_started_pull(&destination, "host", principals, "data", hash)
+                .unwrap(),
+            Action::Completed
+        );
         Ok(())
     }
 
@@ -3671,6 +4670,7 @@ pub(super) mod tests {
         let digest = blake3::hash(b"abc");
         let mut input = Vec::new();
         chunk::request(&mut input, request)?;
+        let before_finish = input.len();
         chunk::finish(&mut input, attempt, 1)?;
         let before_done = input.len();
         input.extend(76u32.to_be_bytes());
@@ -3787,6 +4787,7 @@ pub(super) mod tests {
                 chunk::read_reply(&mut replies, request, manifest.layout())?,
                 b"abc"
             );
+            let confirmation_len = replies.len();
             confirmation::read(&mut replies, attempt, 3, manifest.id())?;
             assert!(replies.is_empty());
             let (result, decoded, progress) = serve(&exchange)?;
@@ -3794,6 +4795,15 @@ pub(super) mod tests {
             assert_eq!(progress, [inner.len()]);
             let expected = [inner.as_slice(), &41u32.to_be_bytes(), &id, &[0], &output].concat();
             assert_eq!(decoded, expected);
+            let (interrupted, decoded, _) = serve(&exchange[..request_end + before_finish])?;
+            assert!(matches!(
+                interrupted,
+                Err(AgentError::Transfer(StdioError::Source(SourceError::Send(
+                    crate::sender::Error::Transport(error)
+                )))) if error.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            assert_eq!(decoded, expected[..expected.len() - confirmation_len]);
+
             let (lost, decoded, _) = serve(&exchange[..request_end + before_done])?;
             assert!(matches!(
                 lost,

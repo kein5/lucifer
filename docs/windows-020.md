@@ -26,18 +26,27 @@ It replies to valid base copy requests with status 8. It returns the base
 hello and exits with code 8 for incompatible initial greetings.
 After accepting 0x13, it exits with code 8 on a mismatched feature
 in the inner greeting without sending another greeting.
-Only Linux can initiate a copy from the CLI or accept a push binding.
+Only Linux can initiate a push from the CLI or accept a push binding.
 Linux and Windows share progress negotiation and record decoding.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
+For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
+for progress records, request 1 and manifest 2. It reports SSH shutdown
+separately after the receiver confirms completion.
 On Windows, `PreparedPush::transfer_over_ssh` starts a fresh push and returns
 the locked job even if the transfer fails after the start record. Only an
 unexpected transport EOF before CONF lets the sender report receiver exit
 6 as a destination conflict or 7 as insufficient space. A missing DONE
 leaves publication unconfirmed.
-Windows `xfer push` and `xfer pull` still return 8 for a valid copy.
-The Windows tests use local child processes. They do not establish
-interoperability over SSH.
+The Windows CLI can pull from a Linux agent over system OpenSSH.
+Use `xfer pull [--hash blake3:HEX] HOST:FILE LOCAL`. Repeat the same command
+to resume or confirm publication. A Windows push without flags still exits
+with code 8. The Windows tests use local child processes. They do not
+establish interoperability over SSH.
+
+Run the Windows CLI argument tests in a clean profile without `.xfer`.
+They check for a missing index before running valid pull commands so
+they do not use an existing setup.
 
 | Current dependency | Boundary to introduce |
 | --- | --- |
@@ -51,6 +60,11 @@ Use cfg-selected concrete types with the same methods. No path-only storage
 interface and no dummy implementation of a missing safety operation. Keep
 Linux openat2, descriptor checks, directory sync and renameat2 unchanged.
 Enable each CLI direction only after its entire recovery path passes.
+
+On Windows, `NewPull::transfer_over_ssh` uses the alias from the locked
+request and one attempt for progress records, request 1 and manifest 2.
+It returns the index lock even on failure. After DONE 3, it returns the
+file digest and the SSH shutdown result separately.
 
 ## Resolve and keep the object
 

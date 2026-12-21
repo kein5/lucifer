@@ -8,7 +8,16 @@ use lucifer_xfer::{
     manifest::Digest,
     recovery::checkpoint::{
         batch::Attempt,
-        publication::linux::{FinishError, receiver::ReceiveNewError},
+        publication::linux::{FinishError, receiver::ReceiveNewError as PullReceiveError},
+    },
+};
+#[cfg(windows)]
+use lucifer_xfer::{
+    job_format::{Retry, WindowsPullDestination},
+    manifest::Digest,
+    windows_volume::{
+        LockedJob, NewPull, NewPullError, OpenPullError, ResumePull,
+        ResumePullError as PullReceiveError,
     },
 };
 use lucifer_xfer::{valid_alias, valid_name};
@@ -22,16 +31,39 @@ use {
 };
 
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
+    run(
+        env::args_os().skip(1),
+        #[cfg(windows)]
+        |destination, alias, name, expected| {
+            write_pull(
+                &mut std::io::stderr(),
+                destination,
+                alias,
+                name,
+                expected,
+                |pull| pull.transfer_over_ssh(),
+                |resume| resume.transfer_over_ssh(),
+            )
+        },
+    )
+}
+
+fn run(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    #[cfg(windows)] pull: impl FnOnce(&WindowsPullDestination, &str, &str, Option<Digest>) -> ExitCode,
+) -> ExitCode {
     let command = args.next();
     let first = args.next();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let (first, mode) = {
         let copy = matches!(
             command.as_deref().and_then(OsStr::to_str),
             Some("push" | "pull")
         );
-        if copy && first.as_deref() == Some(OsStr::new("--hash")) {
+        if copy
+            && (cfg!(target_os = "linux") || command.as_deref() == Some(OsStr::new("pull")))
+            && first.as_deref() == Some(OsStr::new("--hash"))
+        {
             let Some(digest) = args.next().as_deref().and_then(parse_hash) else {
                 return usage();
             };
@@ -41,13 +73,6 @@ fn main() -> ExitCode {
         } else {
             (first, Mode::Copy(None))
         }
-    };
-    #[cfg(windows)]
-    let (first, dry_run) = match command.as_deref().and_then(OsStr::to_str) {
-        Some("push" | "pull") if first.as_deref() == Some(OsStr::new("--dry-run")) => {
-            (args.next(), true)
-        }
-        _ => (first, false),
     };
     match (command, first, args.next(), args.next()) {
         #[cfg(any(target_os = "linux", windows))]
@@ -81,8 +106,24 @@ fn main() -> ExitCode {
                     (Direction::Pull, &destination)
                 };
                 #[cfg(windows)]
-                if dry_run {
+                if matches!(mode, Mode::Inspect) {
                     return inspect(direction, path.as_ref(), alias, name);
+                }
+                #[cfg(windows)]
+                if let (Direction::Pull, Mode::Copy(expected)) = (direction, mode) {
+                    let cwd = if std::path::Path::new(path).is_absolute() {
+                        std::path::PathBuf::new()
+                    } else {
+                        match env::current_dir() {
+                            Ok(cwd) => cwd,
+                            Err(_) => return diagnostic(9, "cannot read the current directory"),
+                        }
+                    };
+                    let Ok(destination) = WindowsPullDestination::resolve(path, cwd.as_os_str())
+                    else {
+                        return diagnostic(9, "cannot open pull destination");
+                    };
+                    return pull(&destination, alias, name, expected);
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -179,7 +220,7 @@ fn main() -> ExitCode {
     usage()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Copy)]
 enum Mode {
     Copy(Option<Digest>),
@@ -337,7 +378,7 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn parse_hash(value: &OsStr) -> Option<Digest> {
     let hex = value.to_str()?.strip_prefix("blake3:")?;
     if hex.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -352,7 +393,7 @@ fn usage() -> ExitCode {
         #[cfg(not(any(target_os = "linux", windows)))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(windows)]
-        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull --dry-run HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
+        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(target_os = "linux")]
         "usage: xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
@@ -514,6 +555,406 @@ fn receive_failure(
             diagnostic(7, "insufficient space")
         }
         _ => diagnostic(9, &format!("cannot store {operation}")),
+    }
+}
+
+#[cfg(windows)]
+fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u8, &'static str) {
+    use lucifer_xfer::{
+        manifest::{self, wire::ReadError},
+        windows_volume::NewPullError::*,
+    };
+    use std::io::ErrorKind;
+
+    match error {
+        Handshake(e) => pull_handshake_diagnostic(e),
+        Index(e) | Start(e) => match e.kind() {
+            ErrorKind::AlreadyExists => (6, "pull conflicts with saved plan"),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
+            _ => (9, "cannot save pull to pending copy index"),
+        },
+        Manifest(ReadError::Io(_)) => (4, "pull exchange failed"),
+        Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)) => {
+            (5, "pull source does not match --hash")
+        }
+        Manifest(_) => (5, "invalid pull manifest"),
+        Destination(e) => pull_local_diagnostic(e.kind(), "cannot open pull destination"),
+        Create(e) => pull_local_diagnostic(e.kind(), "cannot store pull"),
+        Receive(e) => pull_receive_diagnostic(e),
+        Commit(e) => pull_commit_diagnostic(e),
+        Published { .. } => (4, "pull published but cannot send completion"),
+    }
+}
+
+#[cfg(windows)]
+fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
+    use lucifer_xfer::{
+        manifest::wire::ReadError,
+        recovery::{RecoveryError, readback},
+        windows_volume::ResumePullError::*,
+    };
+    use std::io::ErrorKind;
+
+    match error {
+        Handshake(e) => pull_handshake_diagnostic(e),
+        Classify(readback::Error::Io(e)) | Attempt(e) | Resume(RecoveryError::Io(e))
+            if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) =>
+        {
+            (7, "unknown: insufficient space for pull recovery")
+        }
+        Classify(_) | Attempt(_) | NotStaging(_) | Resume(_) => {
+            (4, "unknown: pull completion unconfirmed")
+        }
+        Manifest(ReadError::Io(_)) => (4, "pull exchange failed"),
+        Manifest(_) => (5, "invalid pull manifest"),
+        SourceChanged => (10, "pull source changed"),
+        Receive(e) => pull_receive_diagnostic(e),
+        Commit(e) => pull_commit_diagnostic(e),
+    }
+}
+
+#[cfg(windows)]
+fn pull_handshake_diagnostic(error: &std::io::Error) -> (u8, &'static str) {
+    use lucifer_xfer::control;
+
+    match control::refusal(error) {
+        Some(reason) => (4, reason),
+        None if control::is_unsupported_hello(error) => (8, "unsupported SSH agent protocol"),
+        None => (4, "SSH agent exchange failed"),
+    }
+}
+
+#[cfg(windows)]
+fn pull_receive_diagnostic(
+    error: &lucifer_xfer::recovery::checkpoint::batch::ReceiveError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::recovery::checkpoint::batch::{Error, ReceiveError::*};
+
+    match error {
+        Transport(_) => (4, "pull exchange failed"),
+        Checkpoint(e) | Batch(Error::Io(e)) => pull_local_diagnostic(e.kind(), "cannot store pull"),
+        Batch(_) => (5, "pull verification failed"),
+    }
+}
+
+#[cfg(windows)]
+fn pull_commit_diagnostic(
+    error: &lucifer_xfer::recovery::checkpoint::publication::StdioError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::recovery::{
+        checkpoint::publication::{Error, StdioError::*},
+        readback,
+    };
+
+    match error {
+        Confirmation(_) => (4, "pull exchange failed"),
+        Publication(Error::Unpublished(e) | Error::Verification(readback::Error::Io(e))) => {
+            pull_local_diagnostic(e.kind(), "cannot store pull")
+        }
+        Publication(Error::Verification(_)) => (5, "pull verification failed"),
+        Publication(Error::Conflict(_)) => (6, "pull destination conflict"),
+        Publication(Error::Unknown(_)) => (4, "unknown: pull completion unconfirmed"),
+        Publication(Error::PublishedUncertain(_)) => {
+            (4, "pull published with uncertain durability")
+        }
+        Published(_) => (4, "pull published but cannot send completion"),
+    }
+}
+
+#[cfg(windows)]
+fn pull_local_diagnostic(kind: std::io::ErrorKind, other: &'static str) -> (u8, &'static str) {
+    use std::io::ErrorKind;
+
+    match kind {
+        ErrorKind::AlreadyExists | ErrorKind::WouldBlock => (6, "pull destination conflict"),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
+        _ => (9, other),
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pull_handshake_keeps_refusals_and_separates_unsupported_hello() {
+    use lucifer_xfer::{
+        control, recovery::checkpoint::batch::Attempt, windows_volume::NewPullError::Handshake,
+    };
+    use std::io::{self, ErrorKind};
+
+    let handshake = |frames: &[&[u8]]| {
+        let mut input = Vec::new();
+        for body in frames {
+            input.extend((body.len() as u32).to_be_bytes());
+            input.extend(*body);
+        }
+        let attempt = Attempt { job: 7, nonce: 9 };
+        control::initiate_pull(&mut input.as_slice(), &mut io::sink(), attempt, "data").unwrap_err()
+    };
+    let refused = [
+        &7u128.to_be_bytes()[..],
+        &9u128.to_be_bytes(),
+        &1u64.to_be_bytes(),
+        &[10],
+    ]
+    .concat();
+    let check = |frames: &[&[u8]], expected| {
+        assert_eq!(new_pull_diagnostic(&Handshake(handshake(frames))), expected);
+        assert_eq!(
+            resume_pull_diagnostic(&PullReceiveError::Handshake(handshake(frames))),
+            expected
+        );
+    };
+    check(
+        &[b"XFER\x01\x03", &refused],
+        (
+            4,
+            "remote .xfer-agent missing: ask the account owner to run xfer setup",
+        ),
+    );
+    check(&[b"XFER\x01\x01"], (8, "unsupported SSH agent protocol"));
+    for error in [
+        ErrorKind::Unsupported.into(),
+        io::Error::new(ErrorKind::Unsupported, "unsupported version or features"),
+        ErrorKind::UnexpectedEof.into(),
+    ] {
+        assert_eq!(
+            new_pull_diagnostic(&Handshake(error)),
+            (4, "SSH agent exchange failed")
+        );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_start_failure_reports_index_persistence() {
+    use lucifer_xfer::windows_volume::NewPullError::{Create, Start};
+    use std::io::ErrorKind;
+
+    for (kind, start, create) in [
+        (
+            ErrorKind::AlreadyExists,
+            (6, "pull conflicts with saved plan"),
+            (6, "pull destination conflict"),
+        ),
+        (
+            ErrorKind::StorageFull,
+            (7, "insufficient space"),
+            (7, "insufficient space"),
+        ),
+        (
+            ErrorKind::BrokenPipe,
+            (9, "cannot save pull to pending copy index"),
+            (9, "cannot store pull"),
+        ),
+    ] {
+        assert_eq!(new_pull_diagnostic(&Start(kind.into())), start, "{kind:?}");
+        assert_eq!(
+            new_pull_diagnostic(&Create(kind.into())),
+            create,
+            "{kind:?}"
+        );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_distinguishes_publication_outcomes_and_failure_causes() {
+    use lucifer_xfer::{
+        manifest::{self, wire::ReadError},
+        recovery::{
+            checkpoint::{
+                batch::{self, ReceiveError},
+                publication::{Error, StdioError},
+            },
+            readback,
+        },
+        windows_volume::NewPullError::*,
+    };
+    use std::io::{self, ErrorKind};
+
+    let error = || io::Error::other("cause");
+    let published = (4, "pull published but cannot send completion");
+    for (result, expected) in [
+        (
+            Published {
+                digest: [0xab; 32],
+                source: error(),
+            },
+            published,
+        ),
+        (Commit(StdioError::Published(error())), published),
+        (
+            Commit(StdioError::Publication(Error::PublishedUncertain(error()))),
+            (4, "pull published with uncertain durability"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unknown(error()))),
+            (4, "unknown: pull completion unconfirmed"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Conflict(error()))),
+            (6, "pull destination conflict"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unpublished(error()))),
+            (9, "cannot store pull"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Verification(
+                readback::Error::Digest,
+            ))),
+            (5, "pull verification failed"),
+        ),
+        (
+            Commit(StdioError::Confirmation(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Transport(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Batch(batch::Error::Digest)),
+            (5, "pull verification failed"),
+        ),
+        (
+            Receive(ReceiveError::Checkpoint(ErrorKind::QuotaExceeded.into())),
+            (7, "insufficient space"),
+        ),
+        (
+            Destination(ErrorKind::WouldBlock.into()),
+            (6, "pull destination conflict"),
+        ),
+        (Destination(error()), (9, "cannot open pull destination")),
+        (
+            Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)),
+            (5, "pull source does not match --hash"),
+        ),
+        (
+            Manifest(ReadError::InvalidFrame),
+            (5, "invalid pull manifest"),
+        ),
+        (
+            Manifest(ReadError::Io(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Index(ErrorKind::AlreadyExists.into()),
+            (6, "pull conflicts with saved plan"),
+        ),
+        (
+            Index(error()),
+            (9, "cannot save pull to pending copy index"),
+        ),
+    ] {
+        assert_eq!(new_pull_diagnostic(&result), expected, "{result:?}");
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn resume_pull_distinguishes_recovery_failures_from_transfer_errors() {
+    use lucifer_xfer::{
+        manifest::{self, wire::ReadError},
+        recovery::{
+            RecoveryError,
+            checkpoint::{
+                batch::{self, ReceiveError},
+                publication::{Error, StdioError},
+            },
+            readback,
+            reconcile::BindingError,
+        },
+        windows_volume::{ResumePullError::*, StartedPull},
+    };
+    use std::io::{self, ErrorKind};
+
+    let error = || io::Error::other("cause");
+    let unconfirmed = (4, "unknown: pull completion unconfirmed");
+    let full = (7, "unknown: insufficient space for pull recovery");
+    for (result, expected) in [
+        (
+            Classify(readback::Error::Io(ErrorKind::StorageFull.into())),
+            full,
+        ),
+        (Classify(readback::Error::Io(error())), unconfirmed),
+        (Classify(readback::Error::Expectation), unconfirmed),
+        (Attempt(ErrorKind::QuotaExceeded.into()), full),
+        (Attempt(error()), unconfirmed),
+        (NotStaging(StartedPull::NoJournal), unconfirmed),
+        (
+            Resume(RecoveryError::Io(ErrorKind::StorageFull.into())),
+            full,
+        ),
+        (
+            Resume(RecoveryError::Binding(BindingError::Conflict)),
+            unconfirmed,
+        ),
+        (
+            Manifest(ReadError::Io(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)),
+            (5, "invalid pull manifest"),
+        ),
+        (SourceChanged, (10, "pull source changed")),
+        (
+            Handshake(ErrorKind::Unsupported.into()),
+            (4, "SSH agent exchange failed"),
+        ),
+        (
+            Handshake(ErrorKind::UnexpectedEof.into()),
+            (4, "SSH agent exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Transport(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Receive(ReceiveError::Checkpoint(ErrorKind::QuotaExceeded.into())),
+            (7, "insufficient space"),
+        ),
+        (
+            Receive(ReceiveError::Batch(batch::Error::Io(
+                ErrorKind::WouldBlock.into(),
+            ))),
+            (6, "pull destination conflict"),
+        ),
+        (
+            Receive(ReceiveError::Batch(batch::Error::Digest)),
+            (5, "pull verification failed"),
+        ),
+        (
+            Commit(StdioError::Confirmation(error())),
+            (4, "pull exchange failed"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unknown(error()))),
+            unconfirmed,
+        ),
+        (
+            Commit(StdioError::Publication(Error::PublishedUncertain(error()))),
+            (4, "pull published with uncertain durability"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Conflict(error()))),
+            (6, "pull destination conflict"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Unpublished(
+                ErrorKind::StorageFull.into(),
+            ))),
+            (7, "insufficient space"),
+        ),
+        (
+            Commit(StdioError::Publication(Error::Verification(
+                readback::Error::Digest,
+            ))),
+            (5, "pull verification failed"),
+        ),
+    ] {
+        let returned = pull_completion(Err(result)).expect_err("not completed");
+        assert_eq!(resume_pull_diagnostic(&returned), expected, "{returned:?}");
     }
 }
 
@@ -1014,20 +1455,28 @@ fn recover_pull(
 #[cfg(target_os = "linux")]
 fn pull_result(
     pending: &PendingJob,
-    transfer: Result<(), ReceiveNewError>,
+    transfer: Result<(), PullReceiveError>,
     status: std::io::Result<()>,
 ) -> ExitCode {
+    match pull_completion(transfer.map(|()| status)) {
+        Ok(failure) => complete(pending, failure),
+        Err(error) => receive_failure(error, "pull"),
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn pull_completion(
+    result: Result<std::io::Result<()>, PullReceiveError>,
+) -> Result<Option<&'static str>, PullReceiveError> {
     use lucifer_xfer::recovery::checkpoint::publication::StdioError;
 
-    match transfer {
-        Err(ReceiveNewError::Commit(StdioError::Published(_))) => {
-            complete(pending, Some("cannot send pull completion"))
+    match result {
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(_)) => Ok(Some("SSH shutdown failed after completion")),
+        Err(PullReceiveError::Commit(StdioError::Published(_))) => {
+            Ok(Some("cannot send pull completion"))
         }
-        Err(error) => receive_failure(error, "pull"),
-        Ok(()) => complete(
-            pending,
-            status.err().map(|_| "SSH shutdown failed after completion"),
-        ),
+        Err(error) => Err(error),
     }
 }
 
@@ -1051,14 +1500,212 @@ fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
         let _ = writeln!(std::io::stderr(), "xfer: completed: cannot read saved plan");
         return ExitCode::from(9);
     };
-    let digest = blake3::Hash::from(*plan.manifest.file_digest());
-    let _ = writeln!(
-        std::io::stderr(),
-        "xfer: completed: job {:032x} blake3:{digest}",
-        pending.job()
-    );
+    write_completion(
+        &mut std::io::stderr(),
+        pending.job(),
+        plan.manifest.file_digest(),
+        failure,
+    )
+}
+
+#[cfg(windows)]
+fn write_pull(
+    output: &mut impl Write,
+    destination: &WindowsPullDestination,
+    alias: &str,
+    remote: &str,
+    expected: Option<Digest>,
+    start: impl for<'j, 'r> FnOnce(
+        NewPull<'j, 'r>,
+    ) -> (
+        LockedJob<'j>,
+        Result<(Digest, std::io::Result<()>), NewPullError>,
+    ),
+    resume: impl FnOnce(ResumePull<'_, '_>) -> Result<std::io::Result<()>, PullReceiveError>,
+) -> ExitCode {
+    use lucifer_xfer::{
+        control::MAX_NAME,
+        push_binding::Principals,
+        windows_account::Account,
+        windows_volume::{IndexChain, ProfileError},
+    };
+
+    if remote.len() > MAX_NAME {
+        let _ = writeln!(output, "xfer: pull source name is too long");
+        return ExitCode::from(2);
+    }
+    let Ok(account) = Account::current() else {
+        let _ = writeln!(output, "xfer: unknown: cannot identify current account");
+        return ExitCode::from(9);
+    };
+    let mut missing_setup = || {
+        let _ = writeln!(
+            output,
+            "xfer: no setup for {alias}; run xfer setup --import {alias} first"
+        );
+        ExitCode::from(8)
+    };
+    let chain = match IndexChain::open(&account) {
+        Ok(chain) => chain,
+        Err(ProfileError::MissingIndexDirectory) => return missing_setup(),
+        Err(_) => {
+            let _ = writeln!(output, "xfer: unknown: cannot open the pending copy index");
+            return ExitCode::from(9);
+        }
+    };
+    let (job, retry) = match chain.open_pull(&account, destination, alias, remote, expected) {
+        Ok(opened) => opened,
+        Err(error) => return write_pull_open_error(output, error),
+    };
+    let pair = match (chain.push_principals(&account, alias), retry) {
+        (Ok(Some(pair)), _) => pair,
+        (_, Retry::Query) => {
+            let _ = writeln!(output, "xfer: unknown: pull completion unconfirmed");
+            return ExitCode::from(4);
+        }
+        (Ok(None), Retry::Transfer) => return missing_setup(),
+        (Err(_), Retry::Transfer) => {
+            let _ = writeln!(
+                output,
+                "xfer: cannot read pull principals; check the imported setup"
+            );
+            return ExitCode::from(9);
+        }
+    };
+    let principals = Principals {
+        initiator: &pair.initiator,
+        agent: &pair.agent,
+    };
+    match retry {
+        Retry::Transfer => write_new_pull(
+            output,
+            job.new_pull(destination, alias, principals, remote, expected),
+            start,
+        ),
+        Retry::Query => write_recovered_pull(
+            output,
+            job.recover_started_pull(destination, alias, principals, remote, expected),
+            resume,
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn write_pull_open_error(output: &mut impl Write, error: OpenPullError) -> ExitCode {
+    let (code, message) = match error {
+        OpenPullError::Index(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            (6, "unknown: copy already in progress")
+        }
+        OpenPullError::Index(_) => (9, "unknown: cannot open the pending copy index"),
+        OpenPullError::HashConflict { started: true } => {
+            (6, "unknown: --hash conflicts with saved plan")
+        }
+        OpenPullError::HashConflict { started: false } => (6, "--hash conflicts with saved plan"),
+    };
+    let _ = writeln!(output, "xfer: {message}");
+    ExitCode::from(code)
+}
+
+#[cfg(windows)]
+fn write_new_pull<'j, 'r>(
+    output: &mut impl Write,
+    pull: Result<NewPull<'j, 'r>, NewPullError>,
+    transfer: impl FnOnce(
+        NewPull<'j, 'r>,
+    ) -> (
+        LockedJob<'j>,
+        Result<(Digest, std::io::Result<()>), NewPullError>,
+    ),
+) -> ExitCode {
+    let (_index, result) = match pull {
+        Ok(pull) => {
+            let job = pull.attempt().job;
+            let _ = writeln!(output, "xfer: job {job:032x}");
+            let (index, result) = transfer(pull);
+            (Some(index), write_new_pull_completion(output, job, result))
+        }
+        Err(error) => (None, Err(error)),
+    };
+    result.unwrap_or_else(|error| {
+        let (code, message) = new_pull_diagnostic(&error);
+        let _ = writeln!(output, "xfer: {message}");
+        ExitCode::from(code)
+    })
+}
+
+#[cfg(windows)]
+fn write_new_pull_completion(
+    output: &mut impl Write,
+    job: u128,
+    result: Result<(Digest, std::io::Result<()>), NewPullError>,
+) -> Result<ExitCode, NewPullError> {
+    let (digest, failure) = match result {
+        Ok((digest, Ok(()))) => (digest, None),
+        Ok((digest, Err(_))) => (digest, Some("SSH shutdown failed after completion")),
+        Err(NewPullError::Published { digest, .. }) => {
+            (digest, Some("cannot send pull completion"))
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(write_completion(output, job, &digest, failure))
+}
+
+#[cfg(windows)]
+fn write_recovered_pull<'j, 'r>(
+    output: &mut impl Write,
+    recovered: Result<
+        lucifer_xfer::windows_volume::RecoveredPull<'j, 'r>,
+        lucifer_xfer::windows_volume::RecoverPullError,
+    >,
+    transfer: impl FnOnce(
+        lucifer_xfer::windows_volume::ResumePull<'j, 'r>,
+    ) -> Result<std::io::Result<()>, PullReceiveError>,
+) -> ExitCode {
+    use lucifer_xfer::{
+        recovery::{
+            checkpoint::publication::{Error, StdioError},
+            readback,
+        },
+        windows_volume::{RecoverPullError, RecoveredPull},
+    };
+
+    let (code, message) = match recovered {
+        Ok(RecoveredPull::Completed { job, digest }) => {
+            return write_completion(output, job, &digest, None);
+        }
+        Ok(RecoveredPull::Resume(resume)) => match resume.saved_job_and_digest() {
+            Ok((job, digest)) => {
+                let _ = writeln!(output, "xfer: job {job:032x}");
+                match pull_completion(transfer(resume)) {
+                    Ok(failure) => return write_completion(output, job, &digest, failure),
+                    Err(error) => resume_pull_diagnostic(&error),
+                }
+            }
+            Err(error) => resume_pull_diagnostic(&error),
+        },
+        Err(RecoverPullError::Resume(error)) => resume_pull_diagnostic(&error),
+        Err(RecoverPullError::Finish(
+            Error::Unknown(error) | Error::Verification(readback::Error::Io(error)),
+        )) => resume_pull_diagnostic(&PullReceiveError::Classify(readback::Error::Io(error))),
+        Err(RecoverPullError::Finish(error)) => {
+            pull_commit_diagnostic(&StdioError::Publication(error))
+        }
+    };
+    let _ = writeln!(output, "xfer: {message}");
+    ExitCode::from(code)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn write_completion(
+    output: &mut impl Write,
+    job: u128,
+    digest: &lucifer_xfer::manifest::Digest,
+    failure: Option<&str>,
+) -> ExitCode {
+    let digest = blake3::Hash::from(*digest);
+    let _ = writeln!(output, "xfer: completed: job {job:032x} blake3:{digest}");
     if let Some(message) = failure {
-        let _ = writeln!(std::io::stderr(), "xfer: {message}");
+        let _ = writeln!(output, "xfer: {message}");
         return ExitCode::from(4);
     }
     ExitCode::SUCCESS
@@ -1080,4 +1727,639 @@ fn pull_sender_distinguishes_source_change_from_unconfirmed_completion() {
         ),
         ExitCode::from(4)
     );
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn pull_completion_reports_confirmed_publication_and_returns_other_errors() {
+    use lucifer_xfer::recovery::checkpoint::publication::{Error, StdioError};
+    use std::io::{self, ErrorKind};
+
+    let line = format!(
+        "xfer: completed: job {:032x} blake3:{}\n",
+        7,
+        "ab".repeat(32)
+    );
+    for (result, warning, code) in [
+        (Ok(Ok(())), "", 0),
+        (
+            Ok(Err(ErrorKind::BrokenPipe.into())),
+            "xfer: SSH shutdown failed after completion\n",
+            4,
+        ),
+        (
+            Err(PullReceiveError::Commit(StdioError::Published(
+                ErrorKind::BrokenPipe.into(),
+            ))),
+            "xfer: cannot send pull completion\n",
+            4,
+        ),
+    ] {
+        let failure = pull_completion(result).expect("confirmed publication");
+        let mut output = Vec::new();
+        assert_eq!(
+            write_completion(&mut output, 7, &[0xab; 32], failure),
+            ExitCode::from(code)
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("{line}{warning}")
+        );
+    }
+
+    let error = || io::Error::other("cause");
+    for result in [
+        StdioError::Publication(Error::PublishedUncertain(error())),
+        StdioError::Publication(Error::Unknown(error())),
+        StdioError::Publication(Error::Conflict(error())),
+        StdioError::Confirmation(error()),
+    ] {
+        let result = PullReceiveError::Commit(result);
+        let expected = format!("{result:?}");
+        let returned = pull_completion(Err(result)).expect_err("not completed");
+        assert_eq!(format!("{returned:?}"), expected);
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
+    let remote = "x".repeat(lucifer_xfer::control::MAX_NAME + 1);
+    let source = format!("host:{remote}");
+    let hash = format!("blake3:{}", "ab".repeat(32));
+    let local = r".\destination\file";
+    let relative = env::current_dir().unwrap().join(r"destination\file");
+    let absolute = std::path::Path::new(r"C:\destination\file");
+    for (args, digest, resolved) in [
+        (&["pull", &source, local][..], None, relative.as_path()),
+        (
+            &["pull", "--hash", &hash, &source, local],
+            Some([0xab; 32]),
+            relative.as_path(),
+        ),
+        (&["pull", &source, r"c:\destination\file"], None, absolute),
+    ] {
+        let mut output = Vec::new();
+        let code = run(
+            args.iter().copied().map(Into::into),
+            |destination, alias, name, expected| {
+                assert_eq!(expected, digest);
+                assert_eq!(destination.path(), resolved);
+                assert_eq!(alias, "host");
+                assert_eq!(name, remote);
+                write_pull(
+                    &mut output,
+                    destination,
+                    alias,
+                    name,
+                    expected,
+                    |_| panic!("unexpected new pull"),
+                    |_| panic!("unexpected resume"),
+                )
+            },
+        );
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(output, b"xfer: pull source name is too long\n");
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
+fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
+    use lucifer_xfer::{
+        chunk,
+        control::progress::Transfer,
+        layout::Layout,
+        manifest::{self, Manifest, wire},
+        push_binding::Principals,
+        recovery::checkpoint::{
+            SourceConfirmation,
+            batch::{ReceiveError, Request},
+            confirmation,
+        },
+        sender::Sender,
+        ssh::{Stage, records::Clock},
+        windows_account::Account,
+        windows_pipe::{Child, ParentReader},
+        windows_volume::IndexChain,
+    };
+    use std::{
+        io::{Cursor, ErrorKind, Read, sink},
+        time::{Duration, Instant},
+    };
+
+    struct StalledPeer<'a> {
+        stdout: &'a mut ParentReader,
+        progress: usize,
+        startup: Instant,
+    }
+
+    impl Read for StalledPeer<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.progress == 0 {
+                return self
+                    .stdout
+                    .read(buf, Instant::now() + Duration::from_millis(50));
+            }
+            let n = self
+                .stdout
+                .read(buf, self.startup)
+                .expect("missing progress");
+            self.progress -= n;
+            Ok(n)
+        }
+    }
+
+    fn run_resume(
+        resume_args: [&str; 5],
+        report: &mut Vec<u8>,
+        transfer: impl FnOnce(ResumePull<'_, '_>) -> Result<std::io::Result<()>, PullReceiveError>,
+    ) -> ExitCode {
+        run(
+            resume_args.into_iter().map(Into::into),
+            |destination, alias, name, expected| {
+                write_pull(
+                    report,
+                    destination,
+                    alias,
+                    name,
+                    expected,
+                    |_| panic!("started pull must resume"),
+                    transfer,
+                )
+            },
+        )
+    }
+
+    assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
+    let account = Account::current()?;
+    let file = account.profile().join(".xfer").join("received");
+    let data = b"remote";
+    let digest = blake3::hash(data);
+    let hash = Some(*digest.as_bytes());
+    let chain = IndexChain::open(&account).unwrap();
+    let ids = chain.push_principals(&account, "lab")?.unwrap();
+    let principals = Principals {
+        initiator: &ids.initiator,
+        agent: &ids.agent,
+    };
+    let layout = Layout::new(data.len() as u64).unwrap();
+    let encoded = manifest::encode(layout, digest.as_bytes(), &[*digest.as_bytes()]).unwrap();
+    let manifest = Manifest::parse(&encoded, None).unwrap();
+    let confirmed_replies = |attempt| -> std::io::Result<Vec<u8>> {
+        let mut replies = Vec::new();
+        wire::write(&mut replies, attempt, 2, &manifest)?;
+        let mut request = Vec::new();
+        chunk::request(
+            &mut request,
+            Request {
+                attempt,
+                number: 1,
+                index: 0,
+            },
+        )?;
+        chunk::serve(
+            request.as_slice(),
+            &mut replies,
+            &mut Sender::new(&mut Cursor::new(data), &manifest, attempt),
+        )
+        .unwrap();
+        confirmation::write(
+            &mut replies,
+            3,
+            SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            },
+        )?;
+        Ok(replies)
+    };
+
+    let resumed_file = account.profile().join(".xfer").join("resumed");
+    let resumed = WindowsPullDestination::resolve(resumed_file.as_os_str(), OsStr::new(""))?;
+    let (job, retry) = chain
+        .open_pull(&account, &resumed, "lab", "source", hash)
+        .unwrap();
+    assert_eq!(retry, Retry::Transfer);
+    let pull = job
+        .new_pull(&resumed, "lab", principals, "source", hash)
+        .unwrap();
+    let first = pull.attempt();
+    let mut partial = Vec::new();
+    wire::write(&mut partial, first, 2, &manifest)?;
+    let (lock, result) = pull.receive_over_stdio(&mut partial.as_slice(), &mut sink());
+    assert!(
+        matches!(result, Err(NewPullError::Receive(ReceiveError::Transport(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    drop(lock);
+    assert!(!resumed_file.try_exists()?);
+
+    let hash_arg = format!("blake3:{digest}");
+    let resume_args = [
+        "pull",
+        "--hash",
+        &hash_arg,
+        "lab:source",
+        resumed_file.to_str().unwrap(),
+    ];
+    let mut peer = Child::spawn(
+        &account,
+        &env::current_exe()?,
+        &[
+            "--ignored",
+            "--exact",
+            "pull_progress_peer",
+            "--skip",
+            "stall",
+        ],
+    )?;
+    let startup = Instant::now() + Duration::from_secs(5);
+    let mut byte = [1];
+    while byte != [0] {
+        assert_eq!(peer.stdout.read(&mut byte, startup)?, 1, "peer not ready");
+    }
+    let mut report = Vec::new();
+    let code = run_resume(resume_args, &mut report, |resume| {
+        let attempt = resume.attempt();
+        let mut progress = vec![0; 4];
+        progress.extend(attempt.job.to_be_bytes());
+        progress.extend(attempt.nonce.to_be_bytes());
+        progress.extend(1u64.to_be_bytes());
+        progress.extend(1u64.to_be_bytes());
+        assert_eq!(peer.stdin.as_mut().unwrap().write(&progress, startup)?, 52);
+        let mut frame = Vec::new();
+        wire::write(&mut frame, attempt, 2, &manifest)?;
+        let hello = b"\0\0\0\x06XFER\x01\x13";
+        let stalled = StalledPeer {
+            stdout: &mut peer.stdout,
+            progress: progress.len(),
+            startup,
+        };
+        let clock = Clock::new(Stage::Greeting, startup);
+        let (records, mut output) = clock.open(
+            hello.as_slice().chain(stalled),
+            sink(),
+            Some((Transfer::Pull, attempt)),
+        )?;
+        let mut input = frame.as_slice().chain(records);
+        let result = resume.receive_over_stdio(&mut input, &mut output);
+        assert_eq!(clock.get().0, Stage::Transfer);
+        assert!(
+            matches!(&result, Err(PullReceiveError::Receive(ReceiveError::Transport(e))) if e.kind() == ErrorKind::TimedOut),
+            "{result:?}"
+        );
+        result.map(Ok)
+    });
+    peer.terminate()?;
+    assert_eq!(code, ExitCode::from(4));
+    assert_eq!(
+        report,
+        format!("xfer: job {:032x}\nxfer: pull exchange failed\n", first.job).as_bytes()
+    );
+    assert!(!resumed_file.try_exists()?);
+
+    let mut report = Vec::new();
+    let code = run_resume(resume_args, &mut report, |resume| {
+        let attempt = resume.attempt();
+        let replies = confirmed_replies(attempt).unwrap();
+        resume.receive_over_stdio(&mut replies.as_slice(), &mut sink())?;
+        Ok(Err(std::io::Error::other("shutdown")))
+    });
+    assert_eq!(code, ExitCode::from(4));
+    assert_eq!(
+        report,
+        format!(
+            "xfer: job {0:032x}\n\
+             xfer: completed: job {0:032x} blake3:{digest}\n\
+             xfer: SSH shutdown failed after completion\n",
+            first.job
+        )
+        .as_bytes()
+    );
+    assert_eq!(std::fs::read(resumed_file)?, data);
+
+    drop(chain);
+    let args = [
+        "pull",
+        "--hash",
+        &hash_arg,
+        "lab:source",
+        file.to_str().unwrap(),
+    ];
+    let run_start = |old_peer: bool| {
+        let mut output = Vec::new();
+        let mut job = None;
+        let code = run(
+            args.into_iter().map(Into::into),
+            |destination, alias, name, expected| {
+                write_pull(
+                    &mut output,
+                    destination,
+                    alias,
+                    name,
+                    expected,
+                    |pull| {
+                        let attempt = pull.attempt();
+                        job = Some(attempt.job);
+                        let (lock, result) = if old_peer {
+                            let mut hello = b"\0\0\0\x06XFER\x01\x01".as_slice();
+                            pull.initiate_over_stdio(&mut hello, &mut sink())
+                        } else {
+                            let replies = confirmed_replies(attempt).unwrap();
+                            let received =
+                                pull.receive_over_stdio(&mut replies.as_slice(), &mut sink());
+                            assert_eq!(received.1.as_ref().unwrap(), digest.as_bytes());
+                            received
+                        };
+                        (lock, result.map(|digest| (digest, Ok(()))))
+                    },
+                    |_| panic!("unstarted pull must start"),
+                )
+            },
+        );
+        let job = job.unwrap_or_else(|| {
+            panic!(
+                "pull did not start ({code:?}): {}",
+                String::from_utf8_lossy(&output)
+            )
+        });
+        (code, output, job)
+    };
+
+    let (code, output, job) = run_start(true);
+    assert_eq!(code, ExitCode::from(8));
+    assert_eq!(
+        output,
+        format!("xfer: job {job:032x}\nxfer: unsupported SSH agent protocol\n").as_bytes()
+    );
+    assert!(!file.try_exists()?);
+
+    let (code, output, retried) = run_start(false);
+    assert_eq!(retried, job);
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        output,
+        format!("xfer: job {job:032x}\nxfer: completed: job {job:032x} {hash_arg}\n").as_bytes()
+    );
+    assert_eq!(std::fs::read(&file)?, data);
+
+    let mut output = Vec::new();
+    let code = run(
+        args.into_iter().map(Into::into),
+        |destination, alias, name, expected| {
+            write_pull(
+                &mut output,
+                destination,
+                alias,
+                name,
+                expected,
+                |_| panic!("unexpected new pull"),
+                |_| panic!("unexpected resume"),
+            )
+        },
+    );
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(
+        output,
+        format!("xfer: completed: job {job:032x} {hash_arg}\n").as_bytes()
+    );
+    assert_eq!(std::fs::read(file)?, data);
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "pull progress peer"]
+fn pull_progress_peer() -> std::io::Result<()> {
+    use std::io::{Read, stdin, stdout};
+
+    if env::args().skip_while(|s| s != "--skip").nth(1).as_deref() != Some("stall") {
+        return Ok(());
+    }
+    let mut stdout = stdout();
+    stdout.write_all(&[0])?;
+    stdout.flush()?;
+    let mut progress = [0; 52];
+    stdin().read_exact(&mut progress)?;
+    stdout.write_all(&progress)?;
+    stdout.flush()?;
+    assert_eq!(stdin().read(&mut [0])?, 0);
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pull_rejects_invalid_arguments_before_opening_the_index() {
+    let hash = format!("blake3:{}", "ab".repeat(32));
+    let uppercase = format!("blake3:{}", "AB".repeat(32));
+    for args in [
+        &["pull", "--hash", &uppercase, "host:file", "file"][..],
+        &["pull", "--hash", &hash, "--dry-run", "host:file", "file"],
+        &["pull", "--dry-run", "--hash", &hash, "host:file", "file"],
+        &["pull", "host:file", r"..\file"],
+    ] {
+        let code = run(args.iter().copied().map(Into::into), |_, _, _, _| {
+            panic!("unexpected pull")
+        });
+        assert_eq!(code, ExitCode::from(2), "{args:?}");
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pull_open_failure_keeps_started_conflicts_unknown() {
+    use std::io::ErrorKind;
+    for (error, expected, code) in [
+        (
+            OpenPullError::HashConflict { started: true },
+            "xfer: unknown: --hash conflicts with saved plan\n",
+            6,
+        ),
+        (
+            OpenPullError::HashConflict { started: false },
+            "xfer: --hash conflicts with saved plan\n",
+            6,
+        ),
+        (
+            OpenPullError::Index(ErrorKind::WouldBlock.into()),
+            "xfer: unknown: copy already in progress\n",
+            6,
+        ),
+        (
+            OpenPullError::Index(ErrorKind::InvalidData.into()),
+            "xfer: unknown: cannot open the pending copy index\n",
+            9,
+        ),
+    ] {
+        let mut output = Vec::new();
+        let returned = write_pull_open_error(&mut output, error);
+        assert_eq!(
+            (String::from_utf8(output).unwrap(), returned),
+            (expected.to_owned(), ExitCode::from(code))
+        );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_reports_index_failure_before_any_job_line() {
+    let mut output = Vec::new();
+    let error = NewPullError::Index(std::io::ErrorKind::AlreadyExists.into());
+    assert_eq!(
+        write_new_pull(&mut output, Err(error), NewPull::transfer_over_ssh),
+        ExitCode::from(6)
+    );
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "xfer: pull conflicts with saved plan\n"
+    );
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_reports_the_verified_digest_only_after_publication() {
+    use lucifer_xfer::recovery::checkpoint::publication::{Error, StdioError};
+    use std::io::ErrorKind;
+
+    for (result, hex, warning, code) in [
+        (Ok(([0xab; 32], Ok(()))), "ab", "", 0),
+        (
+            Ok(([0xcd; 32], Err(ErrorKind::BrokenPipe.into()))),
+            "cd",
+            "xfer: SSH shutdown failed after completion\n",
+            4,
+        ),
+        (
+            Err(NewPullError::Published {
+                digest: [0xef; 32],
+                source: ErrorKind::WriteZero.into(),
+            }),
+            "ef",
+            "xfer: cannot send pull completion\n",
+            4,
+        ),
+    ] {
+        let mut output = Vec::new();
+        assert_eq!(
+            write_new_pull_completion(&mut output, 42, result).unwrap(),
+            ExitCode::from(code)
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "xfer: completed: job {:032x} blake3:{}\n{warning}",
+                42,
+                hex.repeat(32)
+            )
+        );
+    }
+
+    let mut output = Vec::new();
+    let error = NewPullError::Commit(StdioError::Publication(Error::PublishedUncertain(
+        ErrorKind::StorageFull.into(),
+    )));
+    assert!(matches!(
+        write_new_pull_completion(&mut output, 42, Err(error)),
+        Err(NewPullError::Commit(StdioError::Publication(Error::PublishedUncertain(source))))
+            if source.kind() == ErrorKind::StorageFull
+    ));
+    assert!(output.is_empty());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn recovered_pull_reports_completion_or_the_recovery_failure() {
+    use lucifer_xfer::recovery::{readback, reconcile::Action};
+    use lucifer_xfer::{
+        recovery::checkpoint::publication::Error,
+        windows_volume::{RecoverPullError, RecoveredPull, ResumePullError, StartedPull},
+    };
+    use std::io::{self, ErrorKind};
+
+    let error = || io::Error::other("cause");
+    let unconfirmed = ("xfer: unknown: pull completion unconfirmed\n".to_owned(), 4);
+    let capacity = (
+        "xfer: unknown: insufficient space for pull recovery\n".to_owned(),
+        7,
+    );
+    for (recovered, expected) in [
+        (
+            Ok(RecoveredPull::Completed {
+                job: 42,
+                digest: [0xab; 32],
+            }),
+            (
+                format!(
+                    "xfer: completed: job {:032x} blake3:{}\n",
+                    42,
+                    "ab".repeat(32)
+                ),
+                0,
+            ),
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::NoJournal,
+            ))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Unknown(error()))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Verification(
+                readback::Error::Io(ErrorKind::PermissionDenied.into()),
+            ))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Verification(
+                readback::Error::Io(ErrorKind::StorageFull.into()),
+            ))),
+            capacity.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Unknown(
+                ErrorKind::QuotaExceeded.into(),
+            ))),
+            capacity,
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Verification(
+                readback::Error::Digest,
+            ))),
+            ("xfer: pull verification failed\n".to_owned(), 5),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::PublishedUncertain(error()))),
+            (
+                "xfer: pull published with uncertain durability\n".to_owned(),
+                4,
+            ),
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Conflict),
+            ))),
+            unconfirmed,
+        ),
+    ] {
+        let mut output = Vec::new();
+        let code = write_recovered_pull(
+            &mut output,
+            recovered,
+            lucifer_xfer::windows_volume::ResumePull::transfer_over_ssh,
+        );
+        assert_eq!(
+            (String::from_utf8(output).unwrap(), code),
+            (expected.0, ExitCode::from(expected.1))
+        );
+    }
 }

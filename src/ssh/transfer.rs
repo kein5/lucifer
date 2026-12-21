@@ -71,26 +71,40 @@ pub enum PushStatus {
     Complete(io::Result<()>),
     Conflict,
     InsufficientSpace,
+    /// The receiver ran out of space during recovery. Publication is still unknown.
+    RecoveryInsufficientSpace,
     Failed(StdioError),
 }
 
-pub(crate) fn push<T, E: From<io::Error>>(
+#[derive(Debug)]
+pub(crate) enum PushFailure {
+    Recovery(io::Error),
+    Transfer(StdioError),
+}
+
+impl From<StdioError> for PushFailure {
+    fn from(error: StdioError) -> Self {
+        Self::Transfer(error)
+    }
+}
+
+pub(crate) fn push<T, E: From<io::Error>, F: Into<PushFailure>>(
     account: &Account,
     alias: &str,
     expected: Option<Digest>,
     attempt: Attempt,
-    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
 ) -> Result<(T, PushStatus), E> {
     let (child, greeting) = connect(account, alias)?;
     push_exchange(child, greeting, expected, attempt, operation)
 }
 
-fn push_exchange<T, E: From<io::Error>>(
+fn push_exchange<T, E: From<io::Error>, F: Into<PushFailure>>(
     child: Child,
     greeting: Instant,
     expected: Option<Digest>,
     attempt: Attempt,
-    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
 ) -> Result<(T, PushStatus), E> {
     use crate::sender::{Error::Transport, SourceError::Send};
     let (job, result) = run(
@@ -101,18 +115,30 @@ fn push_exchange<T, E: From<io::Error>>(
     )?;
     let (child, error) = match result {
         Exchange::Complete(shutdown) => return Ok((job, PushStatus::Complete(shutdown))),
-        Exchange::Failed(child, error) => (child, error),
+        Exchange::Failed(child, error) => (child, error.into()),
     };
-    let status = if matches!(&error, StdioError::Source(Send(Transport(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
-    {
-        match child.wait(Instant::now() + std::time::Duration::from_secs(1)) {
-            Ok(6) => PushStatus::Conflict,
-            Ok(7) => PushStatus::InsufficientSpace,
-            _ => PushStatus::Failed(error),
+    let wait = |child: Child| child.wait(Instant::now() + std::time::Duration::from_secs(1));
+    let status = match error {
+        PushFailure::Recovery(e) if e.kind() == io::ErrorKind::UnexpectedEof => match wait(child) {
+            Ok(7) => PushStatus::RecoveryInsufficientSpace,
+            _ => PushStatus::Failed(StdioError::OutcomeUnknown(e)),
+        },
+        PushFailure::Transfer(StdioError::Source(Send(Transport(e))))
+            if e.kind() == io::ErrorKind::UnexpectedEof =>
+        {
+            match wait(child) {
+                Ok(6) => PushStatus::Conflict,
+                Ok(7) => PushStatus::InsufficientSpace,
+                _ => PushStatus::Failed(StdioError::Source(Send(Transport(e)))),
+            }
         }
-    } else {
-        let _ = child.terminate();
-        PushStatus::Failed(error)
+        other => {
+            let _ = child.terminate();
+            PushStatus::Failed(match other {
+                PushFailure::Recovery(e) => StdioError::OutcomeUnknown(e),
+                PushFailure::Transfer(e) => e,
+            })
+        }
     };
     Ok((job, status))
 }
@@ -178,7 +204,7 @@ fn run<T, E: From<io::Error>, F>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         env,
@@ -191,7 +217,7 @@ mod tests {
     const PULL_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x13";
     const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x35";
     const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
-    const PULL_DATA: &[u8] = b"\0\r\n\x1a\xff";
+    pub(crate) const PULL_DATA: &[u8] = b"\0\r\n\x1a\xff";
     const PUSH_SIZE: u64 = 0x01_0203_0405;
 
     #[test]
@@ -211,9 +237,9 @@ mod tests {
             assert!(crate::control::is_unsupported_hello(&error));
             process::exit(0);
         }
-        if mode == "pull-agent" {
+        if matches!(mode.as_str(), "pull-agent" | "pull-agent-fail") {
             crate::windows_volume::serve_test_pull(PULL_DATA)?;
-            process::exit(0);
+            process::exit(i32::from(mode == "pull-agent-fail"));
         }
         let mut request = [0; 10];
         stdin.read_exact(&mut request)?;
@@ -288,20 +314,41 @@ mod tests {
         process::exit(if mode == "fail" { 1 } else { 0 });
     }
 
+    pub(crate) fn run_pull_agent(
+        mode: &str,
+        attempt: Attempt,
+        operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<io::Result<()>> {
+        with_peer(mode, |child, greeting| {
+            let ((), shutdown) =
+                exchange(child, greeting, Some((Transfer::Pull, attempt)), operation)?;
+            Ok(shutdown)
+        })
+    }
+
     fn run_with<T>(
         mode: &str,
         transfer: Transfer,
         operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<T>,
     ) -> io::Result<(T, io::Result<()>)> {
+        run_with_attempt(mode, transfer, ATTEMPT, operation)
+    }
+
+    pub(crate) fn run_with_attempt<T, E: From<io::Error>>(
+        mode: &str,
+        transfer: Transfer,
+        attempt: Attempt,
+        operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
+    ) -> Result<(T, io::Result<()>), E> {
         with_peer(mode, |child, greeting| {
-            exchange(child, greeting, Some((transfer, ATTEMPT)), operation)
+            exchange(child, greeting, Some((transfer, attempt)), operation)
         })
     }
 
-    fn with_peer<T>(
+    fn with_peer<T, E: From<io::Error>>(
         mode: &str,
-        operation: impl FnOnce(Child, Instant) -> io::Result<T>,
-    ) -> io::Result<T> {
+        operation: impl FnOnce(Child, Instant) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut child = Child::spawn(
             &Account::current()?,
             &env::current_exe()?,
@@ -497,7 +544,7 @@ mod tests {
             recovery::checkpoint::{batch::Request, confirmation},
         };
 
-        let ((), shutdown) = run_with("pull-agent", Transfer::Pull, |mut input, mut output| {
+        run_pull_agent("pull-agent", ATTEMPT, |mut input, mut output| {
             let attempt = ATTEMPT;
             crate::control::initiate_pull(&mut input, &mut output, attempt, "data")?;
             let bytes = wire::read(&mut input, attempt, 2, None).unwrap();
@@ -523,8 +570,7 @@ mod tests {
             output.write_all(b"DONE")?;
             output.write_all(digest.as_bytes())?;
             output.flush()
-        })?;
-        shutdown
+        })?
     }
 
     #[test]
@@ -551,3 +597,6 @@ mod tests {
 
 #[cfg(test)]
 mod push_tests;
+
+#[cfg(test)]
+pub(crate) use tests::{PULL_DATA, run_pull_agent};

@@ -11,11 +11,14 @@ mod listing;
 #[cfg(windows)]
 pub use native::{
     AgentConfiguration, AgentDirectoryError, ChildKind, IndexChain, InspectError, LockedJob,
-    LockedReceiverParent, OpenPushError, ParentLock, PendingJob, PlanPushError,
+    LockedReceiverParent, OpenPullError, OpenPushError, ParentLock, PendingJob, PlanPushError,
     PrepareInspectError, PreparedPush, ProfileChain, ProfileError, ProfileLocation,
-    TransferPushError, VolumeRoot, inspect_local_destination, inspect_over_ssh, open_child,
-    open_private_child,
+    PullDestinationChain, RecoverPullError, RecoveredPull, ResumePull, ResumePullError,
+    StartedPull, TransferPushError, VolumeRoot, inspect_local_destination, inspect_over_ssh,
+    open_child, open_private_child,
 };
+#[cfg(windows)]
+pub use native::{NewPull, NewPullError};
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
@@ -72,12 +75,14 @@ mod native {
     #[cfg(test)]
     pub(crate) use child::tests::serve_test_pull;
     mod child;
+    mod new_pull;
     mod staging;
     pub use child::{
         ChildKind, SourceStamp, StageFile, create_private_file, open_child, open_private_child,
         recheck_final,
     };
     pub use child::{create_metadata_directory, open_metadata_directory};
+    pub use new_pull::{NewPull, NewPullError};
 
     use super::capacity::FullSizeInformation;
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
@@ -86,9 +91,10 @@ mod native {
         control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Refusal, Remote},
         job_format::{self, JobState},
         layout::Layout,
+        manifest::Manifest,
         recovery::{
             checkpoint::{
-                batch::Attempt,
+                batch::{Attempt, ReceiveError},
                 publication::{
                     self, journal_io,
                     stage_record::{self, ReceiverHeader},
@@ -244,14 +250,75 @@ mod native {
         let Some(directory) = parts.next_back() else {
             return child::require_absent(anchor, leaf);
         };
+        let ancestors = open_ancestors(anchor, parts)?;
+        let held = ancestors.last().map_or(anchor, AsHandle::as_handle);
+        let parent = open_private_child(held, directory, ChildKind::Directory, account)?;
+        child::require_absent(parent.as_handle(), leaf)
+    }
+
+    fn open_ancestors<'n>(
+        anchor: BorrowedHandle<'_>,
+        parts: impl Iterator<Item = &'n str>,
+    ) -> io::Result<Vec<File>> {
         let mut ancestors = Vec::<File>::new();
         for part in parts {
             let parent = ancestors.last().map_or(anchor, AsHandle::as_handle);
             ancestors.push(open_child(parent, part, ChildKind::Directory)?);
         }
-        let held = ancestors.last().map_or(anchor, AsHandle::as_handle);
-        let parent = open_private_child(held, directory, ChildKind::Directory, account)?;
-        child::require_absent(parent.as_handle(), leaf)
+        Ok(ancestors)
+    }
+
+    /// The volume root and directories held above a local pull destination's parent.
+    pub struct PullDestinationChain {
+        root: VolumeRoot,
+        ancestors: Vec<File>,
+        parent: String,
+        leaf: String,
+    }
+
+    impl PullDestinationChain {
+        /// Hold every directory above the destination's parent. A file
+        /// directly under the volume root is `InvalidInput`.
+        pub fn open(destination: &job_format::WindowsPullDestination) -> io::Result<Self> {
+            let (drive, name) = crate::windows_path::resolve_local(destination.path())?
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let mut parts = name.split('/');
+            let leaf = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
+            let parent = parts.next_back().ok_or(io::ErrorKind::InvalidInput)?;
+            let root = VolumeRoot::open(drive)?;
+            let ancestors = open_ancestors(root.as_handle(), parts)?;
+            Ok(Self {
+                root,
+                ancestors,
+                parent: parent.to_owned(),
+                leaf: leaf.to_owned(),
+            })
+        }
+
+        pub fn leaf(&self) -> &str {
+            &self.leaf
+        }
+
+        /// Lock the private destination parent without waiting. Its `.lucifer/lock`
+        /// must already exist. Contention is `WouldBlock`.
+        pub fn lock<'a>(&'a self, account: &'a Account) -> io::Result<LockedReceiverParent<'a>> {
+            LockedReceiverParent::open(self.anchor(), &self.parent, account)
+        }
+
+        /// Lock the existing private parent for a new pull. Create missing
+        /// `.lucifer/lock` metadata as needed. Contention is `WouldBlock`.
+        pub fn lock_for_new_pull<'a>(
+            &'a self,
+            account: &'a Account,
+        ) -> io::Result<LockedReceiverParent<'a>> {
+            LockedReceiverParent::open_or_create(self.anchor(), &self.parent, account)
+        }
+
+        fn anchor(&self) -> BorrowedHandle<'_> {
+            self.ancestors
+                .last()
+                .map_or(self.root.as_handle(), AsHandle::as_handle)
+        }
     }
 
     /// An existing private destination parent and its locked metadata directory.
@@ -270,6 +337,11 @@ mod native {
         Recovery,
         Query,
         FinishPull,
+    }
+
+    enum ReceiverMetadata {
+        Existing,
+        Initialize,
     }
 
     fn append_receipt(
@@ -305,8 +377,46 @@ mod native {
             name: &'a str,
             account: &'a Account,
         ) -> io::Result<Self> {
+            Self::acquire(anchor, name, account, ReceiverMetadata::Existing)
+        }
+
+        /// Like [`Self::open`], but create a missing private `.lucifer` and
+        /// empty `lock` under the existing private parent. Existing entries
+        /// pass the same checks as `open` and are never replaced. A failed
+        /// check can leave a created entry behind empty.
+        pub fn open_or_create(
+            anchor: BorrowedHandle<'a>,
+            name: &'a str,
+            account: &'a Account,
+        ) -> io::Result<Self> {
+            Self::acquire(anchor, name, account, ReceiverMetadata::Initialize)
+        }
+
+        fn acquire(
+            anchor: BorrowedHandle<'a>,
+            name: &'a str,
+            account: &'a Account,
+            mode: ReceiverMetadata,
+        ) -> io::Result<Self> {
             let parent = open_private_child(anchor, name, ChildKind::Directory, account)?;
-            let metadata = open_metadata_directory(parent.as_handle(), account)?;
+            let metadata = match mode {
+                ReceiverMetadata::Existing => open_metadata_directory(parent.as_handle(), account)?,
+                ReceiverMetadata::Initialize => {
+                    let metadata = match create_metadata_directory(parent.as_handle(), account) {
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            open_metadata_directory(parent.as_handle(), account)?
+                        }
+                        created => created?,
+                    };
+                    match create_private_file(metadata.as_handle(), ParentLock::NAME, account) {
+                        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                            return Err(error);
+                        }
+                        _ => {}
+                    }
+                    metadata
+                }
+            };
             let lock = ParentLock::try_acquire_checked(parent.as_handle(), &metadata, account)?;
             let id = child::ntfs_identity(&parent)?;
             let held = Self {
@@ -497,6 +607,48 @@ mod native {
             }
             recheck_final(self.parent(), header.binding.final_name, file, self.account)?;
             Ok(true)
+        }
+
+        fn classify_pull(&self, request: &Binding<'_>) -> Result<StartedPull, readback::Error> {
+            use readback::Error::Io;
+            self.recheck().map_err(Io)?;
+            let name = format!("job-{:032x}", request.job);
+            if child::absent(self.metadata(), &name).map_err(Io)? {
+                let empty = child::absent(self.parent(), request.final_name).map_err(Io)?;
+                self.recheck().map_err(Io)?;
+                return Ok(if empty {
+                    StartedPull::NoJournal
+                } else {
+                    StartedPull::Publication(Action::Unknown)
+                });
+            }
+            let (bytes, file) = self.read_job(request.job).map_err(Io)?;
+            if !journal_io::current_journal(&file).map_err(Io)? {
+                return Ok(StartedPull::Publication(Action::Unknown));
+            }
+            let (header, replay) = self.replay(&bytes, request).map_err(Io)?;
+            if replay.publication == receiver::Publication::Staging {
+                let stage =
+                    child::inspect_stage(self.parent(), header.name, self.account).map_err(Io)?;
+                let stage_id = stage
+                    .as_ref()
+                    .map(child::ntfs_identity)
+                    .transpose()
+                    .map_err(Io)?;
+                if stage_id == Some(header.identity)
+                    && child::absent(self.parent(), request.final_name).map_err(Io)?
+                {
+                    self.recheck().map_err(Io)?;
+                    return Ok(StartedPull::Staging);
+                }
+            }
+            self.inspect_publication(
+                &header,
+                replay.publication,
+                request,
+                PublicationCheck::Recovery,
+            )
+            .map(|(action, _)| StartedPull::Publication(action))
         }
 
         fn inspect_publication(
@@ -760,6 +912,76 @@ mod native {
         file: File,
     }
 
+    /// The parent lock is released after inspection. Reopen and recheck
+    /// under that lock before applying any recovery action.
+    #[derive(Debug, PartialEq, Eq)]
+    #[must_use]
+    pub enum StartedPull {
+        /// Neither the job journal nor the final name exists. This never authorizes resend.
+        NoJournal,
+        /// The current bound journal is still staging, its stage matches the
+        /// saved identity, and the final name does not exist.
+        Staging,
+        /// Anything else, as recovery inspection reads it. An expired journal is `Unknown`.
+        Publication(Action),
+    }
+
+    impl StartedPull {
+        fn require_staging(self) -> Result<(), ResumePullError> {
+            match self {
+                Self::Staging => Ok(()),
+                other => Err(ResumePullError::NotStaging(other)),
+            }
+        }
+    }
+
+    pub enum RecoveredPull<'j, 'r> {
+        Resume(ResumePull<'j, 'r>),
+        Completed {
+            job: u128,
+            digest: crate::manifest::Digest,
+        },
+    }
+
+    #[derive(Debug)]
+    pub enum RecoverPullError {
+        Resume(ResumePullError),
+        Finish(publication::Error),
+    }
+
+    /// A started pull with a fresh attempt for request 1.
+    pub struct ResumePull<'j, 'r> {
+        job: &'r PendingJob<'j>,
+        destination: &'r job_format::WindowsPullDestination,
+        alias: &'r str,
+        principals: crate::push_binding::Principals<'r>,
+        remote: &'r str,
+        expected: Option<crate::manifest::Digest>,
+        attempt: Attempt,
+    }
+
+    /// The job keeps the index lock. Errors before `Resume` change no file.
+    #[derive(Debug)]
+    pub enum ResumePullError {
+        /// SSH setup or request 1 failed.
+        Handshake(io::Error),
+        /// The request, saved plan, parent lock or recovery inspection failed.
+        Classify(readback::Error),
+        Attempt(io::Error),
+        /// The job cannot resume. This never authorizes resend.
+        NotStaging(StartedPull),
+        /// Manifest 2 was unreadable.
+        Manifest(crate::manifest::wire::ReadError),
+        /// Manifest 2 differs from the saved plan.
+        SourceChanged,
+        /// Reopening the stage failed. Classify again before retrying.
+        Resume(crate::recovery::RecoveryError),
+        /// The transfer stopped after the stage reopened. Classify again before retrying.
+        Receive(ReceiveError),
+        /// CONF 3, publication or DONE 3 failed, as the inner error says.
+        Commit(publication::StdioError),
+    }
+
     #[must_use = "dropping the pending job releases the index lock"]
     pub struct PendingJob<'a> {
         index: LockedJob<'a>,
@@ -772,6 +994,12 @@ mod native {
         Index(io::Error),
         HashConflict { started: bool },
         SavedPushMismatch,
+    }
+
+    #[derive(Debug)]
+    pub enum OpenPullError {
+        Index(io::Error),
+        HashConflict { started: bool },
     }
 
     #[derive(Debug)]
@@ -929,6 +1157,93 @@ mod native {
         }
     }
 
+    impl From<io::Error> for ResumePullError {
+        fn from(error: io::Error) -> Self {
+            Self::Handshake(error)
+        }
+    }
+
+    impl ResumePull<'_, '_> {
+        /// Resume over SSH. The inner result reports shutdown after completion.
+        pub fn transfer_over_ssh(self) -> Result<io::Result<()>, ResumePullError> {
+            let ((), shutdown) = crate::ssh::transfer(
+                self.job.index.account,
+                self.alias,
+                crate::control::progress::Transfer::Pull,
+                self.attempt,
+                |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),
+            )?;
+            Ok(shutdown)
+        }
+
+        fn transfer_over_stdio(
+            self,
+            input: &mut impl io::Read,
+            output: &mut impl Write,
+        ) -> Result<(), ResumePullError> {
+            crate::control::initiate_pull(input, output, self.attempt, self.remote)?;
+            self.receive_over_stdio(input, output)
+        }
+
+        pub fn attempt(&self) -> Attempt {
+            self.attempt
+        }
+
+        pub fn saved_job_and_digest(
+            &self,
+        ) -> Result<(u128, crate::manifest::Digest), ResumePullError> {
+            let plan = self
+                .job
+                .state()
+                .plan()
+                .and_then(|plan| plan.ok_or(io::ErrorKind::InvalidData.into()))
+                .map_err(|error| ResumePullError::Classify(readback::Error::Io(error)))?;
+            Ok((self.job.id, *plan.manifest.file_digest()))
+        }
+
+        /// Supply the streams after request 1. Under a fresh parent lock, accept
+        /// only revalidated staging and a manifest 2 equal to the saved plan
+        /// before reopening the stage, then receive and commit with completion 3.
+        pub fn receive_over_stdio(
+            self,
+            input: &mut impl io::Read,
+            output: &mut impl Write,
+        ) -> Result<(), ResumePullError> {
+            let attempt = self.attempt;
+            self.job
+                .with_started_pull(
+                    self.destination,
+                    self.alias,
+                    self.principals,
+                    self.remote,
+                    self.expected,
+                    |held, request, manifest| {
+                        held.classify_pull(request)
+                            .map_err(ResumePullError::Classify)?
+                            .require_staging()?;
+                        let canonical = crate::manifest::wire::read(input, attempt, 2, None)
+                            .map_err(ResumePullError::Manifest)?;
+                        if canonical != manifest.canonical() {
+                            return Err(ResumePullError::SourceChanged);
+                        }
+                        held.resume_receiver(request, attempt.nonce)
+                            .map_err(ResumePullError::Resume)?
+                            .receive_all(manifest, &mut *input, &mut *output)
+                            .map_err(ResumePullError::Receive)?
+                            .commit_over_stdio(
+                                manifest,
+                                request.expected.as_ref(),
+                                3,
+                                input,
+                                output,
+                            )
+                            .map_err(ResumePullError::Commit)
+                    },
+                )
+                .map_err(|error| ResumePullError::Classify(readback::Error::Io(error)))?
+        }
+    }
+
     impl<'j> PendingJob<'j> {
         pub fn job(&self) -> u128 {
             self.id
@@ -972,21 +1287,202 @@ mod native {
             })
         }
 
+        /// Query a started pull under the held index lock. The destination
+        /// parent lock lasts only for this call and is released on return,
+        /// so reopen and recheck the files before applying the action.
+        /// Contention on that lock is `WouldBlock`. This creates nothing.
+        pub fn query_started_pull(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<Action, readback::Error> {
+            self.with_started_pull(
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                |held, request, _| held.query_publication(request),
+            )
+            .map_err(readback::Error::Io)?
+        }
+
+        /// Finish a started pull under the held index lock, as `finish_pull`
+        /// does under the destination parent lock taken for this call.
+        /// Contention on that lock is `Unknown(WouldBlock)`, and a saved plan
+        /// that differs from the request is `Unknown(AlreadyExists)`.
+        pub fn finish_started_pull(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<Action, publication::Error> {
+            self.finish_started_pull_with_digest(destination, alias, principals, remote, expected)
+                .map(|(action, _)| action)
+        }
+
+        fn finish_started_pull_with_digest(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<(Action, crate::manifest::Digest), publication::Error> {
+            self.with_started_pull(
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                |held, request, manifest| {
+                    held.finish_pull(request)
+                        .map(|action| (action, *manifest.file_digest()))
+                },
+            )
+            .map_err(publication::Error::Unknown)?
+        }
+
+        /// Resume only a matching stage. Recheck publication under the parent lock
+        /// before reporting the saved digest. A missing journal never permits resend.
+        pub fn recover_started_pull<'r>(
+            &'r self,
+            destination: &'r job_format::WindowsPullDestination,
+            alias: &'r str,
+            principals: crate::push_binding::Principals<'r>,
+            remote: &'r str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<RecoveredPull<'j, 'r>, RecoverPullError> {
+            use ResumePullError::NotStaging;
+            use StartedPull::Publication;
+
+            match self.resume_started_pull(destination, alias, principals, remote, expected) {
+                Ok(resume) => return Ok(RecoveredPull::Resume(resume)),
+                Err(NotStaging(Publication(Action::Completed | Action::FinishSync))) => {}
+                Err(error) => return Err(RecoverPullError::Resume(error)),
+            }
+            let (action, digest) = self
+                .finish_started_pull_with_digest(destination, alias, principals, remote, expected)
+                .map_err(RecoverPullError::Finish)?;
+            match action {
+                Action::Completed => Ok(RecoveredPull::Completed {
+                    job: self.id,
+                    digest,
+                }),
+                other => Err(RecoverPullError::Resume(NotStaging(Publication(other)))),
+            }
+        }
+
+        /// Classify a started pull for retry under the held index lock and a
+        /// destination parent lock taken for this call, with the same request
+        /// checks as `query_started_pull`. The job retains the index lock.
+        pub fn classify_started_pull(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<StartedPull, readback::Error> {
+            self.with_started_pull(
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                |held, request, _| held.classify_pull(request),
+            )
+            .map_err(readback::Error::Io)?
+        }
+
+        /// Draw a fresh attempt only for a matching staging job. Release the
+        /// parent lock before connecting and recheck staging on receipt.
+        pub fn resume_started_pull<'r>(
+            &'r self,
+            destination: &'r job_format::WindowsPullDestination,
+            alias: &'r str,
+            principals: crate::push_binding::Principals<'r>,
+            remote: &'r str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<ResumePull<'j, 'r>, ResumePullError> {
+            self.classify_started_pull(destination, alias, principals, remote, expected)
+                .map_err(ResumePullError::Classify)?
+                .require_staging()?;
+            Ok(ResumePull {
+                job: self,
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                attempt: self.new_attempt().map_err(ResumePullError::Attempt)?,
+            })
+        }
+
+        fn with_started_pull<T>(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+            f: impl FnOnce(&LockedReceiverParent<'_>, &Binding<'_>, &Manifest<'_>) -> T,
+        ) -> io::Result<T> {
+            let JobState::Started(bytes) = &self.state else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            if self.index.name != job_name(&destination.request(alias, remote)) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let plan = crate::recovery::journal::header::decode(bytes)?;
+            let chain = PullDestinationChain::open(destination)?;
+            let held = chain.lock(self.index.account)?;
+            let request = Binding {
+                job: self.id,
+                initiator: principals.initiator,
+                agent: principals.agent,
+                direction: Direction::Pull,
+                source: remote.as_bytes(),
+                parent: held.parent_id(),
+                final_name: chain.leaf(),
+                manifest_id: plan.manifest.id(),
+                expected,
+                no_replace: true,
+            };
+            if plan.binding != request {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            self.index.recheck()?;
+            Ok(f(&held, &request, &plan.manifest))
+        }
+
         /// Supply the authenticated binding. Saving a plan does not authorize a start.
         pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
+            self.save_plan_locked(binding, canonical)?;
+            Ok(self)
+        }
+
+        fn save_plan_locked(&mut self, binding: &Binding, canonical: &[u8]) -> io::Result<()> {
             self.state
                 .save_plan(self.id, binding, canonical, |bytes| match bytes {
                     Some(bytes) => self.index.append(bytes),
                     None => self.index.recheck(),
-                })?;
-            Ok(self)
+                })
         }
 
         /// Keep the returned lock through transfer. Query a started job before retrying.
         pub fn record_start(mut self) -> io::Result<Self> {
-            self.state
-                .record_start(|marker| self.index.append(marker))?;
+            self.record_start_locked()?;
             Ok(self)
+        }
+
+        fn record_start_locked(&mut self) -> io::Result<()> {
+            self.state.record_start(|marker| self.index.append(marker))
         }
 
         pub fn plan_push(
@@ -1231,6 +1727,32 @@ mod native {
                     .check_saved_push(job.id, &source.source_id(), remote, expected, &plan)
                     .map_err(|_| OpenPushError::SavedPushMismatch)?;
             }
+            Ok((job, retry))
+        }
+
+        /// Lock a pull for a validated alias and remote path without opening the destination.
+        /// On Query, check the saved binding against the authenticated request and
+        /// reconcile the local destination before contacting the sender.
+        pub fn open_pull<'a>(
+            &'a self,
+            account: &'a Account,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<(PendingJob<'a>, job_format::Retry), OpenPullError> {
+            let job = self
+                .open_pending_job(account, &destination.request(alias, remote))
+                .map_err(OpenPullError::Index)?;
+            let retry = job.state.retry(expected).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    OpenPullError::HashConflict {
+                        started: matches!(job.state, JobState::Started(_)),
+                    }
+                } else {
+                    OpenPullError::Index(error)
+                }
+            })?;
             Ok((job, retry))
         }
 

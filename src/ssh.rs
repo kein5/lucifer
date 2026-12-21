@@ -123,10 +123,14 @@ fn system_ssh_ignores_environment() -> std::io::Result<()> {
 mod import;
 #[cfg(windows)]
 pub use import::fetch;
+#[cfg(all(windows, test))]
+pub(crate) use transfer::tests::run_with_attempt;
 #[cfg(windows)]
 mod transfer;
+#[cfg(all(windows, test))]
+pub(crate) use transfer::{PULL_DATA, run_pull_agent};
 #[cfg(windows)]
-pub(crate) use transfer::push;
+pub(crate) use transfer::{PushFailure, push};
 #[cfg(windows)]
 pub use transfer::{PushStatus, inspect, transfer};
 

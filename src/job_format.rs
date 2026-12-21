@@ -87,6 +87,27 @@ impl WindowsPushSource {
     }
 }
 
+/// Capture the absolute destination once per invocation for LRQ1 and the local open.
+#[cfg(any(windows, test))]
+pub struct WindowsPullDestination {
+    absolute: String,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsPullDestination {
+    pub fn resolve(local: &std::ffi::OsStr, cwd: &std::ffi::OsStr) -> io::Result<Self> {
+        windows_absolute_local(local, cwd).map(|absolute| Self { absolute })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        std::path::Path::new(&self.absolute)
+    }
+
+    pub fn request(&self, alias: &str, remote: &str) -> Vec<u8> {
+        copy_request(Direction::Pull, self.absolute.as_bytes(), alias, remote)
+    }
+}
+
 pub fn record(id: [u8; 16], request: &[u8]) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend(id);
@@ -290,9 +311,9 @@ mod tests {
         let expected =
             b"LRQ1\x02\0\0\0\0\0\0\0\x08D:/a/\xe7\x8c\xab\0\0\0\0\0\0\0\x01h\0\0\0\0\0\0\0\x02in";
         for local in [r"d:\a\猫", "D:/a/猫", r".\猫"] {
-            let absolute = windows_absolute_local(local.as_ref(), r"d:\a".as_ref()).unwrap();
-            let bytes = copy_request(Direction::Pull, absolute.as_bytes(), "h", "in");
-            assert_eq!(bytes, expected);
+            let pull = WindowsPullDestination::resolve(local.as_ref(), r"d:\a".as_ref()).unwrap();
+            assert_eq!(pull.path(), std::path::Path::new("D:/a/猫"));
+            assert_eq!(pull.request("h", "in"), expected);
             let push = WindowsPushSource::resolve(local.as_ref(), r"d:\a".as_ref()).unwrap();
             let mut pushed = expected.to_vec();
             pushed[4] = 1;

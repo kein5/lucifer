@@ -86,11 +86,11 @@ pub fn initiate(
     negotiate(&mut input, &mut output, HELLO, request, UNSUPPORTED)
 }
 
-/// Use an attempt from a pending job that has not started. Bind the same remote
-/// source and attempt when receiving the file.
+/// Use a fresh attempt for a new pull or a pull cleared to resume by recovery.
+/// After acceptance, use the same streams, remote source and attempt to receive the file.
 #[cfg_attr(
     target_os = "linux",
-    doc = "After this succeeds, pass the same streams to [`crate::initiator::AuthenticatedPull::receive_over_stdio`]."
+    doc = "Use [`crate::initiator::AuthenticatedPull::receive_over_stdio`] or [`crate::initiator::ResumedPull::receive_over_stdio`]."
 )]
 pub fn initiate_pull(
     input: &mut impl Read,
@@ -184,7 +184,9 @@ const REFUSALS: [(u8, &str); 3] = [
     ),
     (
         INVALID_ROOT,
-        "remote .xfer-agent/root must belong to the SSH user with mode 0700",
+        "remote .xfer-agent/root must belong to the SSH user. \
+         On Linux, use mode 0700. On Windows, use a protected DACL with one \
+         non-inheriting entry granting the SSH user full control.",
     ),
     (
         NO_PARENT,
@@ -459,6 +461,16 @@ mod pull_tests {
         write_frame(&mut agent, status)?;
         let mut sent = Vec::new();
         initiate_pull(&mut agent.as_slice(), &mut sent, ATTEMPT, "data").map(|()| sent)
+    }
+
+    #[test]
+    fn invalid_root_refusal_explains_permissions_for_both_hosts() {
+        let error = pull_from(PULL_HELLO, &reply(ATTEMPT, 11)).unwrap_err();
+        let message = refusal(&error).unwrap();
+        assert!(message.contains("SSH user"));
+        assert!(message.contains("Linux") && message.contains("mode 0700"));
+        assert!(message.contains("Windows") && message.contains("protected DACL"));
+        assert!(message.contains("non-inheriting") && message.contains("full control"));
     }
 
     #[test]
