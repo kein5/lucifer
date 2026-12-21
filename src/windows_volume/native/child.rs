@@ -3368,6 +3368,7 @@ pub(super) mod tests {
         let RecoveredPull::Resume(resume) = recover().unwrap() else {
             panic!("staging job should resume");
         };
+        assert_eq!(resume.saved_job_and_digest().unwrap(), (id, digest));
         let attempt = resume.attempt();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let mut sent = Vec::new();

@@ -1189,6 +1189,18 @@ mod native {
             self.attempt
         }
 
+        pub fn saved_job_and_digest(
+            &self,
+        ) -> Result<(u128, crate::manifest::Digest), ResumePullError> {
+            let plan = self
+                .job
+                .state()
+                .plan()
+                .and_then(|plan| plan.ok_or(io::ErrorKind::InvalidData.into()))
+                .map_err(|error| ResumePullError::Classify(readback::Error::Io(error)))?;
+            Ok((self.job.id, *plan.manifest.file_digest()))
+        }
+
         /// Supply the streams after request 1. Under a fresh parent lock, accept
         /// only revalidated staging and a manifest 2 equal to the saved plan
         /// before reopening the stage, then receive and commit with completion 3.
