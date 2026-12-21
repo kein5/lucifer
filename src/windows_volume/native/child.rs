@@ -3862,25 +3862,28 @@ pub(super) mod tests {
         let attempt = pull.attempt();
         let encoded = manifest::encode(Layout::new(3).unwrap(), &digest, &[digest]).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
-        let mut sent = Vec::new();
-        chunk::request(
-            &mut sent,
-            Request {
+        let exchange = |attempt, mut replies: Vec<u8>| {
+            let mut sent = Vec::new();
+            chunk::request(
+                &mut sent,
+                Request {
+                    attempt,
+                    number: 1,
+                    index: 0,
+                },
+            )
+            .unwrap();
+            wire::write(&mut replies, attempt, 2, &manifest).unwrap();
+            replies.extend([&sent[4..], &3u32.to_be_bytes(), b"abc"].concat());
+            let confirmed = SourceConfirmation {
                 attempt,
-                number: 1,
-                index: 0,
-            },
-        )
-        .unwrap();
-        let mut replies = accepted(attempt);
-        wire::write(&mut replies, attempt, 2, &manifest).unwrap();
-        replies.extend([&sent[4..], &3u32.to_be_bytes(), b"abc"].concat());
-        let confirmed = SourceConfirmation {
-            attempt,
-            manifest_id: manifest.id(),
+                manifest_id: manifest.id(),
+            };
+            confirmation::write(&mut replies, 3, confirmed).unwrap();
+            chunk::finish(&mut sent, attempt, 1).unwrap();
+            (sent, replies)
         };
-        confirmation::write(&mut replies, 3, confirmed).unwrap();
-        chunk::finish(&mut sent, attempt, 1).unwrap();
+        let (sent, replies) = exchange(attempt, accepted(attempt));
         let mut input = replies.as_slice();
         let result = pull.transfer_over_stdio(&mut input, &mut output);
         assert_eq!(result.unwrap(), digest);
@@ -3933,6 +3936,39 @@ pub(super) mod tests {
             Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read(path.join("destination/file")).unwrap(), b"abc");
+
+        let lost = WindowsPullDestination::resolve(r"destination\lost".as_ref(), path.as_os_str())
+            .unwrap();
+        let open_lost = || {
+            chain
+                .open_pull(&account, &lost, "host", "out/file", None)
+                .unwrap()
+        };
+        let pull = open_lost()
+            .0
+            .new_pull(&lost, "host", principals, "out/file", None)
+            .unwrap();
+        let attempt = pull.attempt();
+        let (sent, replies) = exchange(attempt, Vec::new());
+        let mut written = vec![0; sent.len()];
+        let mut input = replies.as_slice();
+        let (lock, result) = pull.receive_over_stdio(&mut input, &mut written.as_mut_slice());
+        assert!(matches!(
+            result,
+            Err(NewPullError::Published { digest: found, source })
+                if found == digest && source.kind() == io::ErrorKind::WriteZero
+        ));
+        assert!(input.is_empty());
+        assert_eq!(written, sent);
+        drop(lock);
+        let (job, retry) = open_lost();
+        assert_eq!(retry, Retry::Query);
+        assert_eq!(
+            job.query_started_pull(&lost, "host", principals, "out/file", None)
+                .unwrap(),
+            Action::Completed
+        );
+        assert_eq!(fs::read(path.join("destination/lost")).unwrap(), b"abc");
     }
 
     fn set_acl(path: &Path, extra: &str) {
