@@ -2,16 +2,41 @@
 
 use lucifer_xfer::{
     windows_account::Account,
+    windows_acl::require_private_acl,
     windows_pipe::{child_stdin, child_stdout},
 };
 use std::{
     io::{ErrorKind, Read, Write},
+    os::windows::io::{AsHandle, AsRawHandle, RawHandle},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
 const WATCHDOG: Duration = Duration::from_secs(5);
+
+#[test]
+fn child_handles_are_private_and_start_non_inheritable() {
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetHandleInformation(handle: RawHandle, flags: *mut u32) -> i32;
+    }
+
+    let account = Account::current().unwrap();
+    let (_writer, stdin) = child_stdin(&account).unwrap();
+    let (_reader, stdout) = child_stdout(&account).unwrap();
+    for file in [stdin, stdout] {
+        require_private_acl(file.as_handle(), &account).unwrap();
+        let mut flags = 0;
+        // SAFETY: The file owns the handle and flags is a live DWORD.
+        assert_ne!(
+            unsafe { GetHandleInformation(file.as_raw_handle(), &mut flags) },
+            0
+        );
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
+}
 
 #[test]
 fn both_directions_preserve_every_byte() {
@@ -42,17 +67,23 @@ fn cancelled_read_does_not_consume_the_next_byte() {
         let deadline = Instant::now() + Duration::from_millis(20);
         let error = reader.read(&mut [0], deadline).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
-        send.send(reader).unwrap();
+        send.send(()).unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            reader.read(&mut byte, Instant::now() + WATCHDOG).unwrap(),
+            1
+        );
+        assert_eq!(byte, *b"x");
+        send.send(()).unwrap();
     });
-    let mut reader = recv.recv_timeout(WATCHDOG).unwrap();
-    worker.join().unwrap();
-    stdout.write_all(b"x").unwrap();
-    let mut byte = [0];
+    recv.recv_timeout(WATCHDOG).unwrap();
     assert_eq!(
-        reader.read(&mut byte, Instant::now() + WATCHDOG).unwrap(),
-        1
+        recv.recv_timeout(Duration::from_millis(20)),
+        Err(mpsc::RecvTimeoutError::Timeout)
     );
-    assert_eq!(byte, *b"x");
+    stdout.write_all(b"x").unwrap();
+    recv.recv_timeout(WATCHDOG).unwrap();
+    worker.join().unwrap();
 }
 
 #[test]

@@ -26,6 +26,7 @@ const PIPE_BYTE_MODE: u32 = 0;
 const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x8;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 const OPEN_EXISTING: u32 = 3;
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 const SECURITY_ANONYMOUS: u32 = 0;
@@ -36,7 +37,7 @@ const ERROR_IO_PENDING: i32 = 997;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 0x102;
 const INFINITE: u32 = u32::MAX;
-const STATUS_PENDING: usize = 0x103;
+const STATUS_PENDING: u32 = 0x103;
 
 #[repr(C)]
 struct SecurityAttributes {
@@ -143,7 +144,11 @@ pub fn child_stdin(account: &Account) -> io::Result<(ParentWriter, File)> {
 /// Create the child's stdout. The returned file is synchronous and
 /// non-inheritable. Supply an inheritable duplicate in the child's handle list.
 pub fn child_stdout(account: &Account) -> io::Result<(ParentReader, File)> {
-    let (endpoint, child) = pair(account, PIPE_ACCESS_INBOUND, GENERIC_WRITE)?;
+    let (endpoint, child) = pair(
+        account,
+        PIPE_ACCESS_INBOUND,
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+    )?;
     Ok((ParentReader(endpoint), child))
 }
 
@@ -368,7 +373,7 @@ fn drain(pipe: RawHandle, operation: *mut Overlapped) -> io::Result<usize> {
         // SAFETY: This is HasOverlappedIoCompleted. The kernel stores the
         // final status before it signals, so the read sees completion.
         let status = unsafe { (&raw const (*operation).internal).read_volatile() };
-        if status != STATUS_PENDING {
+        if status as u32 != STATUS_PENDING {
             return Err(error);
         }
         // Only the wait failed. The operation is still live, so poll it.
