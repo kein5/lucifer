@@ -1777,6 +1777,118 @@ mod tests {
     }
 
     #[test]
+    fn repaired_batch_requires_both_flushes_before_ack() -> io::Result<()> {
+        use super::super::staging::Flush;
+        use crate::recovery::checkpoint::Coordinator;
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                checkpoint::batch::{Attempt, Error},
+                journal::{self, receiver::Publication},
+                reconcile::{Binding, Direction},
+            },
+            windows_volume::LockedReceiverParent,
+        };
+
+        const CHILD: &str = "LUCIFER_TEST_BATCH_FLUSH";
+        const POINT: &str = "LUCIFER_TEST_BATCH_POINT";
+        let account = Account::current()?;
+        for (point, failure, generation, recorded) in [
+            ("data", Flush::Data, 2, &[][..]),
+            ("journal", Flush::Journal, 3, &[0][..]),
+        ] {
+            if std::env::var_os(CHILD).is_some() && std::env::var(POINT).unwrap() != point {
+                continue;
+            }
+            let (scratch, anchor) = receiver_fixture(&format!("batch-{point}"), CHILD, &account)?;
+            let open = || LockedReceiverParent::open(anchor.as_handle(), "destination", &account);
+            let held = open()?;
+            let parent = *held.parent_id();
+            let layout = Layout::new(1).unwrap();
+            let digest = *blake3::hash(b"a").as_bytes();
+            let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            let request = Binding {
+                job: 1,
+                initiator: b"alice",
+                agent: b"bob",
+                direction: Direction::Push,
+                source: b"source",
+                parent: &parent,
+                final_name: "result",
+                manifest_id: manifest.id(),
+                expected: None,
+                no_replace: true,
+            };
+            if scratch.is_none() {
+                let attempt = Attempt {
+                    job: request.job,
+                    nonce: 42,
+                };
+                let calls = std::sync::Mutex::new(Vec::new());
+                let before_sync = |step| {
+                    calls.lock().unwrap().push(step);
+                    if step == failure {
+                        return Err(io::ErrorKind::StorageFull.into());
+                    }
+                    Ok(())
+                };
+                let (mut store, map, generation) =
+                    held.resume_with_sync(&request, File::sync_all).unwrap();
+                store.before_checkpoint_sync = Some(&before_sync);
+                let mut receiver = Coordinator::new(store, map, generation, attempt.nonce);
+                let mut batch = receiver.batch(&manifest).unwrap();
+                let assignment = batch.request(attempt, 0).unwrap();
+                batch.receive(assignment, b"a").unwrap();
+                assert!(matches!(batch.finish(), Err(e) if e.kind() == io::ErrorKind::StorageFull));
+                let expected = match failure {
+                    Flush::Data => &[Flush::Data][..],
+                    Flush::Journal => &[Flush::Data, Flush::Journal][..],
+                };
+                assert_eq!(*calls.lock().unwrap(), expected);
+                assert_eq!(receiver.bitmap().missing().next(), Some(0));
+                assert!(matches!(receiver.batch(&manifest), Err(Error::Inactive)));
+                return Ok(());
+            }
+
+            {
+                let stage = StageFile::create(held.parent(), 0xab, &account)?;
+                stage.file().write_all(b"b")?;
+                stage.file().sync_all()?;
+                let name = format!("job-{:032x}", request.job);
+                let mut file = create_private_file(held.metadata(), &name, &account)?;
+                file.write_all(&stage.receiver_header(&request, &canonical)?)?;
+                file.write_all(&journal::encode(layout, 1, &[0])?)?;
+                file.sync_all()?;
+            }
+            drop(held);
+
+            let status = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("windows_volume::native::child::tests::repaired_batch_requires_both_flushes_before_ack")
+                .env(CHILD, std::process::id().to_string())
+                .env(POINT, point)
+                .status()?;
+            assert!(status.success());
+            let held = open()?;
+            super::require_absent(held.parent(), request.final_name)?;
+            let saved = held.read_journal(request.job)?;
+            let (_, replay) = held.replay(&saved, &request)?;
+            assert_eq!(replay.valid_end, saved.len());
+            assert_eq!(replay.publication, Publication::Staging);
+            assert_eq!(replay.checkpoints.generation, generation);
+            assert_eq!(replay.checkpoints.recorded, recorded);
+            let receiver = held.resume_receiver(&request, 43).unwrap();
+            assert_eq!(
+                receiver.bitmap().missing().next(),
+                (failure == Flush::Data).then_some(0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn job_locks_exclude_only_the_same_request_until_drop() {
         use super::super::ProfilePath;
 
