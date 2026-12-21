@@ -1906,7 +1906,6 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
     let account = Account::current()?;
     let file = account.profile().join(".xfer").join("received");
-    let destination = WindowsPullDestination::resolve(file.as_os_str(), OsStr::new(""))?;
     let data = b"remote";
     let digest = blake3::hash(data);
     let hash = Some(*digest.as_bytes());
@@ -1919,7 +1918,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     let layout = Layout::new(data.len() as u64).unwrap();
     let encoded = manifest::encode(layout, digest.as_bytes(), &[*digest.as_bytes()]).unwrap();
     let manifest = Manifest::parse(&encoded, None).unwrap();
-    let chunk_replies = |attempt| -> std::io::Result<Vec<u8>> {
+    let confirmed_replies = |attempt| -> std::io::Result<Vec<u8>> {
         let mut replies = Vec::new();
         wire::write(&mut replies, attempt, 2, &manifest)?;
         let mut request = Vec::new();
@@ -1937,6 +1936,14 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
             &mut Sender::new(&mut Cursor::new(data), &manifest, attempt),
         )
         .unwrap();
+        confirmation::write(
+            &mut replies,
+            3,
+            SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            },
+        )?;
         Ok(replies)
     };
 
@@ -2026,17 +2033,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     let mut report = Vec::new();
     let code = run_resume(resume_args, &mut report, |resume| {
         let attempt = resume.attempt();
-        let mut replies = chunk_replies(attempt).unwrap();
-        confirmation::write(
-            &mut replies,
-            3,
-            SourceConfirmation {
-                attempt,
-                manifest_id: manifest.id(),
-            },
-        )
-        .unwrap();
-
+        let replies = confirmed_replies(attempt).unwrap();
         resume.receive_over_stdio(&mut replies.as_slice(), &mut sink())?;
         Ok(Err(std::io::Error::other("shutdown")))
     });
@@ -2053,62 +2050,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     );
     assert_eq!(std::fs::read(resumed_file)?, data);
 
-    let open_new_pull = || {
-        let (job, retry) = chain
-            .open_pull(&account, &destination, "lab", "source", hash)
-            .unwrap();
-        assert_eq!(retry, Retry::Transfer);
-        job.new_pull(&destination, "lab", principals, "source", hash)
-            .unwrap()
-    };
-    let pull = open_new_pull();
-    let attempted = pull.attempt();
-    let old_hello = [&6u32.to_be_bytes()[..], b"XFER\x01\x01"].concat();
-    let mut output = Vec::new();
-    let code = write_new_pull(&mut output, Ok(pull), |pull| {
-        let (lock, result) = pull.initiate_over_stdio(&mut old_hello.as_slice(), &mut sink());
-        (lock, result.map(|digest| (digest, Ok(()))))
-    });
-    assert_eq!(code, ExitCode::from(8));
-    assert_eq!(
-        output,
-        format!(
-            "xfer: job {:032x}\nxfer: unsupported SSH agent protocol\n",
-            attempted.job
-        )
-        .as_bytes()
-    );
-    assert!(!file.try_exists()?);
-
-    let pull = open_new_pull();
-    let attempt = pull.attempt();
-    assert_eq!(attempt.job, attempted.job);
-    let mut replies = chunk_replies(attempt)?;
-    confirmation::write(
-        &mut replies,
-        3,
-        SourceConfirmation {
-            attempt,
-            manifest_id: manifest.id(),
-        },
-    )?;
-    let mut output = Vec::new();
-    let code = write_new_pull(&mut output, Ok(pull), |pull| {
-        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut sink());
-        assert_eq!(result.as_ref().unwrap(), digest.as_bytes());
-        (lock, result.map(|digest| (digest, Ok(()))))
-    });
-    assert_eq!(code, ExitCode::SUCCESS);
-    assert_eq!(
-        output,
-        format!(
-            "xfer: job {0:032x}\nxfer: completed: job {0:032x} {hash_arg}\n",
-            attempt.job
-        )
-        .as_bytes()
-    );
     drop(chain);
-
     let args = [
         "pull",
         "--hash",
@@ -2116,6 +2058,63 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         "lab:source",
         file.to_str().unwrap(),
     ];
+    let run_start = |old_peer: bool| {
+        let mut output = Vec::new();
+        let mut job = None;
+        let code = run(
+            args.into_iter().map(Into::into),
+            |destination, alias, name, expected| {
+                write_pull(
+                    &mut output,
+                    destination,
+                    alias,
+                    name,
+                    expected,
+                    |pull| {
+                        let attempt = pull.attempt();
+                        job = Some(attempt.job);
+                        let (lock, result) = if old_peer {
+                            let mut hello = b"\0\0\0\x06XFER\x01\x01".as_slice();
+                            pull.initiate_over_stdio(&mut hello, &mut sink())
+                        } else {
+                            let replies = confirmed_replies(attempt).unwrap();
+                            let received =
+                                pull.receive_over_stdio(&mut replies.as_slice(), &mut sink());
+                            assert_eq!(received.1.as_ref().unwrap(), digest.as_bytes());
+                            received
+                        };
+                        (lock, result.map(|digest| (digest, Ok(()))))
+                    },
+                    |_| panic!("unstarted pull must start"),
+                )
+            },
+        );
+        let job = job.unwrap_or_else(|| {
+            panic!(
+                "pull did not start ({code:?}): {}",
+                String::from_utf8_lossy(&output)
+            )
+        });
+        (code, output, job)
+    };
+
+    let (code, output, job) = run_start(true);
+    assert_eq!(code, ExitCode::from(8));
+    assert_eq!(
+        output,
+        format!("xfer: job {job:032x}\nxfer: unsupported SSH agent protocol\n").as_bytes()
+    );
+    assert!(!file.try_exists()?);
+
+    let (code, output, retried) = run_start(false);
+    assert_eq!(retried, job);
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        output,
+        format!("xfer: job {job:032x}\nxfer: completed: job {job:032x} {hash_arg}\n").as_bytes()
+    );
+    assert_eq!(std::fs::read(&file)?, data);
+
     let mut output = Vec::new();
     let code = run(
         args.into_iter().map(Into::into),
@@ -2139,7 +2138,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     );
     assert_eq!(
         output,
-        format!("xfer: completed: job {:032x} {hash_arg}\n", attempt.job).as_bytes()
+        format!("xfer: completed: job {job:032x} {hash_arg}\n").as_bytes()
     );
     assert_eq!(std::fs::read(file)?, data);
     Ok(())
