@@ -24,6 +24,8 @@ pub fn serve(mut input: impl Read, output: impl Write) -> io::Result<()> {
 #[derive(Debug)]
 pub(crate) enum AgentError {
     Exchange(io::Error),
+    Denied,
+    Prepare(io::Error),
     Plan(crate::sender::SourceError),
     Transfer(crate::sender::windows::StdioError),
 }

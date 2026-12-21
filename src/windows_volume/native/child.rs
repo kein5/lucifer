@@ -3712,10 +3712,7 @@ pub(super) mod tests {
             Ok((result, decoded, progress))
         };
         let (denied, bytes, progress) = serve(&exchange)?;
-        assert_eq!(
-            denied.unwrap_err().into_exchange().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assert!(matches!(denied, Err(AgentError::Denied)));
         assert_eq!(bytes, inner);
         assert!(progress.is_empty());
 
@@ -3727,10 +3724,10 @@ pub(super) mod tests {
             Err(AgentDirectoryError::RootOpen(error)) if error.kind() == io::ErrorKind::NotFound
         ));
         let (missing, bytes, progress) = serve(&exchange)?;
-        assert_eq!(
-            missing.unwrap_err().into_exchange().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert!(matches!(
+            missing,
+            Err(AgentError::Prepare(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
         assert_eq!(bytes, inner);
         assert!(progress.is_empty());
         fs::rename(&away, &root)?;
@@ -3740,10 +3737,10 @@ pub(super) mod tests {
             Err(AgentDirectoryError::RootAcl(error)) if error.kind() == io::ErrorKind::PermissionDenied
         ));
         let (invalid, bytes, progress) = serve(&exchange)?;
-        assert_eq!(
-            invalid.unwrap_err().into_exchange().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assert!(matches!(
+            invalid,
+            Err(AgentError::Prepare(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
         assert_eq!(
             bytes,
             [inner.as_slice(), &41u32.to_be_bytes(), &id, &[11]].concat()
@@ -3756,6 +3753,13 @@ pub(super) mod tests {
             chain.open_pull_root(&account),
             Err(AgentDirectoryError::Setup(error)) if error.kind() == io::ErrorKind::PermissionDenied
         ));
+        let (setup, bytes, progress) = serve(&exchange)?;
+        assert!(matches!(
+            setup,
+            Err(AgentError::Prepare(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(bytes, inner);
+        assert!(progress.is_empty());
         set_acl(&principals, "");
 
         for policy in [&b"read\n"[..], b"read-create\n"] {
