@@ -16,7 +16,8 @@ use lucifer_xfer::{
     job_format::{Retry, WindowsPullDestination},
     manifest::Digest,
     windows_volume::{
-        LockedJob, NewPull, NewPullError, OpenPullError, ResumePullError as PullReceiveError,
+        LockedJob, NewPull, NewPullError, OpenPullError, ResumePull,
+        ResumePullError as PullReceiveError,
     },
 };
 use lucifer_xfer::{valid_alias, valid_name};
@@ -34,7 +35,15 @@ fn main() -> ExitCode {
         env::args_os().skip(1),
         #[cfg(all(windows, test))]
         |destination, alias, name, expected| {
-            write_pull(&mut std::io::stderr(), destination, alias, name, expected)
+            write_pull(
+                &mut std::io::stderr(),
+                destination,
+                alias,
+                name,
+                expected,
+                |pull| pull.transfer_over_ssh(),
+                |resume| resume.transfer_over_ssh(),
+            )
         },
     )
 }
@@ -1517,6 +1526,13 @@ fn write_pull(
     alias: &str,
     remote: &str,
     expected: Option<Digest>,
+    start: impl for<'j, 'r> FnOnce(
+        NewPull<'j, 'r>,
+    ) -> (
+        LockedJob<'j>,
+        Result<(Digest, std::io::Result<()>), NewPullError>,
+    ),
+    resume: impl FnOnce(ResumePull<'_, '_>) -> Result<std::io::Result<()>, PullReceiveError>,
 ) -> ExitCode {
     use lucifer_xfer::{
         control::MAX_NAME,
@@ -1575,12 +1591,12 @@ fn write_pull(
         Retry::Transfer => write_new_pull(
             output,
             job.new_pull(destination, alias, principals, remote, expected),
-            NewPull::transfer_over_ssh,
+            start,
         ),
         Retry::Query => write_recovered_pull(
             output,
             job.recover_started_pull(destination, alias, principals, remote, expected),
-            lucifer_xfer::windows_volume::ResumePull::transfer_over_ssh,
+            resume,
         ),
     }
 }
@@ -1802,7 +1818,15 @@ fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
                 assert_eq!(destination.path(), resolved);
                 assert_eq!(alias, "host");
                 assert_eq!(name, remote);
-                write_pull(&mut output, destination, alias, name, expected)
+                write_pull(
+                    &mut output,
+                    destination,
+                    alias,
+                    name,
+                    expected,
+                    |_| panic!("unexpected new pull"),
+                    |_| panic!("unexpected resume"),
+                )
             },
         );
         assert_eq!(code, ExitCode::from(2));
@@ -1858,6 +1882,27 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         }
     }
 
+    fn run_resume(
+        resume_args: [&str; 5],
+        report: &mut Vec<u8>,
+        transfer: impl FnOnce(ResumePull<'_, '_>) -> Result<std::io::Result<()>, PullReceiveError>,
+    ) -> ExitCode {
+        run(
+            resume_args.into_iter().map(Into::into),
+            |destination, alias, name, expected| {
+                write_pull(
+                    report,
+                    destination,
+                    alias,
+                    name,
+                    expected,
+                    |_| panic!("started pull must resume"),
+                    transfer,
+                )
+            },
+        )
+    }
+
     assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
     let account = Account::current()?;
     let file = account.profile().join(".xfer").join("received");
@@ -1897,12 +1942,9 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
 
     let resumed_file = account.profile().join(".xfer").join("resumed");
     let resumed = WindowsPullDestination::resolve(resumed_file.as_os_str(), OsStr::new(""))?;
-    let open = || {
-        chain
-            .open_pull(&account, &resumed, "lab", "source", hash)
-            .unwrap()
-    };
-    let (job, retry) = open();
+    let (job, retry) = chain
+        .open_pull(&account, &resumed, "lab", "source", hash)
+        .unwrap();
     assert_eq!(retry, Retry::Transfer);
     let pull = job
         .new_pull(&resumed, "lab", principals, "source", hash)
@@ -1917,9 +1959,14 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     drop(lock);
     assert!(!resumed_file.try_exists()?);
 
-    let (job, retry) = open();
-    assert_eq!(retry, Retry::Query);
-    let recovered = job.recover_started_pull(&resumed, "lab", principals, "source", hash);
+    let hash_arg = format!("blake3:{digest}");
+    let resume_args = [
+        "pull",
+        "--hash",
+        &hash_arg,
+        "lab:source",
+        resumed_file.to_str().unwrap(),
+    ];
     let mut peer = Child::spawn(
         &account,
         &env::current_exe()?,
@@ -1937,7 +1984,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         assert_eq!(peer.stdout.read(&mut byte, startup)?, 1, "peer not ready");
     }
     let mut report = Vec::new();
-    let code = write_recovered_pull(&mut report, recovered, |resume| {
+    let code = run_resume(resume_args, &mut report, |resume| {
         let attempt = resume.attempt();
         let mut progress = vec![0; 4];
         progress.extend(attempt.job.to_be_bytes());
@@ -1975,13 +2022,9 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         format!("xfer: job {:032x}\nxfer: pull exchange failed\n", first.job).as_bytes()
     );
     assert!(!resumed_file.try_exists()?);
-    drop(job);
 
-    let (job, retry) = open();
-    assert_eq!(retry, Retry::Query);
-    let recovered = job.recover_started_pull(&resumed, "lab", principals, "source", hash);
     let mut report = Vec::new();
-    let code = write_recovered_pull(&mut report, recovered, |resume| {
+    let code = run_resume(resume_args, &mut report, |resume| {
         let attempt = resume.attempt();
         let mut replies = chunk_replies(attempt).unwrap();
         confirmation::write(
@@ -2009,7 +2052,6 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         .as_bytes()
     );
     assert_eq!(std::fs::read(resumed_file)?, data);
-    drop(job);
 
     let open_new_pull = || {
         let (job, retry) = chain
@@ -2050,7 +2092,6 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
             manifest_id: manifest.id(),
         },
     )?;
-    let hash_arg = format!("blake3:{digest}");
     let mut output = Vec::new();
     let code = write_new_pull(&mut output, Ok(pull), |pull| {
         let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut sink());
@@ -2079,7 +2120,15 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     let code = run(
         args.into_iter().map(Into::into),
         |destination, alias, name, expected| {
-            write_pull(&mut output, destination, alias, name, expected)
+            write_pull(
+                &mut output,
+                destination,
+                alias,
+                name,
+                expected,
+                |_| panic!("unexpected new pull"),
+                |_| panic!("unexpected resume"),
+            )
         },
     );
     assert_eq!(
