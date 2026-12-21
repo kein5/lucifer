@@ -1,7 +1,17 @@
 use super::{Stage, label_timeout, records};
 use crate::{
-    control::progress::Transfer, manifest::Digest, recovery::checkpoint::batch::Attempt,
-    sender::windows::StdioError, valid_alias, windows_account::Account, windows_pipe::Child,
+    account_format::PushPrincipals,
+    control::{
+        inspect::{self, Refusal, Remote},
+        progress::Transfer,
+    },
+    layout::Layout,
+    manifest::Digest,
+    recovery::checkpoint::batch::Attempt,
+    sender::windows::StdioError,
+    valid_alias,
+    windows_account::Account,
+    windows_pipe::Child,
 };
 use std::{
     io::{self, Read, Write},
@@ -18,7 +28,33 @@ pub fn transfer<T, E: From<io::Error>>(
     operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
 ) -> Result<(T, io::Result<()>), E> {
     let (child, greeting) = connect(account, alias)?;
-    exchange(child, greeting, transfer, attempt, operation)
+    exchange(child, greeting, Some((transfer, attempt)), operation)
+}
+
+/// Dry-run one remote name. Acceptance and refusal both count only after
+/// the agent closes its output and exits cleanly.
+pub fn inspect(
+    account: &Account,
+    alias: &str,
+    ids: &PushPrincipals,
+    remote: Remote,
+    name: &str,
+) -> io::Result<Result<Layout, Refusal>> {
+    let (child, greeting) = connect(account, alias)?;
+    inspect_exchange(child, greeting, ids, remote, name)
+}
+
+fn inspect_exchange(
+    child: Child,
+    greeting: Instant,
+    ids: &PushPrincipals,
+    remote: Remote,
+    name: &str,
+) -> io::Result<Result<Layout, Refusal>> {
+    let (reply, shutdown) = exchange(child, greeting, None, |mut input, mut output| {
+        inspect::request(&mut input, &mut output, ids, remote, name)
+    })?;
+    shutdown.map(|()| reply)
 }
 
 fn connect(account: &Account, alias: &str) -> io::Result<(Child, Instant)> {
@@ -60,8 +96,7 @@ fn push_exchange<T, E: From<io::Error>>(
     let (job, result) = run(
         child,
         greeting,
-        Transfer::push(expected),
-        attempt,
+        Some((Transfer::push(expected), attempt)),
         operation,
     )?;
     let (child, error) = match result {
@@ -85,11 +120,10 @@ fn push_exchange<T, E: From<io::Error>>(
 fn exchange<T, E: From<io::Error>>(
     child: Child,
     greeting: Instant,
-    transfer: Transfer,
-    attempt: Attempt,
+    request: Option<(Transfer, Attempt)>,
     operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
 ) -> Result<(T, io::Result<()>), E> {
-    let (value, result) = run(child, greeting, transfer, attempt, |input, output| {
+    let (value, result) = run(child, greeting, request, |input, output| {
         operation(input, output).map(|value| (value, Ok::<_, std::convert::Infallible>(())))
     })?;
     match result {
@@ -106,17 +140,15 @@ enum Exchange<F> {
 fn run<T, E: From<io::Error>, F>(
     mut child: Child,
     greeting: Instant,
-    transfer: Transfer,
-    attempt: Attempt,
+    request: Option<(Transfer, Attempt)>,
     operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
 ) -> Result<(T, Exchange<F>), E> {
     let result = (|| -> Result<_, E> {
-        let (mut input, mut output) = records::windows(
+        let (mut input, mut output) = records::open(
             &mut child.stdout,
             child.stdin.as_mut().unwrap(),
             greeting,
-            transfer,
-            attempt,
+            request,
         )?;
         let (value, transfer) = operation(&mut input, &mut output)?;
         drop(output);
@@ -169,6 +201,28 @@ mod tests {
         stdout.flush()?;
         let mut request = [0; 10];
         stdin.read_exact(&mut request)?;
+        if mode.starts_with("inspect-") {
+            assert_eq!(&request, b"\0\0\0\x06XFER\x01\x41");
+            stdout.write_all(&request)?;
+            stdout.flush()?;
+            let mut frame = [0; 54];
+            stdin.read_exact(&mut frame)?;
+            assert_eq!(&frame[..4], &50u32.to_be_bytes());
+            assert_eq!(frame[20], 2);
+            assert_eq!(frame[21..37], [1; 16]);
+            assert_eq!(frame[37..53], [2; 16]);
+            assert_eq!(frame[53], b'x');
+            let denied = mode == "inspect-denied";
+            stdout.write_all(&(if denied { 18u32 } else { 26u32 }).to_be_bytes())?;
+            stdout.write_all(&frame[4..21])?;
+            stdout.write_all(&[u8::from(denied)])?;
+            if !denied {
+                stdout.write_all(&42u64.to_be_bytes())?;
+            }
+            stdout.flush()?;
+            assert_eq!(stdin.read(&mut [0])?, 0);
+            process::exit(i32::from(mode == "inspect-fail"));
+        }
         assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
         if mode != "stall" {
             stdout.write_all(HELLO)?;
@@ -196,6 +250,16 @@ mod tests {
         transfer: Transfer,
         operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<T>,
     ) -> io::Result<(T, io::Result<()>)> {
+        with_peer(mode, |child, greeting| {
+            let attempt = Attempt { job: 1, nonce: 2 };
+            exchange(child, greeting, Some((transfer, attempt)), operation)
+        })
+    }
+
+    fn with_peer<T>(
+        mode: &str,
+        operation: impl FnOnce(Child, Instant) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut child = Child::spawn(
             &Account::current()?,
             &env::current_exe()?,
@@ -218,8 +282,7 @@ mod tests {
         } else {
             deadline
         };
-        let attempt = Attempt { job: 1, nonce: 2 };
-        let result = exchange(child, greeting, transfer, attempt, operation);
+        let result = operation(child, greeting);
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
@@ -231,6 +294,26 @@ mod tests {
             "peer still running after {mode}"
         );
         result
+    }
+
+    #[test]
+    fn inspect_requires_clean_shutdown_before_reporting_the_reply() -> io::Result<()> {
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let inspect = |mode| {
+            with_peer(mode, |child, greeting| {
+                inspect_exchange(child, greeting, &ids, Remote::Pull, "x")
+            })
+        };
+        assert_eq!(inspect("inspect-ok")?, Ok(Layout::new(42).unwrap()));
+        assert_eq!(inspect("inspect-denied")?, Err(Refusal::Denied));
+        assert_eq!(
+            inspect("inspect-fail").unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        Ok(())
     }
 
     fn run(mode: &str) -> io::Result<(u8, io::Result<()>)> {

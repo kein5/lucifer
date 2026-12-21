@@ -160,11 +160,21 @@ pub fn windows<'a, 'b>(
     transfer: Transfer,
     attempt: Attempt,
 ) -> io::Result<(Input<impl Read + use<'a>>, Output<impl Write + use<'b>>)> {
+    open(reader, writer, greeting, Some((transfer, attempt)))
+}
+
+#[cfg(windows)]
+pub(super) fn open<'a, 'b>(
+    reader: &'a mut ParentReader,
+    writer: &'b mut ParentWriter,
+    greeting: Instant,
+    request: Option<(Transfer, Attempt)>,
+) -> io::Result<(Input<impl Read + use<'a>>, Output<impl Write + use<'b>>)> {
     let clock = Clock::new(Stage::Greeting, greeting);
     clock.open(
         Endpoint(reader, clock.clone()),
         Endpoint(writer, clock.clone()),
-        Some((transfer, attempt)),
+        request,
     )
 }
 
