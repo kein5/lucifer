@@ -102,7 +102,7 @@ fn check(before: &SourceStamp, file: &File) -> Result<(), Error> {
 impl RootedSource<'static> {
     /// Resolve a local push once and keep its volume open through confirmation.
     pub fn plan_local(path: &Path, expected: Option<&Digest>) -> Result<Self, Error> {
-        Self::resolve(Opened::local(path)?, expected)
+        Self::resolve(Opened::local(path)?, expected, |_| Ok(()))
     }
 
     /// Check a local push source like [`Self::plan_local`] without reading it.
@@ -119,7 +119,16 @@ impl<'a> RootedSource<'a> {
         name: &str,
         expected: Option<&Digest>,
     ) -> Result<Self, Error> {
-        Self::resolve(Opened::wire(root, name)?, expected)
+        Self::plan_with_progress(root, name, expected, |_| Ok(()))
+    }
+
+    pub(crate) fn plan_with_progress(
+        root: BorrowedHandle<'a>,
+        name: &str,
+        expected: Option<&Digest>,
+        worked: impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<Self, Error> {
+        Self::resolve(Opened::wire(root, name)?, expected, worked)
     }
 
     /// Authorize the root before inspection. Plan again before transfer.
@@ -127,8 +136,13 @@ impl<'a> RootedSource<'a> {
         Ok(Opened::wire(root, name)?.layout)
     }
 
-    fn resolve(mut source: Opened<'a>, expected: Option<&Digest>) -> Result<Self, Error> {
-        let encoded = plan::plan(&mut source.file, source.layout, expected).map_err(Error::Plan)?;
+    fn resolve(
+        mut source: Opened<'a>,
+        expected: Option<&Digest>,
+        worked: impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<Self, Error> {
+        let encoded = plan::plan_with_progress(&mut source.file, source.layout, expected, worked)
+            .map_err(Error::Plan)?;
         check(&source.before, &source.file)?;
         Ok(Self { source, encoded })
     }
