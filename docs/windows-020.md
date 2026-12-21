@@ -6,11 +6,11 @@ over SSH stdio. Windows promises recovery from process interruption only.
 No power-loss, reboot or storage-controller guarantee. [Fast mode](fast-mode.md)
 is a separate proposal. Every 0.2.0 publication here requires full readback.
 
-## Split at owned handles
-
 Linux and Windows share the inspect client. It sends a bounded request and
 checks the reply against the nonce and direction. In the platform summary
 below, inspect means the complete `--dry-run` operation.
+
+## Split at owned handles
 
 The agent, initiator, inspect and push binding acceptance remain Linux-only.
 Linux and Windows share progress negotiation and record decoding.
