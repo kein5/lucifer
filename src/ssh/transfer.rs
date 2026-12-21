@@ -40,19 +40,19 @@ pub fn inspect(
     remote: Remote,
     name: &str,
 ) -> io::Result<Result<Layout, Refusal>> {
-    let (child, greeting) = connect(account, alias)?;
-    inspect_exchange(child, greeting, ids, remote, name)
+    inspect_exchange(|| connect(account, alias), ids, remote, name)
 }
 
 fn inspect_exchange(
-    child: Child,
-    greeting: Instant,
+    connect: impl FnOnce() -> io::Result<(Child, Instant)>,
     ids: &PushPrincipals,
     remote: Remote,
     name: &str,
 ) -> io::Result<Result<Layout, Refusal>> {
+    let request = inspect::Request::new(remote, name)?;
+    let (child, greeting) = connect()?;
     let (reply, shutdown) = exchange(child, greeting, None, |mut input, mut output| {
-        inspect::request(&mut input, &mut output, ids, remote, name)
+        inspect::send(&mut input, &mut output, ids, request)
     })?;
     shutdown.map(|()| reply)
 }
@@ -304,7 +304,7 @@ mod tests {
         };
         let inspect = |mode| {
             with_peer(mode, |child, greeting| {
-                inspect_exchange(child, greeting, &ids, Remote::Pull, "x")
+                inspect_exchange(|| Ok((child, greeting)), &ids, Remote::Pull, "x")
             })
         };
         assert_eq!(inspect("inspect-ok")?, Ok(Layout::new(42).unwrap()));
@@ -314,6 +314,42 @@ mod tests {
             io::ErrorKind::Other
         );
         Ok(())
+    }
+
+    #[test]
+    fn inspect_rejects_invalid_names_before_connecting() {
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let push = Remote::Push(Layout::new(0).unwrap());
+        for (remote, name) in [
+            (Remote::Pull, ""),
+            (Remote::Pull, "../data"),
+            (push, "a/./b"),
+            (push, "c:data"),
+            (Remote::Pull, "NUL"),
+        ] {
+            let connect = || panic!("connected for {name:?}");
+            let error = inspect_exchange(connect, &ids, remote, name).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        for (remote, limit) in [
+            (Remote::Pull, inspect::MAX_PULL_NAME),
+            (push, inspect::MAX_PUSH_NAME),
+        ] {
+            let name = "a".repeat(limit + 1);
+            let connect = || panic!("connected for {limit}");
+            let error = inspect_exchange(connect, &ids, remote, &name).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let fits = inspect_exchange(
+                || Err(io::ErrorKind::NotConnected.into()),
+                &ids,
+                remote,
+                &name[1..],
+            );
+            assert_eq!(fits.unwrap_err().kind(), io::ErrorKind::NotConnected);
+        }
     }
 
     fn run(mode: &str) -> io::Result<(u8, io::Result<()>)> {
