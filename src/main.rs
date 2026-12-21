@@ -1799,6 +1799,105 @@ fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
 
 #[cfg(all(windows, test))]
 #[test]
+#[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
+fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
+    use lucifer_xfer::{
+        chunk,
+        layout::Layout,
+        manifest::{self, Manifest, wire},
+        push_binding::Principals,
+        recovery::checkpoint::{SourceConfirmation, batch::Request, confirmation},
+        sender::Sender,
+        windows_account::Account,
+        windows_volume::IndexChain,
+    };
+    use std::io::{Cursor, sink};
+
+    assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
+    let account = Account::current()?;
+    let file = account.profile().join(".xfer").join("received");
+    let destination = WindowsPullDestination::resolve(file.as_os_str(), OsStr::new(""))?;
+    let data = b"remote";
+    let digest = blake3::hash(data);
+    let hash = Some(*digest.as_bytes());
+    let chain = IndexChain::open(&account).unwrap();
+    let ids = chain.push_principals(&account, "lab")?.unwrap();
+    let principals = Principals {
+        initiator: &ids.initiator,
+        agent: &ids.agent,
+    };
+    let (job, retry) = chain
+        .open_pull(&account, &destination, "lab", "source", hash)
+        .unwrap();
+    assert_eq!(retry, Retry::Transfer);
+    let pull = job
+        .new_pull(&destination, "lab", principals, "source", hash)
+        .unwrap();
+    let attempt = pull.attempt();
+    let layout = Layout::new(data.len() as u64).unwrap();
+    let encoded = manifest::encode(layout, digest.as_bytes(), &[*digest.as_bytes()]).unwrap();
+    let manifest = Manifest::parse(&encoded, None).unwrap();
+    let mut replies = Vec::new();
+    wire::write(&mut replies, attempt, 2, &manifest)?;
+    let mut request = Vec::new();
+    chunk::request(
+        &mut request,
+        Request {
+            attempt,
+            number: 1,
+            index: 0,
+        },
+    )?;
+    chunk::serve(
+        request.as_slice(),
+        &mut replies,
+        &mut Sender::new(&mut Cursor::new(data), &manifest, attempt),
+    )
+    .unwrap();
+    confirmation::write(
+        &mut replies,
+        3,
+        SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        },
+    )?;
+    let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut sink());
+    assert_eq!(result.unwrap(), *digest.as_bytes());
+    drop(lock);
+    drop(chain);
+
+    let hash_arg = format!("blake3:{digest}");
+    let args = [
+        "pull",
+        "--hash",
+        &hash_arg,
+        "lab:source",
+        file.to_str().unwrap(),
+    ];
+    let mut output = Vec::new();
+    let code = run(
+        args.into_iter().map(Into::into),
+        |destination, alias, name, expected| {
+            write_pull(&mut output, destination, alias, name, expected)
+        },
+    );
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(
+        output,
+        format!("xfer: completed: job {:032x} {hash_arg}\n", attempt.job).as_bytes()
+    );
+    assert_eq!(std::fs::read(file)?, data);
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
 fn pull_rejects_invalid_arguments_before_opening_the_index() {
     let hash = format!("blake3:{}", "ab".repeat(32));
     let uppercase = format!("blake3:{}", "AB".repeat(32));
