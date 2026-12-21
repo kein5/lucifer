@@ -1,7 +1,7 @@
 use super::{Stage, label_timeout, records};
 use crate::{
-    control::progress::Transfer, recovery::checkpoint::batch::Attempt, valid_alias,
-    windows_account::Account, windows_pipe::Child,
+    control::progress::Transfer, manifest::Digest, recovery::checkpoint::batch::Attempt,
+    sender::windows::StdioError, valid_alias, windows_account::Account, windows_pipe::Child,
 };
 use std::{
     io::{self, Read, Write},
@@ -17,21 +17,99 @@ pub fn transfer<T, E: From<io::Error>>(
     attempt: Attempt,
     operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
 ) -> Result<(T, io::Result<()>), E> {
-    if !valid_alias(alias) {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-    }
-    let greeting = Stage::Greeting.deadline();
-    let child = Child::spawn(account, &super::system_ssh()?, &super::args(alias))?;
+    let (child, greeting) = connect(account, alias)?;
     exchange(child, greeting, transfer, attempt, operation)
 }
 
+fn connect(account: &Account, alias: &str) -> io::Result<(Child, Instant)> {
+    if !valid_alias(alias) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let greeting = Stage::Greeting.deadline();
+    let child = Child::spawn(account, &super::system_ssh()?, &super::args(alias))?;
+    Ok((child, greeting))
+}
+
+#[derive(Debug)]
+pub enum PushStatus {
+    Complete(io::Result<()>),
+    Conflict,
+    InsufficientSpace,
+    Failed(StdioError),
+}
+
+pub(crate) fn push<T, E: From<io::Error>>(
+    account: &Account,
+    alias: &str,
+    expected: Option<Digest>,
+    attempt: Attempt,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+) -> Result<(T, PushStatus), E> {
+    let (child, greeting) = connect(account, alias)?;
+    push_exchange(child, greeting, expected, attempt, operation)
+}
+
+fn push_exchange<T, E: From<io::Error>>(
+    child: Child,
+    greeting: Instant,
+    expected: Option<Digest>,
+    attempt: Attempt,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), StdioError>), E>,
+) -> Result<(T, PushStatus), E> {
+    use crate::sender::{Error::Transport, SourceError::Send};
+    let (job, result) = run(
+        child,
+        greeting,
+        Transfer::push(expected),
+        attempt,
+        operation,
+    )?;
+    let (child, error) = match result {
+        Exchange::Complete(shutdown) => return Ok((job, PushStatus::Complete(shutdown))),
+        Exchange::Failed(child, error) => (child, error),
+    };
+    let status = if matches!(&error, StdioError::Source(Send(Transport(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
+    {
+        match child.wait(Instant::now() + std::time::Duration::from_secs(1)) {
+            Ok(6) => PushStatus::Conflict,
+            Ok(7) => PushStatus::InsufficientSpace,
+            _ => PushStatus::Failed(error),
+        }
+    } else {
+        let _ = child.terminate();
+        PushStatus::Failed(error)
+    };
+    Ok((job, status))
+}
+
 fn exchange<T, E: From<io::Error>>(
-    mut child: Child,
+    child: Child,
     greeting: Instant,
     transfer: Transfer,
     attempt: Attempt,
     operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T, E>,
 ) -> Result<(T, io::Result<()>), E> {
+    let (value, result) = run(child, greeting, transfer, attempt, |input, output| {
+        operation(input, output).map(|value| (value, Ok::<_, std::convert::Infallible>(())))
+    })?;
+    match result {
+        Exchange::Complete(shutdown) => Ok((value, shutdown)),
+        Exchange::Failed(_, never) => match never {},
+    }
+}
+
+enum Exchange<F> {
+    Complete(io::Result<()>),
+    Failed(Child, F),
+}
+
+fn run<T, E: From<io::Error>, F>(
+    mut child: Child,
+    greeting: Instant,
+    transfer: Transfer,
+    attempt: Attempt,
+    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
+) -> Result<(T, Exchange<F>), E> {
     let result = (|| -> Result<_, E> {
         let (mut input, mut output) = records::windows(
             &mut child.stdout,
@@ -40,13 +118,14 @@ fn exchange<T, E: From<io::Error>>(
             transfer,
             attempt,
         )?;
-        let value = operation(&mut input, &mut output)?;
+        let (value, transfer) = operation(&mut input, &mut output)?;
         drop(output);
         child.stdin = None;
-        Ok((value, input.check_eof()))
+        Ok((value, transfer.map(|()| input.check_eof())))
     })();
     let (value, shutdown) = match result {
-        Ok(pair) => pair,
+        Ok((value, Ok(shutdown))) => (value, shutdown),
+        Ok((value, Err(failure))) => return Ok((value, Exchange::Failed(child, failure))),
         Err(error) => {
             let _ = child.terminate();
             return Err(error);
@@ -63,7 +142,7 @@ fn exchange<T, E: From<io::Error>>(
             Err(error)
         }
     };
-    Ok((value, status))
+    Ok((value, Exchange::Complete(status)))
 }
 
 #[cfg(test)]
@@ -140,3 +219,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod push_tests;

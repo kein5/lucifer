@@ -644,6 +644,7 @@ mod native {
         file: RootedSource<'static>,
         attempt: Attempt,
         source: &'r job_format::WindowsPushSource,
+        alias: &'r str,
         principals: crate::push_binding::Principals<'r>,
         remote: &'r str,
         expected: Option<crate::manifest::Digest>,
@@ -652,15 +653,35 @@ mod native {
     /// Either error releases the lock. Reopen the job before retrying.
     #[derive(Debug)]
     pub enum TransferPushError {
-        /// Request 1, SRCE or PRNT failed. Nothing was saved or started.
+        /// SSH setup, request 1, SRCE or PRNT failed. Nothing was saved or started.
         Handshake(io::Error),
         /// The plan or the locked job failed before manifest 2.
         Index(io::Error),
     }
 
+    impl From<io::Error> for TransferPushError {
+        fn from(error: io::Error) -> Self {
+            Self::Handshake(error)
+        }
+    }
+
     impl<'a> PreparedPush<'a, '_> {
         pub fn attempt(&self) -> Attempt {
             self.attempt
+        }
+
+        /// Start SSH with the account and alias of the locked request.
+        /// Keep the returned job locked until the caller handles the push status.
+        pub fn transfer_over_ssh(
+            self,
+        ) -> Result<(PendingJob<'a>, crate::ssh::PushStatus), TransferPushError> {
+            crate::ssh::push(
+                self.job.index.account,
+                self.alias,
+                self.expected,
+                self.attempt,
+                |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),
+            )
         }
 
         /// Supply fresh SSH streams. Request 1 negotiates push before SRCE and
@@ -783,7 +804,7 @@ mod native {
         pub fn prepare_push<'r>(
             self,
             source: &'r job_format::WindowsPushSource,
-            alias: &str,
+            alias: &'r str,
             principals: crate::push_binding::Principals<'r>,
             remote: &'r str,
             expected: Option<crate::manifest::Digest>,
@@ -795,6 +816,7 @@ mod native {
                 file,
                 attempt,
                 source,
+                alias,
                 principals,
                 remote,
                 expected,
