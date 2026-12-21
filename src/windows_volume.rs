@@ -81,7 +81,10 @@ mod native {
         recovery::{
             checkpoint::{
                 batch::Attempt,
-                publication::stage_record::{self, ReceiverHeader},
+                publication::{
+                    journal_io,
+                    stage_record::{self, ReceiverHeader},
+                },
             },
             journal::receiver,
             readback,
@@ -275,13 +278,17 @@ mod native {
         /// Read a snapshot for replay. Pass the authenticated job ID and keep
         /// this lock through replay and reconciliation.
         pub fn read_journal(&self, job: u128) -> io::Result<Vec<u8>> {
+            self.read_job(job).map(|(bytes, _)| bytes)
+        }
+
+        fn read_job(&self, job: u128) -> io::Result<(Vec<u8>, File)> {
             self.recheck()?;
             let name = format!("job-{job:032x}");
             let file = open_private_child(self.metadata(), &name, ChildKind::Source, self.account)?;
-            let bytes = crate::recovery::checkpoint::publication::journal_io::read_journal(&file)?;
+            let bytes = journal_io::read_journal(&file)?;
             self.recheck()?;
             recheck_final(self.metadata(), &name, &file, self.account)?;
-            Ok(bytes)
+            Ok((bytes, file))
         }
 
         /// Pass the complete journal with the authenticated request before any stage lookup.
@@ -322,10 +329,37 @@ mod native {
             bytes: &[u8],
             request: &Binding<'_>,
         ) -> Result<Action, readback::Error> {
+            let (header, replay) = self.replay(bytes, request).map_err(readback::Error::Io)?;
+            self.inspect_publication(&header, replay.publication, request)
+        }
+
+        /// Read the bound job under this lock. Expired and future journals and
+        /// push intents return Unknown. Reopen and recheck the files before
+        /// applying the action.
+        pub fn query_publication(&self, request: &Binding<'_>) -> Result<Action, readback::Error> {
             use readback::Error::Io;
-            let (header, replay) = self.replay(bytes, request).map_err(Io)?;
+            let (bytes, file) = self.read_job(request.job).map_err(Io)?;
+            if !journal_io::current_journal(&file).map_err(Io)? {
+                return Ok(Action::Unknown);
+            }
+            let (header, replay) = self.replay(&bytes, request).map_err(Io)?;
+            if replay.publication == receiver::Publication::Intent
+                && request.direction == Direction::Push
+            {
+                return Ok(Action::Unknown);
+            }
+            self.inspect_publication(&header, replay.publication, request)
+        }
+
+        fn inspect_publication(
+            &self,
+            header: &ReceiverHeader<'_>,
+            publication: receiver::Publication,
+            request: &Binding<'_>,
+        ) -> Result<Action, readback::Error> {
+            use readback::Error::Io;
             let digest = *header.manifest.file_digest();
-            let record = match replay.publication {
+            let record = match publication {
                 receiver::Publication::Staging => return Ok(Action::Unknown),
                 receiver::Publication::Intent => {
                     Record::Intent(header.identity, digest, &header.binding)

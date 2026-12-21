@@ -392,18 +392,31 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
             recovery::{readback, reconcile::Action},
             windows_volume::StageFile,
         };
-        use std::io::Write;
+        use std::{
+            io::Write,
+            time::{Duration, SystemTime},
+        };
 
         let check = |bytes: &[u8]| held.reconcile_publication(bytes, &request);
+        let query = || held.query_publication(&request);
         assert_eq!(check(&bytes).unwrap(), Action::Unknown);
         let stage = StageFile::create(held.parent(), 42, &account)?;
         stage.file().write_all(b"a")?;
-        let mut intent = stage.receiver_header(&request, &canonical)?;
-        assert_eq!(check(&intent).unwrap(), Action::Unknown);
-        intent.extend(journal::encode(layout, 1, &[0])?);
-        intent.extend(b"LCI1");
-        intent.extend(digest);
-        intent.extend(blake3::hash(&intent).as_bytes());
+        let with_intent = |mut bytes: Vec<u8>| -> std::io::Result<_> {
+            bytes.extend(journal::encode(layout, 1, &[0])?);
+            bytes.extend(b"LCI1");
+            bytes.extend(digest);
+            bytes.extend(blake3::hash(&bytes).as_bytes());
+            Ok(bytes)
+        };
+        let staging = stage.receiver_header(&request, &canonical)?;
+        assert_eq!(check(&staging).unwrap(), Action::Unknown);
+        let intent = with_intent(staging)?;
+        let pull = Binding {
+            direction: Direction::Pull,
+            ..request
+        };
+        let pull_intent = with_intent(stage.receiver_header(&pull, &canonical)?)?;
         let id = stage.identity()?;
         drop(stage);
         let partial = path.join(format!(".lucifer-partial-{:032x}", 42));
@@ -413,6 +426,10 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         let stage = StageFile::reopen(held.parent(), 42, id, &account)?;
         drop(stage.rename_noreplace("result")?);
         assert_eq!(check(&intent).unwrap(), Action::FinishSync);
+        fs::write(&journal, &intent)?;
+        assert_eq!(query().unwrap(), Action::Unknown);
+        fs::write(&journal, &pull_intent)?;
+        assert_eq!(held.query_publication(&pull).unwrap(), Action::FinishSync);
         fs::rename(path.join("result"), path.join("saved"))?;
         assert_eq!(check(&intent).unwrap(), Action::Unknown);
         drop(StageFile::create(held.parent(), 42, &account)?);
@@ -423,9 +440,20 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         complete.extend(b"LCR1");
         complete.extend(blake3::hash(&complete).as_bytes());
         assert_eq!(check(&complete).unwrap(), Action::Completed);
+        fs::write(&journal, &complete)?;
+        assert_eq!(query().unwrap(), Action::Completed);
         assert_eq!(check(&bytes).unwrap(), Action::Conflict);
         fs::write(path.join("result"), b"b")?;
         assert!(matches!(check(&complete), Err(readback::Error::Digest)));
+        assert!(matches!(query(), Err(readback::Error::Digest)));
+        let day = Duration::from_secs(24 * 60 * 60);
+        for modified in [SystemTime::now() - 8 * day, SystemTime::now() + day] {
+            File::options()
+                .write(true)
+                .open(&journal)?
+                .set_modified(modified)?;
+            assert_eq!(query().unwrap(), Action::Unknown);
+        }
         let replacement = StageFile::create(held.parent(), 42, &account)?;
         assert!(matches!(
             check(&complete),
