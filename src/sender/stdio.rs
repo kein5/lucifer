@@ -59,15 +59,20 @@ impl StartedPush<'_> {
 
     /// Request recovery with STRT 4 after STAG 3. Only STAG 4 confirms that the
     /// receiver holds the lock and has revalidated the stage. Complete with CONF and DONE 5.
-    /// On Windows, resume reopens the path checked against the saved request.
+    /// On Windows, resume calls `staged` after STAG 4. Then it reopens the path
+    /// checked against the saved request.
     pub fn resume_over_stdio<#[cfg(target_os = "linux")] 'a>(
         self,
         input: &mut impl Read,
         output: &mut impl Write,
         #[cfg(target_os = "linux")] open_source: impl FnOnce() -> Result<RootedSource<'a>, Error>,
+        #[cfg(windows)] staged: impl FnOnce(),
     ) -> Result<(), StdioError> {
         #[cfg(windows)]
-        let open_source = || self.source.plan(None);
+        let open_source = || {
+            staged();
+            self.source.plan(None)
+        };
         self.resume(input, output, open_source)
     }
 
@@ -98,11 +103,13 @@ impl StartedPush<'_> {
         self,
         input: &mut impl Read,
         output: &mut impl Write,
+        staged: impl FnOnce(),
     ) -> Result<(), crate::ssh::PushFailure> {
         use crate::ssh::PushFailure;
         let mut recovering = true;
         self.resume(input, output, || {
             recovering = false;
+            staged();
             self.source.plan(None)
         })
         .map_err(|error| match error {
@@ -114,8 +121,9 @@ impl StartedPush<'_> {
     /// Start SSH with the account and alias of the locked request, then
     /// resume over its streams. Request 1 carries the saved expected digest.
     /// Receiver exit 7 during recovery leaves publication unconfirmed.
+    /// A staged file calls `staged` after STAG 4, before the source is opened.
     #[cfg(windows)]
-    pub fn resume_over_ssh(self) -> io::Result<crate::ssh::PushStatus> {
+    pub fn resume_over_ssh(self, staged: impl FnOnce()) -> io::Result<crate::ssh::PushStatus> {
         let (account, alias) = (self.account, self.alias);
         let (expected, attempt) = (self.plan.binding.expected, self.attempt);
         crate::ssh::push(
@@ -124,7 +132,7 @@ impl StartedPush<'_> {
             expected,
             attempt,
             |mut input, mut output| {
-                Ok::<_, io::Error>(((), self.resume_for_ssh(&mut input, &mut output)))
+                Ok::<_, io::Error>(((), self.resume_for_ssh(&mut input, &mut output, staged)))
             },
         )
         .map(|((), status)| status)
