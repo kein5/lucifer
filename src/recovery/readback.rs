@@ -13,6 +13,10 @@ pub enum Error {
     Expectation,
 }
 
+#[cfg(all(test, windows))]
+pub(crate) static SYNC_STAGE: std::sync::OnceLock<fn(&std::fs::File) -> io::Result<()>> =
+    std::sync::OnceLock::new();
+
 /// Sync and verify the locked, identity-checked stage after all writers close.
 /// The coordinator still owns source confirmation, intent and publication.
 pub(crate) fn verify_stage(
@@ -20,7 +24,10 @@ pub(crate) fn verify_stage(
     manifest: &Manifest<'_>,
     expected: Option<&Digest>,
 ) -> Result<Digest, Error> {
-    stage.sync_all().map_err(Error::Io)?;
+    let sync = std::fs::File::sync_all;
+    #[cfg(all(test, windows))]
+    let sync = SYNC_STAGE.get().copied().unwrap_or(sync);
+    sync(stage).map_err(Error::Io)?;
     readback(&mut stage, manifest, expected)
 }
 
