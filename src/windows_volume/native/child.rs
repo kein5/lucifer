@@ -431,42 +431,50 @@ impl<'a> StageFile<'a> {
     }
 
     pub(super) fn rename_held(&self, name: &str) -> io::Result<()> {
-        if !single_component(name) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        require_case_insensitive(self.parent)?;
-        let mut info = RenameInformation {
-            replace_if_exists: 0,
-            root_directory: self.parent.as_raw_handle(),
-            name_bytes: 0,
-            name: [0; 255],
-        };
-        for (index, unit) in name.encode_utf16().enumerate() {
-            info.name[index] = unit;
-            info.name_bytes += 2;
-        }
-        let mut status = IoStatusBlock {
-            status: 0,
-            information: 0,
-        };
-        // SAFETY: Both handles and the counted FILE_RENAME_INFORMATION remain
-        // live through the synchronous call. The status block is writable.
-        let code = unsafe {
-            NtSetInformationFile(
-                self.file.as_raw_handle(),
-                &mut status,
-                &info,
-                size_of::<RenameInformation>() as u32,
-                FILE_RENAME_INFORMATION,
-            )
-        };
-        if code != 0 {
-            // SAFETY: RtlNtStatusToDosError only reads its integer argument.
-            let error = unsafe { RtlNtStatusToDosError(code) };
-            return Err(io::Error::from_raw_os_error(error as i32));
-        }
-        Ok(())
+        rename_noreplace(self.parent, &self.file, name)
     }
+}
+
+pub(super) fn rename_noreplace(
+    parent: BorrowedHandle<'_>,
+    file: &File,
+    name: &str,
+) -> io::Result<()> {
+    if !single_component(name) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    require_case_insensitive(parent)?;
+    let mut info = RenameInformation {
+        replace_if_exists: 0,
+        root_directory: parent.as_raw_handle(),
+        name_bytes: 0,
+        name: [0; 255],
+    };
+    for (index, unit) in name.encode_utf16().enumerate() {
+        info.name[index] = unit;
+        info.name_bytes += 2;
+    }
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: Both handles and the counted FILE_RENAME_INFORMATION remain
+    // live through the synchronous call. The status block is writable.
+    let code = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            &info,
+            size_of::<RenameInformation>() as u32,
+            FILE_RENAME_INFORMATION,
+        )
+    };
+    if code != 0 {
+        // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+        let error = unsafe { RtlNtStatusToDosError(code) };
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    Ok(())
 }
 
 pub(super) fn open_profile_directory(parent: BorrowedHandle<'_>, name: &str) -> io::Result<File> {
@@ -485,6 +493,8 @@ enum Operation<'a> {
     OpenStage(&'a Account),
     InspectStage(&'a Account),
     CreateMetadata(&'a Account),
+    CreateSetup(&'a Account),
+    CreateRoot(&'a Account),
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
@@ -518,6 +528,14 @@ fn open(parent: BorrowedHandle<'_>, name: &str, operation: Operation<'_>) -> io:
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     try_open(parent, name, operation)?
         .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND))
+}
+
+pub(super) const SETUP: &str = ".xfer-agent.setup";
+
+pub(super) fn create_setup(parent: BorrowedHandle<'_>, account: &Account) -> io::Result<File> {
+    let dir = open(parent, SETUP, Operation::CreateSetup(account))?;
+    open(dir.as_handle(), "root", Operation::CreateRoot(account))?;
+    Ok(dir)
 }
 
 pub(super) fn open_agent_directory(parent: BorrowedHandle<'_>) -> io::Result<Option<File>> {
@@ -618,7 +636,9 @@ fn try_open(
             Some(Descriptor::private(account)?),
             None,
         ),
-        Operation::CreateMetadata(account) => (
+        Operation::CreateMetadata(account)
+        | Operation::CreateSetup(account)
+        | Operation::CreateRoot(account) => (
             ChildKind::Directory,
             Some(account),
             Some(Descriptor::private(account)?),
@@ -630,6 +650,9 @@ fn try_open(
         }
     };
     let (disposition, expected, write_access) = match descriptor {
+        Some(_) if matches!(operation, Operation::CreateSetup(_)) => {
+            (FILE_CREATE, FILE_CREATED, DELETE)
+        }
         Some(_) if kind == ChildKind::Directory => (FILE_CREATE, FILE_CREATED, 0),
         Some(_) => (FILE_CREATE, FILE_CREATED, FILE_WRITE_DATA),
         None if stage || matches!(operation, Operation::OpenJob(_) | Operation::OpenForSync(_)) => {
@@ -2951,6 +2974,78 @@ mod tests {
             .env("XFER_TEST_EXTRA", extra)
             .status().unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn setup_preserves_principals_and_refuses_interrupted_or_competing_installs() -> io::Result<()>
+    {
+        use super::super::ProfilePath;
+        use crate::account_format::Access;
+
+        let scratch = Scratch::new("agent-setup");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = || ProfilePath::open_path(path).unwrap();
+        let agent = path.join(".xfer-agent");
+        let staging = path.join(".xfer-agent.setup");
+        let request = Some(Access::ReadCreate);
+        let unexpected = || panic!("unexpected confirmation");
+        assert_eq!(
+            profile()
+                .configure(&account, None, unexpected)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            profile()
+                .configure(&account, request, || Err(io::ErrorKind::Interrupted.into()))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!agent.try_exists()? && !staging.try_exists()?);
+
+        let installed = profile().configure(&account, request, || Ok(()))?;
+        assert!(!staging.try_exists()?);
+        assert_eq!(installed.access, Access::ReadCreate);
+        let pair = [installed.ids.initiator, installed.ids.agent].concat();
+        assert_eq!(fs::read(agent.join("principals"))?, pair);
+        assert_eq!(fs::read(agent.join("access"))?, b"read-create\n");
+        for retry in [None, request] {
+            let saved = profile().configure(&account, retry, unexpected)?;
+            assert_eq!(saved.access, Access::ReadCreate);
+            assert_eq!([saved.ids.initiator, saved.ids.agent].concat(), pair);
+        }
+        assert!(
+            profile()
+                .configure(&account, Some(Access::Read), unexpected)
+                .is_err()
+        );
+
+        let backup = path.join("backup");
+        fs::rename(&agent, &backup)?;
+        assert!(
+            profile()
+                .configure(&account, Some(Access::Read), || fs::rename(&backup, &agent))
+                .is_err()
+        );
+        assert_eq!(fs::read(staging.join("access"))?, b"read\n");
+        assert_eq!(
+            profile()
+                .configure(&account, None, unexpected)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(staging.join("access"))?, b"read\n");
+        assert_eq!(fs::read(agent.join("principals"))?, pair);
+        assert_eq!(fs::read(agent.join("access"))?, b"read-create\n");
+        Ok(())
     }
 
     #[test]
