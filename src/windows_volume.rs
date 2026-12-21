@@ -20,6 +20,8 @@ pub use native::{
 #[cfg(windows)]
 pub use native::{NewPull, NewPullError};
 #[cfg(windows)]
+pub use native::{PushDestination, PushRoot, ReceivePushError};
+#[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
 pub use native::{create_metadata_directory, open_metadata_directory};
@@ -74,9 +76,11 @@ fn file_identity(volume_serial: u64, file_id: [u8; 16], internal: u64) -> Option
 mod native {
     #[cfg(test)]
     pub(crate) use child::tests::serve_test_pull;
+    mod agent_push;
     mod child;
     mod new_pull;
     mod staging;
+    pub use agent_push::{PushDestination, PushRoot, ReceivePushError};
     pub use child::{
         ChildKind, SourceStamp, StageFile, create_private_file, open_child, open_private_child,
         recheck_final,

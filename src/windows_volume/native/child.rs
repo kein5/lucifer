@@ -4976,6 +4976,253 @@ pub(super) mod tests {
         Ok(())
     }
 
+    type Pushed = (
+        crate::push_binding::PushBinding,
+        Result<(), crate::sender::windows::StdioError>,
+    );
+
+    fn push_to_agent(
+        destination: super::super::PushDestination<'_>,
+        source: crate::sender::windows::RootedSource<'_>,
+        principals: crate::push_binding::Principals<'_>,
+        expected: Option<crate::manifest::Digest>,
+        attempt: crate::recovery::checkpoint::batch::Attempt,
+    ) -> io::Result<(
+        Result<(), super::super::ReceivePushError>,
+        io::Result<Pushed>,
+    )> {
+        let (mut agent_input, mut sender_output) = io::pipe()?;
+        let (mut sender_input, mut agent_output) = io::pipe()?;
+        Ok(std::thread::scope(|scope| {
+            let sender = scope.spawn(move || {
+                let push = crate::push_binding::initiate(
+                    attempt,
+                    principals,
+                    b"D:/source",
+                    &mut sender_input,
+                    &mut sender_output,
+                )?;
+                let sent = source.serve_push_over_stdio(
+                    attempt,
+                    2,
+                    3,
+                    4,
+                    &mut sender_input,
+                    &mut sender_output,
+                );
+                Ok((push, sent))
+            });
+            let received = destination.receive_over_stdio(
+                expected,
+                attempt,
+                &mut agent_input,
+                &mut agent_output,
+            );
+            drop((agent_input, agent_output));
+            (received, sender.join().unwrap())
+        }))
+    }
+
+    fn names(directory: &Path) -> io::Result<Vec<String>> {
+        let mut names = fs::read_dir(directory)?
+            .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    #[test]
+    fn agent_publishes_a_new_push_under_the_parent_it_names() -> io::Result<()> {
+        use super::super::{LockedReceiverParent, ProfilePath};
+        use crate::{
+            account_format::Access,
+            manifest::Manifest,
+            push_binding::Principals,
+            recovery::{checkpoint::batch::Attempt, reconcile::Action},
+            sender::windows::RootedSource,
+        };
+
+        let scratch = Scratch::new("agent-push");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::Create), || Ok(()))?
+            .ids;
+        let agent = path.join(".xfer-agent");
+        let root = agent.join("root");
+        let inner = root.join("in");
+        let deep = inner.join("deep");
+        for directory in [&inner, &deep] {
+            fs::create_dir(directory)?;
+            set_acl(directory, "");
+        }
+        let (account, chain) = open_test_agent(path)?;
+        let local = scratch.open();
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let digest = *blake3::hash(b"contents").as_bytes();
+        let mut parents = Vec::new();
+        for (job, name, expected, above, parent) in [
+            (1, "new", None, &agent, "root"),
+            (2, "in/new", Some(digest), &root, "in"),
+            (3, "in/deep/new", None, &inner, "deep"),
+        ] {
+            let attempt = Attempt { job, nonce: 7 };
+            let destination = chain.open_push_root(&account)?.unwrap().destination(name)?;
+            let named = *destination.parent_id();
+            let source = RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
+            let planned = source.canonical().to_vec();
+            let (received, sent) =
+                push_to_agent(destination, source, principals, expected, attempt)?;
+            received.unwrap();
+            let (push, sent) = sent?;
+            sent.unwrap();
+            assert_eq!(push.parent, named, "{name}");
+            assert_eq!(fs::read(root.join(name))?, b"contents", "{name}");
+
+            let manifest = Manifest::parse(&planned, expected.as_ref()).unwrap();
+            let saved = push.binding(job, principals, name, &manifest, expected);
+            let above = open_with(above, DIRECTORY_ACCESS)?;
+            let held = LockedReceiverParent::open(above.as_handle(), parent, &account)?;
+            assert_eq!(
+                held.query_publication(&saved).unwrap(),
+                Action::Completed,
+                "{name}"
+            );
+            parents.push(named);
+        }
+        parents.sort();
+        parents.dedup();
+        assert_eq!(parents.len(), 3);
+        assert_eq!(names(&root)?, [".lucifer", "in", "new"]);
+        assert_eq!(names(&inner)?, [".lucifer", "deep", "new"]);
+        assert_eq!(names(&deep)?, [".lucifer", "new"]);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_refuses_a_push_before_creating_anything() -> io::Result<()> {
+        use super::super::{ProfilePath, ReceivePushError};
+        use crate::{
+            account_format::Access,
+            manifest::{Manifest, wire},
+            push_binding::{self, Principals},
+            recovery::checkpoint::{batch::Attempt, confirmation},
+            sender::windows::{RootedSource, StdioError},
+        };
+
+        let scratch = Scratch::new("agent-push-refusal");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::ReadCreate), || Ok(()))?
+            .ids;
+        let agent = path.join(".xfer-agent");
+        let root = agent.join("root");
+        let taken = root.join("taken");
+        fs::write(&taken, b"kept")?;
+        set_acl(&taken, "");
+        let shared = root.join("shared");
+        fs::create_dir(&shared)?;
+        set_acl(&shared, "(A;;FR;;;BU)");
+        let (account, chain) = open_test_agent(path)?;
+        let open = |name: &'static str| {
+            chain
+                .open_push_root(&account)
+                .unwrap()
+                .unwrap()
+                .destination(name)
+        };
+        let kind = |name| open(name).err().map(|error| error.kind());
+
+        let policy = agent.join("access");
+        fs::write(&policy, b"read\n")?;
+        assert!(chain.open_push_root(&account)?.is_none());
+        fs::write(&policy, b"read-create\n")?;
+        assert_eq!(kind("missing/new"), Some(io::ErrorKind::NotFound));
+        assert_eq!(kind(r"in\new"), Some(io::ErrorKind::InvalidInput));
+        assert_eq!(kind("shared/new"), Some(io::ErrorKind::PermissionDenied));
+
+        let attempt = Attempt { job: 3, nonce: 7 };
+        let own = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let swapped = Principals {
+            initiator: &ids.agent,
+            agent: &ids.initiator,
+        };
+        let srce = |principals| {
+            let mut frame = Vec::new();
+            let unanswered = push_binding::initiate(
+                attempt,
+                principals,
+                b"D:/source",
+                &mut io::empty(),
+                &mut frame,
+            );
+            assert_eq!(
+                unanswered.err().map(|error| error.kind()),
+                Some(io::ErrorKind::UnexpectedEof)
+            );
+            frame
+        };
+        let mut output = Vec::new();
+        let refused = open("new")?.receive_over_stdio(
+            None,
+            attempt,
+            &mut srce(swapped).as_slice(),
+            &mut output,
+        );
+        assert!(
+            matches!(refused, Err(ReceivePushError::Binding(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        assert!(output.is_empty());
+
+        let local = scratch.open();
+        let source = RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
+        let planned = source.canonical().to_vec();
+        let manifest = Manifest::parse(&planned, None).unwrap();
+        let mut input = srce(own);
+        wire::write(&mut input, attempt, 2, &manifest)?;
+        let before_start = input.len();
+        confirmation::write_start(&mut input, attempt, 3, manifest.id())?;
+        let refused = open("new")?.receive_over_stdio(
+            Some([9; 32]),
+            attempt,
+            &mut input.as_slice(),
+            &mut io::sink(),
+        );
+        assert!(matches!(
+            refused,
+            Err(ReceivePushError::Manifest(wire::ReadError::Manifest(_)))
+        ));
+        let refused = open("new")?.receive_over_stdio(
+            None,
+            attempt,
+            &mut &input[..before_start],
+            &mut io::sink(),
+        );
+        assert!(
+            matches!(refused, Err(ReceivePushError::Start(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(names(&root)?, ["shared", "taken"]);
+
+        let (received, sent) = push_to_agent(open("taken")?, source, own, None, attempt)?;
+        assert!(
+            matches!(received, Err(ReceivePushError::Create(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(matches!(sent?.1, Err(StdioError::Source(_))));
+        assert_eq!(fs::read(&taken)?, b"kept");
+        assert_eq!(names(&root)?, [".lucifer", "shared", "taken"]);
+        assert_eq!(names(&root.join(".lucifer"))?, ["lock"]);
+        Ok(())
+    }
+
     #[test]
     fn inspect_wire_answers_one_exact_hello_from_the_profile() -> io::Result<()> {
         use super::super::ProfilePath;
