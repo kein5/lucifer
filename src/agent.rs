@@ -73,7 +73,8 @@ impl AuthenticatedPush<'_> {
             initiator: self.initiator,
             agent: self.agent,
         };
-        let source = push_binding::accept(attempt, principals, destination, input, output)
+        let parent = destination.parent_id();
+        let source = push_binding::accept(attempt, principals, parent, input, output)
             .map_err(PushError::Binding)?;
         let canonical =
             wire::read(input, attempt, 2, self.expected.as_ref()).map_err(PushError::Manifest)?;

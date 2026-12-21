@@ -6,8 +6,6 @@
 //! matches its own principals. Neither frame grants permission to start.
 
 use crate::manifest::{Digest, Manifest};
-#[cfg(target_os = "linux")]
-use crate::recovery::checkpoint::publication::linux::RootedDestination;
 use crate::recovery::{
     checkpoint::batch::Attempt,
     journal::header,
@@ -115,13 +113,14 @@ pub fn query_saved_push(
     confirmation::read_result(input, attempt, 3, &plan.manifest)
 }
 
-/// Keep the same destination for publication. The returned source is opaque to the agent.
+/// Supply the identity of the authorized destination parent and publish under
+/// that same parent. The returned source is opaque to the agent.
 /// A source bound to other principals fails with `InvalidData` before PRNT.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn accept(
     attempt: Attempt,
     principals: Principals<'_>,
-    destination: &RootedDestination<'_>,
+    parent: &[u8; 16],
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> io::Result<[u8; 32]> {
@@ -130,7 +129,7 @@ pub fn accept(
     if digest != principals.digest(attempt) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    send(output, attempt, b"PRNT", destination.parent_id())?;
+    send(output, attempt, b"PRNT", parent)?;
     Ok(*source)
 }
 
