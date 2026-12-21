@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod journal_io;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod stage_record;
