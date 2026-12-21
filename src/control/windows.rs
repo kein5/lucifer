@@ -86,14 +86,20 @@ mod tests {
     #[test]
     fn import_returns_the_open_error_after_only_the_hello() {
         let input = frames(&[IMPORT]);
-        let mut output = Vec::new();
-        let error = serve_from(input.as_slice(), &mut output, || {
-            Err(io::Error::new(ErrorKind::PermissionDenied, "profile ACL"))
-        })
-        .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert_eq!(error.to_string(), "profile ACL");
-        assert_eq!(output, input);
+        for (kind, message) in [
+            (ErrorKind::PermissionDenied, "profile ACL"),
+            (ErrorKind::Unsupported, "profile volume"),
+        ] {
+            let mut output = Vec::new();
+            let error = serve_from(input.as_slice(), &mut output, || {
+                Err(io::Error::new(kind, message))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), message);
+            assert!(!is_unsupported_hello(&error));
+            assert_eq!(output, input);
+        }
     }
 
     #[test]
@@ -151,6 +157,7 @@ mod tests {
             let mut output = Vec::new();
             let error = serve_from(frames(&[hello]).as_slice(), &mut output, unopened).unwrap_err();
             assert_eq!(error.kind(), kind, "{hello:?}");
+            assert_eq!(is_unsupported_hello(&error), kind == ErrorKind::Unsupported);
             assert_eq!(output, frames(&[HELLO]), "{hello:?}");
         }
     }

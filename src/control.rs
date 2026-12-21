@@ -311,13 +311,29 @@ fn reply(attempt: Attempt, status: u8) -> Vec<u8> {
     reply
 }
 
+#[derive(Debug)]
+struct UnsupportedHello;
+
+impl std::fmt::Display for UnsupportedHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported version or features")
+    }
+}
+
+impl std::error::Error for UnsupportedHello {}
+
+pub fn is_unsupported_hello(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<UnsupportedHello>())
+}
+
 fn check_hello(body: &[u8], expected: &[u8]) -> io::Result<()> {
     match body {
         _ if body == expected => Ok(()),
-        [b'X', b'F', b'E', b'R', _, _] => Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "unsupported version or features",
-        )),
+        [b'X', b'F', b'E', b'R', _, _] => {
+            Err(io::Error::new(ErrorKind::Unsupported, UnsupportedHello))
+        }
         _ => Err(invalid("malformed hello")),
     }
 }
@@ -378,6 +394,21 @@ mod import_tests {
         let (access, ids) = response(&[&[3][..], &ids].concat()).unwrap();
         assert_eq!(access, Access::ReadCreate);
         assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+    }
+
+    #[test]
+    fn import_distinguishes_an_incompatible_peer_from_unsupported_configuration() {
+        let mut peer = Vec::new();
+        write_frame(&mut peer, HELLO).unwrap();
+        let mismatch = import_hello(&mut peer.as_slice(), &mut io::sink()).unwrap_err();
+        let configuration = answer_import(&mut io::sink(), || {
+            Err(io::Error::new(ErrorKind::Unsupported, mismatch.to_string()))
+        })
+        .unwrap_err();
+
+        assert_eq!(mismatch.kind(), ErrorKind::Unsupported);
+        assert!(is_unsupported_hello(&mismatch));
+        assert!(!is_unsupported_hello(&configuration));
     }
 
     #[test]
