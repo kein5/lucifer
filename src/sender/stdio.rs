@@ -30,6 +30,10 @@ pub struct StartedPush<'a> {
     pub(crate) remote: &'a str,
     #[cfg(windows)]
     pub(crate) source: &'a crate::job_format::WindowsPushSource,
+    #[cfg(windows)]
+    pub(crate) account: &'a crate::windows_account::Account,
+    #[cfg(windows)]
+    pub(crate) alias: &'a str,
 }
 
 impl StartedPush<'_> {
@@ -73,6 +77,25 @@ impl StartedPush<'_> {
             output,
             open_source,
         )
+    }
+
+    /// Start SSH with the account and alias of the locked request, then
+    /// resume over its streams. Request 1 carries the saved expected digest.
+    /// [`StdioError::OutcomeUnknown`] stays in [`crate::ssh::PushStatus::Failed`].
+    #[cfg(windows)]
+    pub fn resume_over_ssh(self) -> io::Result<crate::ssh::PushStatus> {
+        let (account, alias) = (self.account, self.alias);
+        let (expected, attempt) = (self.plan.binding.expected, self.attempt);
+        crate::ssh::push(
+            account,
+            alias,
+            expected,
+            attempt,
+            |mut input, mut output| {
+                Ok::<_, io::Error>(((), self.resume_over_stdio(&mut input, &mut output)))
+            },
+        )
+        .map(|((), status)| status)
     }
 
     fn query(&self, input: &mut impl Read, output: &mut impl Write) -> io::Result<QueryResult> {
