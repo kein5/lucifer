@@ -394,6 +394,10 @@ impl<'a> StageFile<'a> {
         &self.file
     }
 
+    pub(super) fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
     /// Return the volume serial and NTFS file reference as two big-endian
     /// u64s for LST1. Fail with `InvalidData` unless FileIdInfo holds a
     /// 64-bit reference equal to FileInternalInformation.
@@ -1092,6 +1096,88 @@ mod tests {
             anchor
         };
         Ok((scratch, anchor))
+    }
+
+    #[test]
+    fn repaired_chunk_survives_exit_after_ack() -> io::Result<()> {
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                checkpoint::batch::Attempt,
+                journal,
+                reconcile::{Binding, Direction},
+            },
+            windows_volume::LockedReceiverParent,
+        };
+
+        const CHILD: &str = "LUCIFER_TEST_REPAIR_ACK";
+        const ACKED: i32 = 75;
+        let account = Account::current()?;
+        let (scratch, anchor) = receiver_fixture("repair-ack", CHILD, &account)?;
+        if scratch.is_some() {
+            let status = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("windows_volume::native::child::tests::repaired_chunk_survives_exit_after_ack")
+                .env(CHILD, std::process::id().to_string())
+                .status()?;
+            assert_eq!(status.code(), Some(ACKED));
+        }
+        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        let layout = Layout::new(1).unwrap();
+        let digest = *blake3::hash(b"a").as_bytes();
+        let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = Binding {
+            job: 1,
+            initiator: b"alice",
+            agent: b"bob",
+            direction: Direction::Push,
+            source: b"source",
+            parent: held.parent_id(),
+            final_name: "result",
+            manifest_id: manifest.id(),
+            expected: None,
+            no_replace: true,
+        };
+        if scratch.is_none() {
+            let name = format!("job-{:032x}", request.job);
+            {
+                let stage = StageFile::create(held.parent(), 0xab, &account)?;
+                stage.file().write_all(b"b")?;
+                stage.file().sync_all()?;
+                let mut file = create_private_file(held.metadata(), &name, &account)?;
+                file.write_all(&stage.receiver_header(&request, &canonical)?)?;
+                file.write_all(&journal::encode(layout, 1, &[0])?)?;
+                file.sync_all()?;
+            }
+            let attempt = Attempt {
+                job: request.job,
+                nonce: 42,
+            };
+            let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
+            assert!(matches!(
+                super::open_journal(held.metadata(), &name, &account),
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+            ));
+            let mut batch = receiver.batch(&manifest).unwrap();
+            let assignment = batch.request(attempt, 0).unwrap();
+            batch.receive(assignment, b"a").unwrap();
+            let ack = batch.finish()?;
+            assert_eq!(ack.generation(), 3);
+            assert_eq!(ack.indices(), [0]);
+            std::process::exit(ACKED);
+        }
+
+        let saved = held.read_journal(request.job)?;
+        let (_, replay) = held.replay(&saved, &request)?;
+        assert_eq!(replay.valid_end, saved.len());
+        assert_eq!(replay.checkpoints.generation, 3);
+        assert_eq!(replay.checkpoints.recorded, [0]);
+        let (_stage, map, generation) = held.resume_staging(&request).unwrap();
+        assert_eq!(generation, 4);
+        assert_eq!(map.missing().next(), None);
+        super::require_absent(held.parent(), request.final_name)
     }
 
     #[test]
