@@ -1550,24 +1550,30 @@ fn write_pull(
             return ExitCode::from(9);
         }
     };
-    let (job, retry) = match chain.open_pull(&account, destination, alias, remote, expected) {
-        Ok(opened) => opened,
-        Err(error) => return write_pull_open_error(output, error),
-    };
-    let pair = match (chain.push_principals(&account, alias), retry) {
-        (Ok(Some(pair)), _) => pair,
-        (_, Retry::Query) => {
-            let _ = writeln!(output, "xfer: unknown: pull completion unconfirmed");
-            return ExitCode::from(4);
-        }
-        (Ok(None), Retry::Transfer) => return missing_setup(),
-        (Err(_), Retry::Transfer) => {
+    let pair = match chain.push_principals(&account, alias) {
+        Ok(Some(pair)) => pair,
+        unavailable => {
+            match chain.existing_pull_retry(&account, destination, alias, remote, expected) {
+                Err(error) => return write_pull_open_error(output, error),
+                Ok(Some(Retry::Query)) => {
+                    let _ = writeln!(output, "xfer: unknown: pull completion unconfirmed");
+                    return ExitCode::from(4);
+                }
+                Ok(Some(Retry::Transfer) | None) => {}
+            }
+            if unavailable.is_ok() {
+                return missing_setup();
+            }
             let _ = writeln!(
                 output,
                 "xfer: cannot read pull principals; check the imported setup"
             );
             return ExitCode::from(9);
         }
+    };
+    let (job, retry) = match chain.open_pull(&account, destination, alias, remote, expected) {
+        Ok(opened) => opened,
+        Err(error) => return write_pull_open_error(output, error),
     };
     let principals = Principals {
         initiator: &pair.initiator,
