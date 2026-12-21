@@ -223,6 +223,11 @@ mod native {
         account: &'a Account,
     }
 
+    enum PublicationCheck {
+        Recovery,
+        Query,
+    }
+
     impl<'a> LockedReceiverParent<'a> {
         /// Open one directory below a trusted anchor. Retain its ancestors
         /// until the receiver drops. Missing metadata never starts a new job.
@@ -330,12 +335,17 @@ mod native {
             request: &Binding<'_>,
         ) -> Result<Action, readback::Error> {
             let (header, replay) = self.replay(bytes, request).map_err(readback::Error::Io)?;
-            self.inspect_publication(&header, replay.publication, request)
+            self.inspect_publication(
+                &header,
+                replay.publication,
+                request,
+                PublicationCheck::Recovery,
+            )
         }
 
         /// Read the bound job under this lock. Expired and future journals and
-        /// push intents return Unknown. Reopen and recheck the files before
-        /// applying the action.
+        /// push intents return Unknown. Pull intents require a final file.
+        /// Reopen and recheck the files before applying the action.
         pub fn query_publication(&self, request: &Binding<'_>) -> Result<Action, readback::Error> {
             use readback::Error::Io;
             let (bytes, file) = self.read_job(request.job).map_err(Io)?;
@@ -343,12 +353,12 @@ mod native {
                 return Ok(Action::Unknown);
             }
             let (header, replay) = self.replay(&bytes, request).map_err(Io)?;
-            if replay.publication == receiver::Publication::Intent
-                && request.direction == Direction::Push
-            {
-                return Ok(Action::Unknown);
-            }
-            self.inspect_publication(&header, replay.publication, request)
+            self.inspect_publication(
+                &header,
+                replay.publication,
+                request,
+                PublicationCheck::Query,
+            )
         }
 
         fn inspect_publication(
@@ -356,11 +366,18 @@ mod native {
             header: &ReceiverHeader<'_>,
             publication: receiver::Publication,
             request: &Binding<'_>,
+            check: PublicationCheck,
         ) -> Result<Action, readback::Error> {
             use readback::Error::Io;
             let digest = *header.manifest.file_digest();
             let record = match publication {
                 receiver::Publication::Staging => return Ok(Action::Unknown),
+                receiver::Publication::Intent
+                    if matches!(check, PublicationCheck::Query)
+                        && request.direction == Direction::Push =>
+                {
+                    return Ok(Action::Unknown);
+                }
                 receiver::Publication::Intent => {
                     Record::Intent(header.identity, digest, &header.binding)
                 }
@@ -368,11 +385,17 @@ mod native {
                     Record::Receipt(header.identity, digest, &header.binding)
                 }
             };
-            let stage =
-                child::inspect_stage(self.parent(), header.name, self.account).map_err(Io)?;
             let mut destination =
                 child::inspect_final(self.parent(), request.final_name, self.account)
                     .map_err(Io)?;
+            if matches!(check, PublicationCheck::Query)
+                && publication == receiver::Publication::Intent
+                && destination.is_none()
+            {
+                return Ok(Action::Unknown);
+            }
+            let stage =
+                child::inspect_stage(self.parent(), header.name, self.account).map_err(Io)?;
             let stage_id = stage
                 .as_ref()
                 .map(child::ntfs_identity)

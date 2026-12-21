@@ -423,6 +423,8 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         let reader = OpenOptions::new().read(true).share_mode(1).open(&partial)?;
         assert_eq!(check(&intent).unwrap(), Action::ReverifyStage);
         drop(reader);
+        fs::write(&journal, &pull_intent)?;
+        assert_eq!(held.query_publication(&pull).unwrap(), Action::Unknown);
         let stage = StageFile::reopen(held.parent(), 42, id, &account)?;
         drop(stage.rename_noreplace("result")?);
         assert_eq!(check(&intent).unwrap(), Action::FinishSync);
@@ -447,7 +449,8 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         assert!(matches!(check(&complete), Err(readback::Error::Digest)));
         assert!(matches!(query(), Err(readback::Error::Digest)));
         let day = Duration::from_secs(24 * 60 * 60);
-        for modified in [SystemTime::now() - 8 * day, SystemTime::now() + day] {
+        let now = SystemTime::now();
+        for modified in [now - 7 * day, now + day] {
             File::options()
                 .write(true)
                 .open(&journal)?
