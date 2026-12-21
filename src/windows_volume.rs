@@ -859,6 +859,10 @@ mod native {
         format!("job-{}", blake3::hash(request))
     }
 
+    fn principals_name(alias: &str) -> String {
+        format!("principals-{}", blake3::hash(alias.as_bytes()))
+    }
+
     impl IndexChain {
         /// Lock an existing job without waiting. Supply the canonical request
         /// bytes without the attempt nonce. Only a missing job returns None.
@@ -1002,6 +1006,17 @@ mod native {
             ProfilePath::open_verified(account)?.open_index(account)
         }
 
+        pub fn import(
+            account: &Account,
+            alias: &str,
+            ids: &PushPrincipals,
+            confirm: impl FnOnce() -> io::Result<()>,
+        ) -> Result<(), ProfileError> {
+            ProfilePath::open_verified(account)?
+                .import(account, alias, ids, confirm)
+                .map_err(ProfileError::Setup)
+        }
+
         pub fn index_directory(&self) -> BorrowedHandle<'_> {
             self.index.as_handle()
         }
@@ -1014,7 +1029,7 @@ mod native {
             alias: &str,
         ) -> io::Result<Option<PushPrincipals>> {
             require_private_acl(self.index.as_handle(), account)?;
-            let name = format!("principals-{}", blake3::hash(alias.as_bytes()));
+            let name = principals_name(alias);
             child::try_open_private_file(self.index.as_handle(), &name, account)?
                 .map(PushPrincipals::read)
                 .transpose()
@@ -1036,6 +1051,50 @@ mod native {
             require_ancestor_acl(path.profile(), account)
                 .map_err(|error| ProfileError::Acl(ProfileLocation::Profile, error))?;
             Ok(path)
+        }
+
+        fn import(
+            &self,
+            account: &Account,
+            alias: &str,
+            ids: &PushPrincipals,
+            confirm: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
+            let pair = [ids.initiator, ids.agent].concat();
+            PushPrincipals::decode(&pair)?;
+            let name = principals_name(alias);
+            let temp = format!("{name}.setup");
+            let index = child::open_index_directory(self.profile())?;
+            if let Some(dir) = &index {
+                let dir = dir.as_handle();
+                require_private_acl(dir, account)?;
+                child::require_absent(dir, &temp).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("inspect {temp} before retrying import: {error}"),
+                    )
+                })?;
+                if let Some(file) = child::try_open_private_file(dir, &name, account)? {
+                    let old = PushPrincipals::read(file)?;
+                    if old.initiator != ids.initiator || old.agent != ids.agent {
+                        return Err(io::Error::other(
+                            "different principals for this alias, refusing to replace",
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+            confirm()?;
+            let index = match index {
+                Some(dir) => dir,
+                None => child::create_index_directory(self.profile(), account)?,
+            };
+            let dir = index.as_handle();
+            require_private_acl(dir, account)?;
+            let mut file = child::create_import(dir, &temp, account)?;
+            file.write_all(&pair)?;
+            file.sync_all()?;
+            child::rename_noreplace(dir, &file, &name)
         }
 
         fn configure(

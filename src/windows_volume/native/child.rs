@@ -490,11 +490,12 @@ enum Operation<'a> {
     CreatePrivateFile(&'a Account),
     CreateJournal(&'a Account),
     CreateStage(&'a Account),
+    CreateImport(&'a Account),
     OpenStage(&'a Account),
     InspectStage(&'a Account),
     CreateMetadata(&'a Account),
     CreateSetup(&'a Account),
-    CreateRoot(&'a Account),
+    CreatePrivateDirectory(&'a Account),
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
     RecheckFinal(&'a File, &'a Account),
@@ -534,7 +535,11 @@ pub(super) const SETUP: &str = ".xfer-agent.setup";
 
 pub(super) fn create_setup(parent: BorrowedHandle<'_>, account: &Account) -> io::Result<File> {
     let dir = open(parent, SETUP, Operation::CreateSetup(account))?;
-    open(dir.as_handle(), "root", Operation::CreateRoot(account))?;
+    open(
+        dir.as_handle(),
+        "root",
+        Operation::CreatePrivateDirectory(account),
+    )?;
     Ok(dir)
 }
 
@@ -546,6 +551,21 @@ pub(super) fn open_index_directory(parent: BorrowedHandle<'_>) -> io::Result<Opt
     try_open(parent, ".xfer", Operation::ProfileDirectory)
 }
 
+pub(super) fn create_index_directory(
+    parent: BorrowedHandle<'_>,
+    account: &Account,
+) -> io::Result<File> {
+    open(parent, ".xfer", Operation::CreatePrivateDirectory(account))
+}
+
+pub(super) fn create_import(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<File> {
+    open(parent, name, Operation::CreateImport(account))
+}
+
 pub(super) fn try_open_private_file(
     parent: BorrowedHandle<'_>,
     name: &str,
@@ -554,7 +574,7 @@ pub(super) fn try_open_private_file(
     try_open(
         parent,
         name,
-        Operation::Existing(ChildKind::File, Some(account)),
+        Operation::Existing(ChildKind::Source, Some(account)),
     )
 }
 
@@ -624,7 +644,9 @@ fn try_open(
             (ChildKind::Source, Some(account), None, None)
         }
         Operation::Existing(kind, account) => (kind, account, None, None),
-        Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
+        Operation::CreatePrivateFile(account)
+        | Operation::CreateImport(account)
+        | Operation::CreateStage(account) => (
             ChildKind::File,
             Some(account),
             Some(Descriptor::private(account)?),
@@ -638,7 +660,7 @@ fn try_open(
         ),
         Operation::CreateMetadata(account)
         | Operation::CreateSetup(account)
-        | Operation::CreateRoot(account) => (
+        | Operation::CreatePrivateDirectory(account) => (
             ChildKind::Directory,
             Some(account),
             Some(Descriptor::private(account)?),
@@ -683,7 +705,7 @@ fn try_open(
             FILE_DIRECTORY_FILE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         ),
-        ChildKind::File if stage => (
+        ChildKind::File if stage || matches!(operation, Operation::CreateImport(_)) => (
             FILE_READ_DATA | DELETE,
             FILE_NON_DIRECTORY_FILE,
             FILE_SHARE_READ,
@@ -2974,6 +2996,108 @@ mod tests {
             .env("XFER_TEST_EXTRA", extra)
             .status().unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn import_requires_confirmation_and_preserves_the_winning_pair() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::account_format::PushPrincipals;
+
+        let scratch = Scratch::new("index-import");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = || ProfilePath::open_path(path).unwrap();
+        let index = path.join(".xfer");
+        let first = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let other = PushPrincipals {
+            initiator: [1; 16],
+            agent: [3; 16],
+        };
+        let unexpected = || panic!("unexpected confirmation");
+        let invalid = PushPrincipals {
+            initiator: [1; 16],
+            agent: [1; 16],
+        };
+        assert_eq!(
+            profile()
+                .import(&account, "lab", &invalid, unexpected)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let cancel = || Err(io::ErrorKind::Interrupted.into());
+        assert_eq!(
+            profile()
+                .import(&account, "lab", &first, cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!index.try_exists()?);
+        profile().import(&account, "lab", &first, || Ok(()))?;
+        let pair = index.join(format!("principals-{}", blake3::hash(b"lab")));
+        let writer = OpenOptions::new().write(true).open(pair)?;
+        assert_eq!(
+            profile()
+                .import(&account, "lab", &first, unexpected)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION)
+        );
+        drop(writer);
+        profile().import(&account, "lab", &first, unexpected)?;
+        assert!(
+            profile()
+                .import(&account, "lab", &other, unexpected)
+                .is_err()
+        );
+        let read = |alias| {
+            profile()
+                .open_index(&account)
+                .unwrap()
+                .push_principals(&account, alias)
+        };
+        let saved = read("lab")?.unwrap();
+        assert_eq!((saved.initiator, saved.agent), ([1; 16], [2; 16]));
+        assert!(read("Lab")?.is_none());
+
+        assert!(
+            profile()
+                .import(&account, "Lab", &first, || {
+                    profile().import(&account, "Lab", &other, || Ok(()))
+                })
+                .is_err()
+        );
+        let winner = read("Lab")?.unwrap();
+        assert_eq!((winner.initiator, winner.agent), ([1; 16], [3; 16]));
+        let leftover = index.join(format!("principals-{}.setup", blake3::hash(b"Lab")));
+        assert_eq!(fs::read(&leftover)?, [[1; 16], [2; 16]].concat());
+        assert_eq!(
+            profile()
+                .import(&account, "Lab", &other, unexpected)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(leftover)?, [[1; 16], [2; 16]].concat());
+        profile().import(&account, "lab", &first, unexpected)?;
+        assert_eq!(
+            profile()
+                .import(&account, "new", &first, || {
+                    set_acl(&index, "(A;;FR;;;BU)");
+                    Ok(())
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        set_acl(&index, "");
+        assert!(read("new")?.is_none());
+        Ok(())
     }
 
     #[test]
