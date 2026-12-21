@@ -55,6 +55,15 @@ pub(crate) fn local_parts(path: &std::ffi::OsStr) -> Option<(Option<u8>, &str)> 
         .then_some((drive, relative))
 }
 
+#[cfg(windows)]
+pub(crate) fn resolve_local(path: &std::path::Path) -> std::io::Result<Option<(u8, String)>> {
+    Ok(match local_parts(path.as_os_str()) {
+        Some((Some(drive), name)) => Some((drive, name.replace('\\', "/"))),
+        Some((None, name)) => under_directory(std::env::current_dir()?.as_os_str(), name),
+        None => None,
+    })
+}
+
 pub(crate) fn under_directory(cwd: &std::ffi::OsStr, name: &str) -> Option<(u8, String)> {
     let (drive, directory) = drive_path(cwd.to_str()?)?;
     let relative = if directory.is_empty() {
