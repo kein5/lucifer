@@ -43,8 +43,11 @@ pub enum NewPullError {
     Create(io::Error),
     /// The transfer stopped after the stage was created.
     Receive(ReceiveError),
-    /// CONF 3, publication or DONE 3 failed, as the inner error says.
+    /// CONF 3 or publication failed, as the inner error says.
     Commit(StdioError),
+    /// The file with this verified digest is published and its receipt
+    /// synced, but DONE 3 may not have reached the sender.
+    Published { digest: Digest, source: io::Error },
 }
 
 impl From<io::Error> for NewPullError {
@@ -166,7 +169,13 @@ impl<'j> NewPull<'j, '_> {
             .receive_all(&manifest, &mut *input, &mut *output)
             .map_err(NewPullError::Receive)?
             .commit_over_stdio(&manifest, expected.as_ref(), 3, input, output)
-            .map_err(NewPullError::Commit)?;
+            .map_err(|error| match error {
+                StdioError::Published(source) => NewPullError::Published {
+                    digest: *manifest.file_digest(),
+                    source,
+                },
+                error => NewPullError::Commit(error),
+            })?;
         Ok(*manifest.file_digest())
     }
 }
