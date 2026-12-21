@@ -129,13 +129,11 @@ pub fn initiate_push(
     negotiate(input, output, hello, request, ACCEPTED)
 }
 
-/// Send the import hello and require the agent to echo it exactly.
 pub(crate) fn import_hello(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
     write_frame(output, IMPORT)?;
     check_hello(&read_frame(input)?, IMPORT)
 }
 
-/// Decode the import reply: an access byte followed by both principal IDs.
 pub(crate) fn import_response(
     input: &mut impl Read,
 ) -> io::Result<(

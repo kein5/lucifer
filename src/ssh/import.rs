@@ -109,7 +109,7 @@ mod tests {
         process::exit(if mode == "fail" { 1 } else { 0 });
     }
 
-    fn run(mode: &str) -> io::Result<AgentConfiguration> {
+    fn ready_peer(mode: &str) -> io::Result<(Child, Instant)> {
         let mut child = Child::spawn(
             &Account::current()?,
             &env::current_exe()?,
@@ -125,26 +125,31 @@ mod tests {
         let mut byte = [0];
         while child.stdout.read(&mut byte, deadline)? == 1 {
             if byte == [0] {
-                let greeting = if mode == "stall" {
-                    Instant::now() + Duration::from_millis(50)
-                } else {
-                    deadline
-                };
-                let process = child.as_handle().try_clone_to_owned()?;
-                let result = exchange(child, greeting);
-                #[link(name = "kernel32")]
-                unsafe extern "system" {
-                    fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
-                }
-                // SAFETY: The duplicate process handle remains live for this call.
-                assert_eq!(
-                    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
-                    0
-                );
-                return result;
+                return Ok((child, deadline));
             }
         }
         panic!("missing peer ready byte");
+    }
+
+    fn run(mode: &str) -> io::Result<AgentConfiguration> {
+        let (child, deadline) = ready_peer(mode).expect("import peer failed to start");
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        let greeting = if mode == "stall" {
+            Instant::now() + Duration::from_millis(50)
+        } else {
+            deadline
+        };
+        let result = exchange(child, greeting);
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
+        }
+        // SAFETY: The duplicate process handle remains live for this call.
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
+            0
+        );
+        result
     }
 
     #[test]
