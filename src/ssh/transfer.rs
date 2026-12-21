@@ -189,6 +189,7 @@ mod tests {
 
     const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x15";
     const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x35";
+    const PUSH_SIZE: u64 = 0x01_0203_0405;
 
     #[test]
     #[ignore = "transfer peer"]
@@ -201,33 +202,46 @@ mod tests {
         stdout.flush()?;
         let mut request = [0; 10];
         stdin.read_exact(&mut request)?;
-        if mode.starts_with("inspect-") {
+        if let Some(inspect) = mode.strip_prefix("inspect-") {
             assert_eq!(&request, b"\0\0\0\x06XFER\x01\x41");
-            stdout.write_all(&request)?;
-            stdout.flush()?;
-            let mut frame = [0; 54];
-            stdin.read_exact(&mut frame)?;
-            assert_eq!(&frame[..4], &50u32.to_be_bytes());
-            assert_eq!(frame[20], 2);
-            assert_eq!(frame[21..37], [1; 16]);
-            assert_eq!(frame[37..53], [2; 16]);
-            assert_eq!(frame[53], b'x');
-            let denied = mode == "inspect-denied";
-            stdout.write_all(&(if denied { 18u32 } else { 26u32 }).to_be_bytes())?;
-            stdout.write_all(&frame[4..21])?;
-            stdout.write_all(&[u8::from(denied)])?;
-            if !denied {
-                stdout.write_all(&42u64.to_be_bytes())?;
+            if inspect != "mixed" && inspect != "stall" {
+                stdout.write_all(&request)?;
+                stdout.flush()?;
+                let push = inspect == "push";
+                let mut header = [0; 53];
+                stdin.read_exact(&mut header)?;
+                let len: u32 = if push { 58 } else { 50 };
+                assert_eq!(&header[..4], &len.to_be_bytes());
+                assert_eq!(header[20], if push { 1 } else { 2 });
+                assert_eq!(header[21..37], [1; 16]);
+                assert_eq!(header[37..53], [2; 16]);
+                if push {
+                    let mut size = [0; 8];
+                    stdin.read_exact(&mut size)?;
+                    assert_eq!(size, PUSH_SIZE.to_be_bytes());
+                }
+                let mut name = [0; 1];
+                stdin.read_exact(&mut name)?;
+                assert_eq!(name, *b"x");
+                let denied = inspect == "denied";
+                stdout.write_all(&(if denied { 18u32 } else { 26u32 }).to_be_bytes())?;
+                stdout.write_all(&header[4..21])?;
+                stdout.write_all(&[u8::from(denied)])?;
+                if !denied {
+                    let size = if push { PUSH_SIZE } else { 42 };
+                    stdout.write_all(&size.to_be_bytes())?;
+                }
+                stdout.flush()?;
+                assert_eq!(stdin.read(&mut [0])?, 0);
+                process::exit(i32::from(inspect == "fail"));
             }
-            stdout.flush()?;
-            assert_eq!(stdin.read(&mut [0])?, 0);
-            process::exit(i32::from(mode == "inspect-fail"));
+        } else {
+            assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
         }
-        assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
-        if mode != "stall" {
+        if !mode.ends_with("stall") {
             stdout.write_all(HELLO)?;
         }
-        if mode == "mixed" || mode == "stall" {
+        if mode.ends_with("mixed") || mode.ends_with("stall") {
             stdout.flush()?;
             thread::sleep(Duration::from_secs(10));
             process::exit(1);
@@ -277,7 +291,7 @@ mod tests {
             assert_eq!(child.stdout.read(&mut byte, deadline)?, 1, "peer not ready");
         }
         let process = child.as_handle().try_clone_to_owned()?;
-        let greeting = if mode == "stall" {
+        let greeting = if mode.ends_with("stall") {
             Instant::now() + Duration::from_millis(50)
         } else {
             deadline
@@ -313,6 +327,29 @@ mod tests {
             inspect("inspect-fail").unwrap_err().kind(),
             io::ErrorKind::Other
         );
+        Ok(())
+    }
+
+    #[test]
+    fn push_inspect_verifies_size_and_handles_mixed_or_stalled_greetings() -> io::Result<()> {
+        let ids = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        let layout = Layout::new(PUSH_SIZE).unwrap();
+        let inspect = |mode| {
+            with_peer(mode, |child, greeting| {
+                inspect_exchange(|| Ok((child, greeting)), &ids, Remote::Push(layout), "x")
+            })
+        };
+        assert_eq!(inspect("inspect-push")?, Ok(layout));
+        assert_eq!(
+            inspect("inspect-mixed").unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let error = inspect("inspect-stall").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
         Ok(())
     }
 
