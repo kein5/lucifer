@@ -3631,6 +3631,92 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn new_pull_retries_failed_greetings_and_publishes_over_pipes() -> io::Result<()> {
+        use super::super::{NewPullError, ProfilePath};
+        use crate::{
+            control::progress::Transfer,
+            job_format::{JobState, Retry, WindowsPullDestination},
+            push_binding::Principals,
+            recovery::reconcile::Action,
+            ssh::run_with_attempt,
+        };
+
+        let account = Account::current()?;
+        let (scratch, anchor) = new_receiver_fixture("new-pull-pipes", &account)?;
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let metadata = path.join("destination/.lucifer");
+        fs::remove_file(metadata.join("lock"))?;
+        fs::remove_dir(&metadata)?;
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            &account,
+        )?);
+        fs::rename(path.join(".lucifer"), path.join(".xfer"))?;
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let destination =
+            WindowsPullDestination::resolve(r"destination\file".as_ref(), path.as_os_str())
+                .unwrap();
+        let file = path.join("destination/file");
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let data = b"\0\r\n\x1a\xff";
+        let digest = *blake3::hash(data).as_bytes();
+        let hash = Some(digest);
+        let open = || {
+            chain
+                .open_pull(&account, &destination, "host", "data", hash)
+                .unwrap()
+        };
+        let id = open().0.job();
+        let transfer = |mode: &str| {
+            let (job, retry) = open();
+            assert_eq!((job.job(), retry), (id, Retry::Transfer));
+            assert!(matches!(job.state(), JobState::Requested));
+            let mut pull = job
+                .new_pull(&destination, "host", principals, "data", hash)
+                .unwrap();
+            run_with_attempt(
+                mode,
+                Transfer::Pull,
+                pull.attempt(),
+                |mut input, mut output| pull.transfer_over_stdio(&mut input, &mut output),
+            )
+        };
+        for (mode, kind) in [
+            ("pull-mixed", io::ErrorKind::Unsupported),
+            ("pull-stall", io::ErrorKind::TimedOut),
+            ("pull-inner-mixed", io::ErrorKind::Unsupported),
+        ] {
+            let error = transfer(mode).unwrap_err();
+            assert!(
+                matches!(error, NewPullError::Handshake(ref e) if e.kind() == kind),
+                "{mode}: {error:?}"
+            );
+            assert!(!metadata.try_exists()?);
+            assert!(!file.try_exists()?);
+        }
+
+        let (received, shutdown) = transfer("pull-agent").unwrap();
+        shutdown?;
+        assert_eq!(received, digest);
+        assert_eq!(fs::read(file)?, data);
+        let (job, retry) = open();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+        assert_eq!(
+            job.query_started_pull(&destination, "host", principals, "data", hash)
+                .unwrap(),
+            Action::Completed
+        );
+        Ok(())
+    }
+
+    #[test]
     fn new_pull_reads_manifest_2_before_the_destination_and_reopens_for_query() {
         use super::super::{NewPullError, OpenPullError, ProfilePath};
         use crate::{
