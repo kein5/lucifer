@@ -5,13 +5,21 @@ use super::{
 use crate::recovery::{
     self, Bitmap, RecoveryError, journal::receiver::Publication, reconcile::Binding,
 };
-use std::io;
+use std::{fs::File, io};
 
 impl LockedReceiverParent<'_> {
     /// Rehash a locked staging job and sync the corrected checkpoint before reuse.
     pub fn resume_staging(
         &self,
         request: &Binding<'_>,
+    ) -> Result<(StageFile<'_>, Bitmap, u64), RecoveryError> {
+        self.resume_with_sync(request, File::sync_all)
+    }
+
+    pub(super) fn resume_with_sync(
+        &self,
+        request: &Binding<'_>,
+        sync: impl Fn(&File) -> io::Result<()>,
     ) -> Result<(StageFile<'_>, Bitmap, u64), RecoveryError> {
         self.recheck()?;
         let name = format!("job-{:032x}", request.job);
@@ -30,13 +38,13 @@ impl LockedReceiverParent<'_> {
                 check()?;
                 if end < bytes.len() {
                     file.set_len(end as u64)?;
-                    file.sync_all()?;
+                    sync(&file)?;
                 }
                 Ok(())
             },
             |end, generation, good| {
                 check()?;
-                journal_io::sync_correction(
+                journal_io::append_correction(
                     &file,
                     &bytes[..end],
                     layout,
@@ -46,7 +54,8 @@ impl LockedReceiverParent<'_> {
                     |missing, extra| {
                         full_size_information(&self.parent)?.require_space(missing, extra)
                     },
-                )
+                )?;
+                sync(&file)
             },
         )?;
         check()?;

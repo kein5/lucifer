@@ -845,9 +845,11 @@ mod tests {
 
     impl Scratch {
         fn new(test: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("lucifer-child-{test}-{}", std::process::id()));
-            Self::at(root)
+            Self::at(Self::path(test, std::process::id()))
+        }
+
+        fn path(test: &str, pid: u32) -> PathBuf {
+            std::env::temp_dir().join(format!("lucifer-child-{test}-{pid}"))
         }
 
         fn at(root: PathBuf) -> Self {
@@ -1301,6 +1303,118 @@ mod tests {
         let mut contents = Vec::new();
         reopened.read_to_end(&mut contents).unwrap();
         assert_eq!(contents, b"original");
+    }
+
+    #[test]
+    fn resume_retries_after_journal_flush_failures() -> io::Result<()> {
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                RecoveryError, journal,
+                reconcile::{Binding, Direction},
+            },
+            windows_volume::LockedReceiverParent,
+        };
+
+        const CHILD: &str = "LUCIFER_TEST_RESUME_FLUSH";
+        let account = Account::current()?;
+        let child = std::env::var(CHILD)
+            .ok()
+            .map(|pid| pid.parse::<u32>().unwrap());
+        let scratch = child.is_none().then(|| Scratch::new("resume-flush"));
+        let anchor = if let Some(pid) = child {
+            let root = Scratch::path("resume-flush", pid);
+            open_with(&root, DIRECTORY_ACCESS)?
+        } else {
+            let scratch = scratch.as_ref().unwrap();
+            let anchor = scratch.open();
+            drop(super::create_metadata_directory(
+                anchor.as_handle(),
+                &account,
+            )?);
+            fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
+            let parent = super::open_private_child(
+                anchor.as_handle(),
+                "destination",
+                ChildKind::Directory,
+                &account,
+            )?;
+            let metadata = super::create_metadata_directory(parent.as_handle(), &account)?;
+            create_private_file(metadata.as_handle(), "lock", &account)?;
+            anchor
+        };
+        let open = || LockedReceiverParent::open(anchor.as_handle(), "destination", &account);
+        let held = open()?;
+        let parent = *held.parent_id();
+        let layout = Layout::new(1).unwrap();
+        let digest = *blake3::hash(b"a").as_bytes();
+        let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+        let request = Binding {
+            job: 1,
+            initiator: b"alice",
+            agent: b"bob",
+            direction: Direction::Push,
+            source: b"source",
+            parent: &parent,
+            final_name: "result",
+            manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+            expected: None,
+            no_replace: true,
+        };
+
+        if child.is_some() {
+            let injected = std::cell::Cell::new(false);
+            let result = held.resume_with_sync(&request, |_| {
+                injected.set(true);
+                Err(io::ErrorKind::StorageFull.into())
+            });
+            assert!(injected.get());
+            assert!(
+                matches!(result, Err(RecoveryError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+            );
+            return Ok(());
+        }
+
+        let stage = StageFile::create(held.parent(), 0xab, &account)?;
+        stage.file().write_all(b"b")?;
+        let mut expected = stage.receiver_header(&request, &canonical)?;
+        drop(stage);
+        expected.extend(journal::encode(layout, 1, &[0])?);
+        let name = format!("job-{:032x}", request.job);
+        let mut file = create_private_file(held.metadata(), &name, &account)?;
+        file.write_all(&expected)?;
+        file.write_all(b"LCS")?;
+        drop(file);
+        drop(held);
+
+        let fail_flush = || -> io::Result<()> {
+            let status = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("windows_volume::native::child::tests::resume_retries_after_journal_flush_failures")
+                .env(CHILD, std::process::id().to_string())
+                .status()?;
+            assert!(status.success());
+            Ok(())
+        };
+        fail_flush()?;
+        assert_eq!(open()?.read_journal(request.job)?, expected);
+        expected.extend(b"LCS1");
+        expected.extend(2u64.to_be_bytes());
+        expected.push(0);
+        expected.extend(blake3::hash(&expected).as_bytes());
+        fail_flush()?;
+        let held = open()?;
+        assert_eq!(held.read_journal(request.job)?, expected);
+        let (_stage, map, generation) = held.resume_staging(&request).unwrap();
+        assert_eq!(generation, 3);
+        assert_eq!(map.missing().collect::<Vec<_>>(), [0]);
+        let saved = held.read_journal(request.job)?;
+        let (_, replay) = held.replay(&saved, &request)?;
+        assert_eq!(replay.valid_end, saved.len());
+        assert_eq!(replay.checkpoints.generation, 3);
+        assert!(replay.checkpoints.recorded.is_empty());
+        Ok(())
     }
 
     #[test]
