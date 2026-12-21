@@ -264,17 +264,33 @@ mod native {
             self.metadata.as_handle()
         }
 
-        /// Read the bounded journal under this lock and pass all its bytes
-        /// with the authenticated request. Replay precedes any stage lookup.
+        fn recheck(&self) -> io::Result<()> {
+            self.recheck_parent()?;
+            child::recheck_metadata_directory(self.parent(), &self.metadata, self.account)?;
+            self.lock.recheck(self.metadata(), self.account)
+        }
+
+        /// Read a snapshot for replay. Pass the authenticated job ID and keep
+        /// this lock through replay and reconciliation.
+        pub fn read_journal(&self, job: u128) -> io::Result<Vec<u8>> {
+            self.recheck()?;
+            let file = open_private_child(
+                self.metadata(),
+                &format!("job-{job:032x}"),
+                ChildKind::Source,
+                self.account,
+            )?;
+            crate::recovery::checkpoint::publication::journal_io::read_journal(&file)
+        }
+
+        /// Pass the complete journal with the authenticated request before any stage lookup.
         /// Keep the lock through reconciliation and rehash before reuse.
         pub fn replay<'b>(
             &self,
             bytes: &'b [u8],
             request: &Binding<'_>,
         ) -> io::Result<(ReceiverHeader<'b>, receiver::Replay)> {
-            self.recheck_parent()?;
-            child::recheck_metadata_directory(self.parent(), &self.metadata, self.account)?;
-            self.lock.recheck(self.metadata(), self.account)?;
+            self.recheck()?;
             let header = stage_record::decode(bytes)?;
             if header.binding.parent != self.id || header.binding != *request {
                 return Err(io::ErrorKind::InvalidData.into());

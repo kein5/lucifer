@@ -7,7 +7,7 @@ use lucifer_xfer::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     os::windows::{fs::OpenOptionsExt, io::AsHandle},
     path::{Path, PathBuf},
     process::Command,
@@ -347,7 +347,36 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         bytes.extend(blake3::hash(&bytes).as_bytes());
         Ok(bytes)
     };
-    let bytes = receipt(&request)?;
+    let name = "job-00000000000000000000000000000001";
+    let journal = path.join(".lucifer").join(name);
+    assert_eq!(
+        held.read_journal(request.job).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    let saved = receipt(&request)?;
+    let mut writer = create_private_file(held.metadata(), name, &account)?;
+    writer.write_all(&saved)?;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    assert_eq!(
+        held.read_journal(request.job).unwrap_err().raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION)
+    );
+    drop(writer);
+    let bytes = held.read_journal(request.job)?;
+    assert_eq!(bytes, saved);
+    let alias = path.join("alias");
+    fs::hard_link(&journal, &alias)?;
+    assert_eq!(
+        held.read_journal(request.job).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    fs::remove_file(alias)?;
+    set_acl(&journal, "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
+    assert_eq!(
+        held.read_journal(request.job).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    set_acl(&journal, PRIVATE);
     let (header, replay) = held.replay(&bytes, &request)?;
     assert_eq!(header.identity, [7; 16]);
     assert_eq!(replay.publication, Publication::Receipt);
@@ -364,6 +393,10 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         matches!(held.replay(&receipt(&stale)?, &stale), Err(e) if e.kind() == ErrorKind::InvalidData)
     );
     set_acl(&path, "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
+    assert_eq!(
+        held.read_journal(other.job).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
     assert!(
         matches!(held.replay(&bytes, &request), Err(e) if e.kind() == ErrorKind::PermissionDenied)
     );
