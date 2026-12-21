@@ -83,7 +83,8 @@ mod native {
                 publication::stage_record::{self, ReceiverHeader},
             },
             journal::receiver,
-            reconcile::{Binding, Direction},
+            readback,
+            reconcile::{Action, Binding, Direction, Record, reconcile},
         },
         sender::windows::{RootedSource, StdioError},
         windows_account::{Account, random_bytes},
@@ -296,6 +297,62 @@ mod native {
             }
             let records = receiver::replay(bytes, header.consumed, &header.manifest)?;
             Ok((header, records))
+        }
+
+        /// Inspect an unexpired journal under this lock. This returns a recovery
+        /// action only. Reopen and recheck the files before applying it.
+        pub fn reconcile_publication(
+            &self,
+            bytes: &[u8],
+            request: &Binding<'_>,
+        ) -> Result<Action, readback::Error> {
+            use readback::Error::Io;
+            let (header, replay) = self.replay(bytes, request).map_err(Io)?;
+            let digest = *header.manifest.file_digest();
+            let record = match replay.publication {
+                receiver::Publication::Staging => return Ok(Action::Unknown),
+                receiver::Publication::Intent => {
+                    Record::Intent(header.identity, digest, &header.binding)
+                }
+                receiver::Publication::Receipt => {
+                    Record::Receipt(header.identity, digest, &header.binding)
+                }
+            };
+            let stage =
+                child::inspect_stage(self.parent(), header.name, self.account).map_err(Io)?;
+            let mut destination =
+                child::inspect_final(self.parent(), request.final_name, self.account)
+                    .map_err(Io)?;
+            let stage_id = stage
+                .as_ref()
+                .map(child::ntfs_identity)
+                .transpose()
+                .map_err(Io)?;
+            let published = destination
+                .as_mut()
+                .map(|file| child::ntfs_identity(file).map(|id| (id, file)))
+                .transpose()
+                .map_err(Io)?;
+            let action = reconcile(record, stage_id, published, &header.manifest, request)?;
+            if matches!(action, Action::Completed | Action::FinishSync) {
+                self.recheck_parent().map_err(Io)?;
+                child::recheck_metadata_directory(self.parent(), &self.metadata, self.account)
+                    .map_err(Io)?;
+                self.lock
+                    .recheck(self.metadata(), self.account)
+                    .map_err(Io)?;
+                if child::inspect_stage(self.parent(), header.name, self.account)
+                    .map_err(Io)?
+                    .is_some()
+                {
+                    return Ok(Action::Conflict);
+                }
+                let file = destination
+                    .as_ref()
+                    .ok_or_else(|| Io(io::ErrorKind::InvalidData.into()))?;
+                recheck_final(self.parent(), request.final_name, file, self.account).map_err(Io)?;
+            }
+            Ok(action)
         }
     }
 

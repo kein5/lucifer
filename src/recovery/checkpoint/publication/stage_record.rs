@@ -18,7 +18,7 @@ pub struct ReceiverHeader<'a> {
     pub consumed: usize,
 }
 
-pub(super) fn validate_name(name: &str) -> io::Result<()> {
+pub(crate) fn validate_name(name: &str) -> io::Result<()> {
     let suffix = name
         .strip_prefix(PARTIAL_PREFIX)
         .ok_or(io::ErrorKind::InvalidInput)?;

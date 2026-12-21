@@ -453,6 +453,7 @@ enum Operation<'a> {
     CreatePrivateFile(&'a Account),
     CreateStage(&'a Account),
     OpenStage(&'a Account),
+    InspectStage(&'a Account),
     CreateMetadata(&'a Account),
     OpenMetadata(&'a Account, Option<&'a File>),
     RecheckStage(&'a File, &'a Account),
@@ -493,6 +494,26 @@ pub(super) fn try_open_private_file(
     )
 }
 
+pub(super) fn inspect_stage(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<Option<File>> {
+    try_open(parent, name, Operation::InspectStage(account))
+}
+
+pub(super) fn inspect_final(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    account: &Account,
+) -> io::Result<Option<File>> {
+    try_open(
+        parent,
+        name,
+        Operation::Existing(ChildKind::Source, Some(account)),
+    )
+}
+
 fn try_open(
     parent: BorrowedHandle<'_>,
     name: &str,
@@ -506,6 +527,7 @@ fn try_open(
     let valid_name = match operation {
         Operation::CreateMetadata(_) | Operation::OpenMetadata(..) => name == METADATA_DIRECTORY,
         Operation::RecheckStage(..) => true,
+        Operation::InspectStage(_) => stage_record::validate_name(name).is_ok(),
         _ if stage => true,
         _ => single_component(name),
     };
@@ -518,6 +540,7 @@ fn try_open(
         Operation::OpenJob(account) | Operation::OpenStage(account) => {
             (ChildKind::File, Some(account), None, None)
         }
+        Operation::InspectStage(account) => (ChildKind::Source, Some(account), None, None),
         Operation::Existing(kind, account) => (kind, account, None, None),
         Operation::CreatePrivateFile(account) | Operation::CreateStage(account) => (
             ChildKind::File,

@@ -381,6 +381,54 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
     assert_eq!(header.identity, [7; 16]);
     assert_eq!(replay.publication, Publication::Receipt);
     assert_eq!(replay.valid_end, bytes.len());
+    {
+        use lucifer_xfer::{
+            recovery::{readback, reconcile::Action},
+            windows_volume::StageFile,
+        };
+        use std::io::Write;
+
+        let check = |bytes: &[u8]| held.reconcile_publication(bytes, &request);
+        assert_eq!(check(&bytes).unwrap(), Action::Unknown);
+        let stage = StageFile::create(held.parent(), 42, &account)?;
+        stage.file().write_all(b"a")?;
+        let mut intent = stage.receiver_header(&request, &canonical)?;
+        assert_eq!(check(&intent).unwrap(), Action::Unknown);
+        intent.extend(journal::encode(layout, 1, &[0])?);
+        intent.extend(b"LCI1");
+        intent.extend(digest);
+        intent.extend(blake3::hash(&intent).as_bytes());
+        let id = stage.identity()?;
+        drop(stage);
+        let partial = path.join(format!(".lucifer-partial-{:032x}", 42));
+        let reader = OpenOptions::new().read(true).share_mode(1).open(&partial)?;
+        assert_eq!(check(&intent).unwrap(), Action::ReverifyStage);
+        drop(reader);
+        let stage = StageFile::reopen(held.parent(), 42, id, &account)?;
+        drop(stage.rename_noreplace("result")?);
+        assert_eq!(check(&intent).unwrap(), Action::FinishSync);
+        fs::rename(path.join("result"), path.join("saved"))?;
+        assert_eq!(check(&intent).unwrap(), Action::Unknown);
+        drop(StageFile::create(held.parent(), 42, &account)?);
+        assert_eq!(check(&intent).unwrap(), Action::Conflict);
+        fs::remove_file(&partial)?;
+        fs::rename(path.join("saved"), path.join("result"))?;
+        let mut complete = intent;
+        complete.extend(b"LCR1");
+        complete.extend(blake3::hash(&complete).as_bytes());
+        assert_eq!(check(&complete).unwrap(), Action::Completed);
+        assert_eq!(check(&bytes).unwrap(), Action::Conflict);
+        fs::write(path.join("result"), b"b")?;
+        assert!(matches!(check(&complete), Err(readback::Error::Digest)));
+        let replacement = StageFile::create(held.parent(), 42, &account)?;
+        assert!(matches!(
+            check(&complete),
+            Err(readback::Error::Io(e)) if e.raw_os_error() == Some(32)
+        ));
+        drop(replacement);
+        assert_eq!(check(&complete).unwrap(), Action::Conflict);
+        assert_eq!(fs::read(path.join("result"))?, b"b");
+    }
     let other = Binding { job: 2, ..request };
     assert!(matches!(held.replay(&bytes, &other), Err(e) if e.kind() == ErrorKind::InvalidData));
     let mut id = *held.parent_id();
