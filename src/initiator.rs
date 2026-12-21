@@ -595,18 +595,13 @@ impl<'r> AuthenticatedPush<'r> {
                 });
             }
         };
-        let binding = Binding {
-            job: attempt.job,
-            initiator: self.initiator,
-            agent: self.agent,
-            direction: Direction::Push,
-            source: &push.source,
-            parent: &push.parent,
-            final_name: self.remote.rsplit('/').next().unwrap(),
-            manifest_id: manifest.id(),
-            expected: self.expected,
-            no_replace: true,
-        };
+        let binding = push.binding(
+            attempt.job,
+            principals,
+            self.remote,
+            &manifest,
+            self.expected,
+        );
         pending.push_over_stdio(&binding, attempt, source, input, output)
     }
 

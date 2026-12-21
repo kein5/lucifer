@@ -5,7 +5,7 @@
 //! The agent answers PRNT with the authorized parent identity only when that digest
 //! matches its own principals. Neither frame grants permission to start.
 
-use crate::manifest::Digest;
+use crate::manifest::{Digest, Manifest};
 #[cfg(target_os = "linux")]
 use crate::recovery::checkpoint::publication::linux::RootedDestination;
 use crate::recovery::{
@@ -25,6 +25,30 @@ pub struct Principals<'a> {
 pub struct PushBinding {
     pub source: [u8; 32],
     pub parent: [u8; 16],
+}
+
+impl PushBinding {
+    pub fn binding<'a>(
+        &'a self,
+        job: u128,
+        principals: Principals<'a>,
+        remote: &'a str,
+        manifest: &Manifest<'_>,
+        expected: Option<Digest>,
+    ) -> Binding<'a> {
+        Binding {
+            job,
+            initiator: principals.initiator,
+            agent: principals.agent,
+            direction: Direction::Push,
+            source: &self.source,
+            parent: &self.parent,
+            final_name: remote.rsplit('/').next().unwrap(),
+            manifest_id: manifest.id(),
+            expected,
+            no_replace: true,
+        }
+    }
 }
 
 /// Supply the validated canonical local path. Use both returned fields in the saved plan.
@@ -216,5 +240,40 @@ mod tests {
         assert_eq!(output.len(), 112);
         assert_eq!(&output[44..48], b"SRCE");
         assert!(!output.windows(14).any(|w| w == b"/client/source"));
+    }
+
+    #[test]
+    fn windows_push_saves_the_binding_its_query_checks() {
+        use crate::{job_format::WindowsPushSource, layout::Layout, manifest};
+
+        let source = WindowsPushSource::resolve(r".\猫".as_ref(), r"d:\a".as_ref()).unwrap();
+        let attempt = Attempt { job: 5, nonce: 9 };
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let mut reply = Vec::new();
+        send(&mut reply, attempt, b"PRNT", &[7; 16]).unwrap();
+        let push = initiate(
+            attempt,
+            principals,
+            "D:/a/猫".as_bytes(),
+            &mut &reply[..],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let canonical = manifest::encode(Layout::new(3).unwrap(), &[8; 32], &[[8; 32]]).unwrap();
+        let expected = Some([8; 32]);
+        let parsed = manifest::Manifest::parse(&canonical, expected.as_ref()).unwrap();
+        let remote = "in/dir/file";
+        let binding = push.binding(attempt.job, principals, remote, &parsed, expected);
+        let saved = header::encode(&binding, &canonical).unwrap();
+        let plan = header::decode(&saved).unwrap();
+        assert!(plan.binding == binding);
+        assert_eq!(plan.binding.final_name, "file");
+        assert_eq!(plan.binding.parent, [7; 16]);
+        principals
+            .check_saved_push(attempt.job, &source.source_id(), remote, expected, &plan)
+            .unwrap();
     }
 }
