@@ -134,15 +134,17 @@ pub fn serve_cli() -> Result<(), AgentError> {
     let Some(transfer) = Transfer::offered(&hello) else {
         return serve_hello(input, output, open_account_directory, &hello);
     };
-    let (records, inner) = accept(&mut input, output, transfer)?;
+    let (mut records, inner) = accept(&mut input, output, transfer)?;
     let body = read_frame(&mut input)?;
-    let request = CopyRequest::decode(&body, inner).ok_or_else(|| invalid("malformed request"))?;
+    let Some((request, direction)) = negotiate_request(&body, inner, &mut records)? else {
+        return Ok(());
+    };
     METER.set(Some(Meter {
         attempt: request.attempt,
         total: 0,
         last: None,
     }));
-    let result = serve_request(input, records, open_account_directory, inner, request);
+    let result = serve_request(input, records, open_account_directory, direction, request);
     METER.set(None);
     result
 }
@@ -317,6 +319,32 @@ mod tests {
             }
             assert!(output.is_empty());
             assert_eq!(input, request);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pull_records_refuse_push_and_query_with_the_request_identity() -> io::Result<()> {
+        for operation in [Operation::Push, Operation::QueryPush] {
+            let body = CopyRequest {
+                attempt: ATTEMPT,
+                operation,
+                name: "data",
+                expected: None,
+            }
+            .encode();
+            let mut wire = Vec::new();
+            let mut records = Records(&mut wire);
+            assert!(negotiate_request(&body, PULL_HELLO, &mut records)?.is_none());
+
+            let mut input = wire.as_slice();
+            let mut decoder = Decoder::new(ATTEMPT);
+            for byte in 41u32.to_be_bytes().into_iter().chain(reply(ATTEMPT, 8)) {
+                let mut buf = [0];
+                assert_eq!(decoder.read(&mut input, &mut buf, || panic!())?, 1);
+                assert_eq!(buf[0], byte);
+            }
+            assert!(decoder.at_boundary() && input.is_empty());
         }
         Ok(())
     }

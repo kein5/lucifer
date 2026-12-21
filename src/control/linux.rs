@@ -64,26 +64,19 @@ pub(super) fn serve_hello(
     if feature == inspect::HELLO {
         return Ok(inspect::serve(&request, &mut output, account)?);
     }
-    let request =
-        CopyRequest::decode(&request, feature).ok_or_else(|| invalid("malformed request"))?;
-    serve_request(input, output, account, feature, request)
+    let Some((request, direction)) = negotiate_request(&request, feature, &mut output)? else {
+        return Ok(());
+    };
+    serve_request(input, output, account, direction, request)
 }
 
 pub(super) fn serve_request(
     mut input: impl Read,
     mut output: impl Write,
     account: impl FnOnce() -> io::Result<std::fs::File>,
-    feature: &[u8; 6],
+    direction: Direction,
     request: CopyRequest<'_>,
 ) -> Result<(), AgentError> {
-    let direction = match (feature, request.operation) {
-        (PULL_HELLO, Operation::Pull) => Direction::Pull,
-        (PUSH_HELLO | HASH_PUSH_HELLO, Operation::Push | Operation::QueryPush) => Direction::Push,
-        _ => {
-            write_frame(&mut output, &reply(request.attempt, UNSUPPORTED))?;
-            return Ok(());
-        }
-    };
     let configuration = |e| AgentError::Prepare(PrepareError::Io(e));
     let mut refuse = |code| write_frame(&mut output, &reply(request.attempt, code));
     let directory = match account() {
