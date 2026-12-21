@@ -35,6 +35,12 @@ jobs:
       - name: Check the Windows runner profile
         if: runner.os == 'Windows'
         run: cargo test --locked --test windows_account -- --ignored --exact check_current_profile --nocapture
+      - name: Inspect both directions with a configured Windows agent
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          XFER_TEST_RUNNER: ${{ runner.environment }}
+        run: cargo test --locked --test windows_dry_run -- --ignored --exact configured_agent_inspects_without_transfer_records --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest

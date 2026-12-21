@@ -677,7 +677,9 @@ fn inspect_refusal(
         (Refusal::Collision, _) => diagnostic(6, "push destination conflict"),
         (Refusal::Missing, Direction::Push) => diagnostic(
             9,
-            "remote destination parent missing: create it first with mode 0700",
+            "remote destination parent missing: create it as the SSH user. \
+             On Linux, use mode 0700. On Windows, use a protected DACL with one \
+             non-inheriting entry granting the SSH user full control.",
         ),
         (Refusal::Missing, Direction::Pull) => diagnostic(9, "pull source missing"),
         (Refusal::Io, Direction::Push) => diagnostic(9, "cannot inspect push destination"),
