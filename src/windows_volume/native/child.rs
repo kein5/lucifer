@@ -1357,28 +1357,30 @@ pub(super) mod tests {
         let child = std::env::var(variable)
             .ok()
             .map(|pid| pid.parse::<u32>().unwrap());
-        let scratch = child.is_none().then(|| Scratch::new(label));
-        let anchor = if let Some(pid) = child {
+        if let Some(pid) = child {
             let root = Scratch::path(label, pid);
-            open_with(&root, DIRECTORY_ACCESS)?
-        } else {
-            let scratch = scratch.as_ref().unwrap();
-            let anchor = scratch.open();
-            drop(super::create_metadata_directory(
-                anchor.as_handle(),
-                account,
-            )?);
-            fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
-            let parent = super::open_private_child(
-                anchor.as_handle(),
-                "destination",
-                ChildKind::Directory,
-                account,
-            )?;
-            let metadata = super::create_metadata_directory(parent.as_handle(), account)?;
-            create_private_file(metadata.as_handle(), "lock", account)?;
-            anchor
-        };
+            return Ok((None, open_with(&root, DIRECTORY_ACCESS)?));
+        }
+        let (scratch, anchor) = new_receiver_fixture(label, account)?;
+        Ok((Some(scratch), anchor))
+    }
+
+    fn new_receiver_fixture(label: &str, account: &Account) -> io::Result<(Scratch, File)> {
+        let scratch = Scratch::new(label);
+        let anchor = scratch.open();
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            account,
+        )?);
+        fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
+        let parent = super::open_private_child(
+            anchor.as_handle(),
+            "destination",
+            ChildKind::Directory,
+            account,
+        )?;
+        let metadata = super::create_metadata_directory(parent.as_handle(), account)?;
+        create_private_file(metadata.as_handle(), "lock", account)?;
         Ok((scratch, anchor))
     }
 
@@ -3151,9 +3153,8 @@ pub(super) mod tests {
         }
 
         let account = Account::current()?;
-        let (scratch, anchor) =
-            receiver_fixture("pull-chain", "LUCIFER_TEST_PULL_CHAIN", &account)?;
-        let canonical = scratch.as_ref().unwrap().0.canonicalize()?;
+        let (scratch, anchor) = new_receiver_fixture("pull-chain", &account)?;
+        let canonical = scratch.0.canonicalize()?;
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let resolve =
             |local: &Path| WindowsPullDestination::resolve(local.as_os_str(), r"Z:\".as_ref());

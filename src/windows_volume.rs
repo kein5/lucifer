@@ -293,7 +293,8 @@ mod native {
             &self.leaf
         }
 
-        /// Lock the destination parent without waiting. Contention is `WouldBlock`.
+        /// Lock the private destination parent without waiting. Its `.lucifer/lock`
+        /// must already exist. Contention is `WouldBlock`.
         pub fn lock<'a>(&'a self, account: &'a Account) -> io::Result<LockedReceiverParent<'a>> {
             let anchor = self
                 .ancestors
