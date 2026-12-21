@@ -46,7 +46,7 @@ pub(crate) fn read_journal(file: &File) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn sync_correction(
+pub(crate) fn append_correction(
     mut file: &File,
     prefix: &[u8],
     layout: crate::layout::Layout,
@@ -85,6 +85,5 @@ pub(crate) fn sync_correction(
         .finalize();
     record.extend(checksum.as_bytes());
     file.seek(SeekFrom::Start(end))?;
-    file.write_all(&record)?;
-    file.sync_all()
+    file.write_all(&record)
 }
