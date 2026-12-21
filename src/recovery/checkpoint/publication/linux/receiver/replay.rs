@@ -2,12 +2,7 @@ use super::{ReceiverHeader, decode};
 use crate::recovery::journal;
 use std::io;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Publication {
-    Staging,
-    Intent,
-    Receipt,
-}
+pub use journal::receiver::Publication;
 
 pub struct ReceiverReplay<'a> {
     pub header: ReceiverHeader<'a>,
@@ -20,61 +15,13 @@ pub struct ReceiverReplay<'a> {
 /// file identities under lock before repair. Recorded chunks still need rehashing.
 pub fn replay(bytes: &[u8]) -> io::Result<ReceiverReplay<'_>> {
     let header = decode(bytes)?;
-    let layout = header.manifest.layout();
-    let mut checkpoints = journal::ReplayState::new(layout, 0);
-    let mut valid_end = header.consumed;
-    let mut hash = blake3::Hasher::new();
-    hash.update(&bytes[..valid_end]);
-    let staging = loop {
-        let rest = &bytes[valid_end..];
-        if rest.starts_with(b"LCP") {
-            checkpoints.delta(&rest[..rest.len().min(journal::RECORD)])?;
-        } else if rest.starts_with(b"LCS") {
-            checkpoints.correct(rest, &hash)?;
-        } else {
-            break b"LC".starts_with(rest);
-        }
-        let end = header.consumed + checkpoints.result.valid_bytes;
-        if end == valid_end {
-            break true;
-        }
-        hash.update(&bytes[valid_end..end]);
-        valid_end = end;
-    };
-    let mut result = ReceiverReplay {
-        valid_end,
-        checkpoints: checkpoints.result,
+    let records = journal::receiver::replay(bytes, header.consumed, &header.manifest)?;
+    Ok(ReceiverReplay {
         header,
-        publication: Publication::Staging,
-    };
-    if staging {
-        return Ok(result);
-    }
-    if result.checkpoints.recorded.len() != layout.count() as usize {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let digest = *result.header.manifest.file_digest();
-    for (tag, payload, state) in [
-        (b"LCI1", digest.as_slice(), Publication::Intent),
-        (b"LCR1", &[][..], Publication::Receipt),
-    ] {
-        let checksum = hash.update(tag).update(payload).finalize();
-        let expected = [tag.as_slice(), payload, checksum.as_bytes()].concat();
-        let rest = &bytes[result.valid_end..];
-        if rest.len() < expected.len() && expected.starts_with(rest) {
-            return Ok(result);
-        }
-        if !rest.starts_with(&expected) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        result.valid_end += expected.len();
-        hash.update(checksum.as_bytes());
-        result.publication = state;
-    }
-    if result.valid_end != bytes.len() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(result)
+        checkpoints: records.checkpoints,
+        publication: records.publication,
+        valid_end: records.valid_end,
+    })
 }
 
 #[cfg(test)]
