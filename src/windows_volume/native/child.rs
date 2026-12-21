@@ -3367,21 +3367,32 @@ mod tests {
         Ok(())
     }
 
+    fn open_test_agent(path: &Path) -> io::Result<(Account, super::super::ProfileChain)> {
+        let account = Account::current()?;
+        let chain = super::super::ProfilePath::open_path(path)
+            .unwrap()
+            .open_agent(&account)
+            .unwrap();
+        Ok((account, chain))
+    }
+
     #[test]
     fn import_serves_only_the_current_private_configuration() -> io::Result<()> {
         use super::super::ProfilePath;
-        use crate::{account_format::Access, control::serve_import};
+        use crate::{account_format::Access, control::serve_from};
 
         let scratch = Scratch::new("agent-import");
         let canonical = scratch.0.canonicalize()?;
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let account = Account::current()?;
-        let profile = ProfilePath::open_path(path).unwrap();
-        let config = profile.configure(&account, Some(Access::Create), || Ok(()))?;
-        let chain = profile.open_agent(&account).unwrap();
+        let config = ProfilePath::open_path(path).unwrap().configure(
+            &account,
+            Some(Access::Create),
+            || Ok(()),
+        )?;
         let hello = b"\0\0\0\x06XFER\x01\x09";
         let mut output = Vec::new();
-        serve_import(&hello[..], &mut output, &chain, &account)?;
+        serve_from(&hello[..], &mut output, || open_test_agent(path))?;
         let mut expected = hello.to_vec();
         expected.extend([0, 0, 0, 33, 2]);
         expected.extend(config.ids.initiator);
@@ -3390,15 +3401,22 @@ mod tests {
 
         set_acl(&path.join(".xfer-agent/access"), "(A;;FR;;;BU)");
         output.clear();
-        let error = serve_import(&hello[..], &mut output, &chain, &account).unwrap_err();
+        let error = serve_from(&hello[..], &mut output, || open_test_agent(path)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(output, hello);
 
         output.clear();
         let inspect = b"\0\0\0\x06XFER\x01\x41";
-        let error = serve_import(&inspect[..], &mut output, &chain, &account).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(output.is_empty());
+        let mut body = b"nonce-0123456789\x02".to_vec();
+        body.extend(config.ids.initiator);
+        body.extend(config.ids.agent);
+        body.extend(b"data");
+        let input = [&inspect[..], &(body.len() as u32).to_be_bytes(), &body].concat();
+        serve_from(input.as_slice(), &mut output, || open_test_agent(path))?;
+        assert_eq!(
+            output,
+            [&inspect[..], b"\0\0\0\x12nonce-0123456789\x02\x05"].concat()
+        );
         Ok(())
     }
 
@@ -3566,7 +3584,7 @@ mod tests {
     #[test]
     fn inspect_wire_answers_one_exact_hello_from_the_profile() -> io::Result<()> {
         use super::super::ProfilePath;
-        use crate::{account_format::Access, control::inspect};
+        use crate::{account_format::Access, control::serve_from};
 
         const HELLO: &[u8] = b"\0\0\0\x06XFER\x01\x41";
         let scratch = Scratch::new("agent-inspect-wire");
@@ -3580,13 +3598,9 @@ mod tests {
         let data = path.join(".xfer-agent").join("root").join("data");
         fs::write(&data, b"abc")?;
         set_acl(&data, "");
-        let chain = ProfilePath::open_path(path)
-            .unwrap()
-            .open_agent(&account)
-            .unwrap();
         let serve = |input: &[u8]| {
             let mut output = Vec::new();
-            let result = inspect::serve(input, &mut output, &chain, &account);
+            let result = serve_from(input, &mut output, || open_test_agent(path));
             (result, output)
         };
         let exchange = |direction: u8, size: &[u8], name: &str| {
@@ -3617,13 +3631,19 @@ mod tests {
             [HELLO, b"\0\0\0\x12nonce-0123456789\x01\x02"].concat()
         );
 
+        let import = b"\0\0\0\x06XFER\x01\x09";
+        let (result, output) = serve(import);
+        result?;
+        let pair = [ids.initiator, ids.agent].concat();
+        assert_eq!(output, [&import[..], b"\0\0\0\x21\x03", &pair].concat());
+
         for (hello, kind) in [
             (&b"\0\0\0\x06XFER\x01\x05"[..], io::ErrorKind::Unsupported),
             (b"\0\0\0\x07XFER\x01\x41\0", io::ErrorKind::InvalidData),
         ] {
             let (result, output) = serve(hello);
             assert_eq!(result.unwrap_err().kind(), kind);
-            assert!(output.is_empty());
+            assert_eq!(output, b"\0\0\0\x06XFER\x01\x01");
         }
         let (result, output) = serve(&[HELLO, b"\0\x01\0\x01"].concat());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);

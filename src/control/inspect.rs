@@ -2,8 +2,6 @@ use super::*;
 use crate::layout::Layout;
 #[cfg(target_os = "linux")]
 use crate::{agent::Inspection, sender::linux::Error as SenderError};
-#[cfg(windows)]
-use crate::{windows_account::Account, windows_volume::ProfileChain};
 #[cfg(target_os = "linux")]
 use std::fs::File;
 
@@ -135,23 +133,7 @@ pub(super) fn serve(
     })
 }
 
-#[cfg(windows)]
-pub fn serve(
-    mut input: impl Read,
-    mut output: impl Write,
-    profile: &ProfileChain,
-    account: &Account,
-) -> io::Result<()> {
-    check_hello(&read_frame(&mut input)?, HELLO)?;
-    write_frame(&mut output, HELLO)?;
-    answer(
-        &read_frame(&mut input)?,
-        &mut output,
-        |ids, remote, name| profile.inspect_remote(account, ids, remote, name),
-    )
-}
-
-fn answer(
+pub(super) fn answer(
     body: &[u8],
     output: &mut impl Write,
     inspect: impl FnOnce(&PushPrincipals, Remote, &str) -> Result<Layout, Refusal>,
