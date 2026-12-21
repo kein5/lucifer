@@ -1061,6 +1061,137 @@ mod tests {
         assert_eq!(fs::read(scratch.0.join("saved")).unwrap(), b"original");
     }
 
+    fn receiver_fixture(
+        label: &str,
+        variable: &str,
+        account: &Account,
+    ) -> io::Result<(Option<Scratch>, File)> {
+        let child = std::env::var(variable)
+            .ok()
+            .map(|pid| pid.parse::<u32>().unwrap());
+        let scratch = child.is_none().then(|| Scratch::new(label));
+        let anchor = if let Some(pid) = child {
+            let root = Scratch::path(label, pid);
+            open_with(&root, DIRECTORY_ACCESS)?
+        } else {
+            let scratch = scratch.as_ref().unwrap();
+            let anchor = scratch.open();
+            drop(super::create_metadata_directory(
+                anchor.as_handle(),
+                account,
+            )?);
+            fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
+            let parent = super::open_private_child(
+                anchor.as_handle(),
+                "destination",
+                ChildKind::Directory,
+                account,
+            )?;
+            let metadata = super::create_metadata_directory(parent.as_handle(), account)?;
+            create_private_file(metadata.as_handle(), "lock", account)?;
+            anchor
+        };
+        Ok((scratch, anchor))
+    }
+
+    #[test]
+    fn pull_retries_failed_flushes_after_exit_at_rename() -> io::Result<()> {
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::{
+                checkpoint::publication::Error,
+                journal,
+                reconcile::{Action, Binding, Direction},
+            },
+            windows_volume::LockedReceiverParent,
+        };
+
+        const CHILD: &str = "LUCIFER_TEST_PULL_RENAME";
+        const RENAMED: i32 = 73;
+        let account = Account::current()?;
+        let (scratch, anchor) = receiver_fixture("pull-rename", CHILD, &account)?;
+        if scratch.is_some() {
+            let status = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("windows_volume::native::child::tests::pull_retries_failed_flushes_after_exit_at_rename")
+                .env(CHILD, std::process::id().to_string())
+                .status()?;
+            assert_eq!(status.code(), Some(RENAMED));
+        }
+        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        let layout = Layout::new(1).unwrap();
+        let digest = *blake3::hash(b"a").as_bytes();
+        let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+        let request = Binding {
+            job: 1,
+            initiator: b"alice",
+            agent: b"bob",
+            direction: Direction::Pull,
+            source: b"source",
+            parent: held.parent_id(),
+            final_name: "result",
+            manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+            expected: None,
+            no_replace: true,
+        };
+        let name = format!("job-{:032x}", request.job);
+        if scratch.is_none() {
+            let stage = StageFile::create(held.parent(), 0xab, &account)?;
+            stage.file().write_all(b"a")?;
+            stage.file().sync_all()?;
+            let mut intent = stage.receiver_header(&request, &canonical)?;
+            intent.extend(journal::encode(layout, 1, &[0])?);
+            intent.extend(b"LCI1");
+            intent.extend(digest);
+            intent.extend(blake3::hash(&intent).as_bytes());
+            let mut file = create_private_file(held.metadata(), &name, &account)?;
+            file.write_all(&intent)?;
+            file.sync_all()?;
+            let _published = stage.rename_noreplace(request.final_name)?;
+            std::process::exit(RENAMED);
+        }
+
+        assert_eq!(
+            held.query_publication(&request).unwrap(),
+            Action::FinishSync
+        );
+        let intent = held.read_journal(request.job)?;
+        let mut receipt = intent.clone();
+        receipt.extend(b"LCR1");
+        receipt.extend(blake3::hash(&receipt).as_bytes());
+        let fail_at = |length| {
+            let injected = std::cell::Cell::new(false);
+            let result = held.finish_pull_with_sync(&request, |file| {
+                if file.metadata()?.len() == length {
+                    injected.set(true);
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                file.sync_all()
+            });
+            assert!(injected.get());
+            assert!(
+                matches!(result, Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::StorageFull)
+            );
+        };
+        fail_at(1);
+        assert_eq!(held.read_journal(request.job)?, intent);
+        let path = scratch.as_ref().unwrap().0.join("destination");
+        OpenOptions::new()
+            .append(true)
+            .open(path.join(".lucifer").join(name))?
+            .write_all(b"LCR")?;
+        fail_at(intent.len() as u64);
+        assert_eq!(held.read_journal(request.job)?, intent);
+        fail_at(receipt.len() as u64);
+        assert_eq!(held.read_journal(request.job)?, receipt);
+        fail_at(receipt.len() as u64);
+        assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
+        assert_eq!(held.read_journal(request.job)?, receipt);
+        assert_eq!(fs::read(path.join("result"))?, b"a");
+        Ok(())
+    }
+
     #[test]
     fn receiver_header_reopens_its_stage_after_checking_the_binding() {
         use crate::{
@@ -1327,31 +1458,7 @@ mod tests {
 
         const CHILD: &str = "LUCIFER_TEST_RESUME_FLUSH";
         let account = Account::current()?;
-        let child = std::env::var(CHILD)
-            .ok()
-            .map(|pid| pid.parse::<u32>().unwrap());
-        let scratch = child.is_none().then(|| Scratch::new("resume-flush"));
-        let anchor = if let Some(pid) = child {
-            let root = Scratch::path("resume-flush", pid);
-            open_with(&root, DIRECTORY_ACCESS)?
-        } else {
-            let scratch = scratch.as_ref().unwrap();
-            let anchor = scratch.open();
-            drop(super::create_metadata_directory(
-                anchor.as_handle(),
-                &account,
-            )?);
-            fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
-            let parent = super::open_private_child(
-                anchor.as_handle(),
-                "destination",
-                ChildKind::Directory,
-                &account,
-            )?;
-            let metadata = super::create_metadata_directory(parent.as_handle(), &account)?;
-            create_private_file(metadata.as_handle(), "lock", &account)?;
-            anchor
-        };
+        let (scratch, anchor) = receiver_fixture("resume-flush", CHILD, &account)?;
         let open = || LockedReceiverParent::open(anchor.as_handle(), "destination", &account);
         let held = open()?;
         let parent = *held.parent_id();
@@ -1371,7 +1478,7 @@ mod tests {
             no_replace: true,
         };
 
-        if child.is_some() {
+        if scratch.is_none() {
             let injected = std::cell::Cell::new(false);
             let result = held.resume_with_sync(&request, |_| {
                 injected.set(true);

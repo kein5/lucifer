@@ -229,7 +229,12 @@ mod native {
         FinishPull,
     }
 
-    fn append_receipt(mut journal: &File, prefix: &[u8], torn: bool) -> io::Result<()> {
+    fn append_receipt(
+        mut journal: &File,
+        prefix: &[u8],
+        torn: bool,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         use std::io::{Seek, SeekFrom};
 
         let checksum = blake3::Hasher::new()
@@ -243,7 +248,7 @@ mod native {
         }
         if torn {
             journal.set_len(end)?;
-            journal.sync_all()?;
+            sync(journal)?;
         }
         journal.seek(SeekFrom::Start(end))?;
         journal.write_all(&receipt)
@@ -387,6 +392,14 @@ mod native {
         /// Verify a published pull and sync its receipt before returning Completed.
         /// PublishedUncertain means the final file verified but sync or revalidation failed.
         pub fn finish_pull(&self, request: &Binding<'_>) -> Result<Action, publication::Error> {
+            self.finish_pull_with_sync(request, File::sync_all)
+        }
+
+        fn finish_pull_with_sync(
+            &self,
+            request: &Binding<'_>,
+            sync: impl Fn(&File) -> io::Result<()>,
+        ) -> Result<Action, publication::Error> {
             use publication::Error::{PublishedUncertain, Unknown, Verification};
 
             if request.direction != Direction::Pull {
@@ -419,16 +432,17 @@ mod native {
             };
             recheck().map_err(PublishedUncertain)?;
             if action == Action::FinishSync {
-                file.sync_all().map_err(PublishedUncertain)?;
+                sync(&file).map_err(PublishedUncertain)?;
                 recheck().map_err(PublishedUncertain)?;
                 append_receipt(
                     &journal,
                     &bytes[..replay.valid_end],
                     replay.valid_end < bytes.len(),
+                    &sync,
                 )
                 .map_err(PublishedUncertain)?;
             }
-            journal.sync_all().map_err(PublishedUncertain)?;
+            sync(&journal).map_err(PublishedUncertain)?;
             recheck().map_err(PublishedUncertain)?;
             Ok(Action::Completed)
         }
