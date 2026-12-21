@@ -352,7 +352,7 @@ mod native {
 
         pub fn started_push<'a>(
             &'a self,
-            source: &job_format::WindowsPushSource,
+            source: &'a job_format::WindowsPushSource,
             alias: &str,
             principals: crate::push_binding::Principals<'_>,
             remote: &'a str,
@@ -371,6 +371,7 @@ mod native {
                 attempt: self.new_attempt()?,
                 plan,
                 remote,
+                source,
             })
         }
 
