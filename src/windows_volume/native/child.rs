@@ -3199,11 +3199,13 @@ pub(super) mod tests {
         ));
         fs::write(path.join("missing"), b"old").unwrap();
         let (query, replies, _) = peer(Some(Staging), false);
+        let mut announced = 0;
         assert!(matches!(
-            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink(), || ()),
+            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink(), || announced += 1),
             Err(PushFailure::Transfer(crate::sender::StdioError::OutcomeUnknown(e)))
                 if e.kind() == io::ErrorKind::UnexpectedEof
         ));
+        assert_eq!(announced, 1);
         resume(Some(Staging)).unwrap();
         drop(job);
 
