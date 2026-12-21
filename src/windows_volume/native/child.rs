@@ -1513,8 +1513,17 @@ mod tests {
 
         const CHILD: &str = "LUCIFER_TEST_INTENT_RESYNC";
         const FAILED_SYNC: i32 = 76;
+        const RIVAL: &str = "LUCIFER_TEST_CREATE_RIVAL";
+        const CREATED: i32 = 77;
+        const LABEL: &str = "publish-conflict";
+        const FINAL: &str = "result";
+        if let Ok(pid) = std::env::var(RIVAL) {
+            let path = Scratch::path(LABEL, pid.parse().unwrap()).join("destination");
+            File::create_new(path.join(FINAL))?.write_all(b"other")?;
+            std::process::exit(CREATED);
+        }
         let account = Account::current()?;
-        let (scratch, anchor) = receiver_fixture("publish-conflict", CHILD, &account)?;
+        let (scratch, anchor) = receiver_fixture(LABEL, CHILD, &account)?;
         let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
         let layout = Layout::new(1).unwrap();
         let digest = *blake3::hash(b"a").as_bytes();
@@ -1528,7 +1537,7 @@ mod tests {
             direction: Direction::Push,
             source: b"source",
             parent: &parent,
-            final_name: "result",
+            final_name: FINAL,
             manifest_id: manifest.id(),
             expected: None,
             no_replace: true,
@@ -1569,7 +1578,20 @@ mod tests {
         };
         let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
         let path = scratch.as_ref().unwrap().0.join("destination");
-        fs::write(path.join(request.final_name), b"other")?;
+        let exe = std::env::current_exe()?;
+        let run_child = |role: &str| {
+            Command::new(&exe)
+                .arg("--exact")
+                .arg(concat!(
+                    "windows_volume::native::child::tests::",
+                    "late_conflict_preserves_intent_for_retry_after_failed_resync"
+                ))
+                .env(role, std::process::id().to_string())
+                .status()
+        };
+        assert_eq!(run_child(RIVAL)?.code(), Some(CREATED));
+        let target = path.join(FINAL);
+        let original = super::ntfs_identity(&File::open(&target)?)?;
         let confirmed = SourceConfirmation {
             attempt,
             manifest_id: manifest.id(),
@@ -1579,20 +1601,16 @@ mod tests {
             Err(Error::Conflict(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
         drop(receiver);
-        assert_eq!(fs::read(path.join(request.final_name))?, b"other");
+        assert_eq!(super::ntfs_identity(&File::open(&target)?)?, original);
+        assert_eq!(fs::read(&target)?, b"other");
         assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
         let saved = held.read_journal(request.job)?;
         let (_, replay) = held.replay(&saved, &request)?;
         assert_eq!(replay.publication, Publication::Intent);
         assert_eq!(replay.valid_end, saved.len());
-        fs::remove_file(path.join(request.final_name))?;
+        fs::remove_file(&target)?;
         drop(held);
-        let status = Command::new(std::env::current_exe()?)
-            .arg("--exact")
-            .arg("windows_volume::native::child::tests::late_conflict_preserves_intent_for_retry_after_failed_resync")
-            .env(CHILD, std::process::id().to_string())
-            .status()?;
-        assert_eq!(status.code(), Some(FAILED_SYNC));
+        assert_eq!(run_child(CHILD)?.code(), Some(FAILED_SYNC));
 
         let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
         assert!(!path.join(request.final_name).try_exists()?);
