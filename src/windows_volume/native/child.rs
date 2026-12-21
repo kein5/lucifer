@@ -1417,6 +1417,11 @@ mod tests {
     }
 
     #[test]
+    fn failed_readback_sync_leaves_the_repaired_stage_without_intent() -> io::Result<()> {
+        restart_repaired_chunk(RepairExit::FailedReadbackSync)
+    }
+
+    #[test]
     fn failed_new_intent_sync_leaves_the_repaired_stage_for_retry() -> io::Result<()> {
         restart_repaired_chunk(RepairExit::FailedIntentSync)
     }
@@ -1437,6 +1442,7 @@ mod tests {
         Ack = 75,
         FailedIntentSync = 77,
         LostDone = 78,
+        FailedReadbackSync = 79,
     }
 
     fn restart_repaired_chunk(stop: RepairExit) -> io::Result<()> {
@@ -1455,6 +1461,11 @@ mod tests {
 
         const CHILD: &str = "LUCIFER_TEST_REPAIR_ACK";
         let (label, test, generation) = match stop {
+            RepairExit::FailedReadbackSync => (
+                "repair-readback",
+                "failed_readback_sync_leaves_the_repaired_stage_without_intent",
+                4,
+            ),
             RepairExit::Ack => (
                 "repair-ack",
                 "repaired_chunk_survives_exit_after_ack_and_publishes_after_restart",
@@ -1537,6 +1548,19 @@ mod tests {
                 manifest_id: manifest.id(),
             };
             match stop {
+                RepairExit::FailedReadbackSync => {
+                    use crate::recovery::readback;
+
+                    readback::SYNC_STAGE
+                        .set(|_| Err(io::ErrorKind::StorageFull.into()))
+                        .unwrap();
+                    assert!(matches!(
+                        receiver.commit(&manifest, Some(confirmed), None),
+                        Err(Error::Verification(readback::Error::Io(e)))
+                            if e.kind() == io::ErrorKind::StorageFull
+                    ));
+                    std::process::exit(stop as i32);
+                }
                 RepairExit::Ack => std::process::exit(stop as i32),
                 RepairExit::LostDone => {
                     use crate::recovery::checkpoint::publication::StdioError;
@@ -1602,7 +1626,9 @@ mod tests {
                 assert_eq!(fs::read(path.join(request.final_name))?, b"a");
                 return Ok(());
             }
-            RepairExit::Ack => {
+            RepairExit::Ack | RepairExit::FailedReadbackSync => {
+                assert_eq!(replay.publication, Publication::Staging);
+                assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
                 let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
                 assert_eq!(receiver.bitmap().missing().next(), None);
                 super::require_absent(held.parent(), request.final_name)?;
