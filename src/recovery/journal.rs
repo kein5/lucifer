@@ -1,4 +1,5 @@
 pub mod header;
+pub mod receiver;
 
 use super::{Bitmap, checkpoint::MAX_BATCH};
 use crate::layout::Layout;
@@ -38,14 +39,14 @@ pub struct Replay {
     pub valid_bytes: usize,
 }
 
-pub(super) struct ReplayState {
-    pub(super) result: Replay,
+struct ReplayState {
+    result: Replay,
     layout: Layout,
     seen: Bitmap,
 }
 
 impl ReplayState {
-    pub(super) fn new(layout: Layout, previous: u64) -> Self {
+    fn new(layout: Layout, previous: u64) -> Self {
         Self {
             result: Replay {
                 generation: previous,
@@ -57,7 +58,7 @@ impl ReplayState {
         }
     }
 
-    pub(super) fn delta(&mut self, record: &[u8]) -> io::Result<()> {
+    fn delta(&mut self, record: &[u8]) -> io::Result<()> {
         let invalid = io::ErrorKind::InvalidData;
         let layout = self.layout;
         let generation = self.result.generation.checked_add(1).ok_or(invalid)?;
@@ -113,12 +114,7 @@ impl ReplayState {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn correct(
-        &mut self,
-        rest: &[u8],
-        journal_prefix_hasher: &blake3::Hasher,
-    ) -> io::Result<()> {
+    fn correct(&mut self, rest: &[u8], journal_prefix_hasher: &blake3::Hasher) -> io::Result<()> {
         let invalid = io::ErrorKind::InvalidData;
         let generation = self.result.generation.checked_add(1).ok_or(invalid)?;
         let mut expected = [b"LCS1".as_slice(), &generation.to_be_bytes()].concat();
