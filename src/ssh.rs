@@ -1,3 +1,5 @@
+pub mod records;
+
 use std::{
     io,
     time::{Duration, Instant},
@@ -32,6 +34,15 @@ impl Stage {
         };
         let message = format!("{label} timeout after {}s", self.seconds());
         io::Error::new(io::ErrorKind::TimedOut, message)
+    }
+}
+
+#[cfg(windows)]
+fn label_timeout(stage: Stage, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::TimedOut {
+        stage.timeout()
+    } else {
+        error
     }
 }
 

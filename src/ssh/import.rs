@@ -1,4 +1,4 @@
-use super::Stage;
+use super::{Stage, label_timeout};
 use crate::{
     control, valid_alias,
     windows_account::Account,
@@ -9,14 +9,6 @@ use std::{
     io::{self, Read, Write},
     time::Instant,
 };
-
-fn label_timeout(stage: Stage, error: io::Error) -> io::Error {
-    if error.kind() == io::ErrorKind::TimedOut {
-        stage.timeout()
-    } else {
-        error
-    }
-}
 
 /// Fetch the remote configuration for setup without saving it.
 pub fn fetch(account: &Account, alias: &str) -> io::Result<AgentConfiguration> {

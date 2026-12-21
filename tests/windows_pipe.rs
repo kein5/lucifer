@@ -234,3 +234,55 @@ fn wait_terminates_a_child_that_outlives_the_deadline() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn transfer_pipes_reject_expired_greetings_and_truncated_records() -> io::Result<()> {
+    use lucifer_xfer::{
+        control::progress::Transfer, recovery::checkpoint::batch::Attempt, ssh::records,
+    };
+
+    let account = Account::current()?;
+    let (mut writer, mut stdin) = child_stdin(&account)?;
+    let (mut reader, mut stdout) = child_stdout(&account)?;
+    let attempt = Attempt { job: 1, nonce: 2 };
+    let hello = b"\0\0\0\x06XFER\x01\x15";
+    stdout.write_all(hello)?;
+    stdout.write_all(b"\0\0\0\x02a")?;
+    drop(stdout);
+
+    let error = records::windows(
+        &mut reader,
+        &mut writer,
+        Instant::now(),
+        Transfer::Push,
+        attempt,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+
+    {
+        let (mut input, mut output) = records::windows(
+            &mut reader,
+            &mut writer,
+            Instant::now() + WATCHDOG,
+            Transfer::Push,
+            attempt,
+        )?;
+        output.write_all(b"\x1a")?;
+        let mut byte = [0];
+        input.read_exact(&mut byte)?;
+        assert_eq!(byte, *b"a");
+        assert_eq!(
+            input.check_eof().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    drop(writer);
+    let mut sent = Vec::new();
+    stdin.read_to_end(&mut sent)?;
+    assert_eq!(sent, [hello.as_slice(), b"\x1a"].concat());
+
+    Ok(())
+}
