@@ -1054,7 +1054,7 @@ mod tests {
         };
         use crate::{
             account_format::PushPrincipals,
-            control::inspect::{Refusal, Remote},
+            control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Refusal, Remote},
             recovery::reconcile::Direction,
         };
 
@@ -1066,20 +1066,44 @@ mod tests {
         let index = || profile().open_index(&account);
         let parent = path.join("dir");
         let file = parent.join("file.txt");
-        let local_error = |alias, direction| {
-            inspect_with(
-                index(),
+        let over_push = format!("{}é", "x".repeat(MAX_PUSH_NAME - 1));
+        let over_pull = format!("{}é", "x".repeat(MAX_PULL_NAME - 1));
+        for (alias, direction, name) in [
+            ("-lab", Direction::Pull, "file"),
+            ("lab", Direction::Push, "../file"),
+            ("lab", Direction::Push, &over_push),
+            ("lab", Direction::Pull, &over_pull),
+        ] {
+            let result = inspect_with(
+                || panic!("unexpected index access"),
                 &account,
                 alias,
                 direction,
                 &file,
-                "out/data",
+                name,
+                |_, _, _, _, _| panic!("unexpected SSH"),
+            );
+            assert!(matches!(result, Err(InspectError::InvalidInput)));
+        }
+
+        let local_error = |alias, direction, name| {
+            inspect_with(
+                index,
+                &account,
+                alias,
+                direction,
+                &file,
+                name,
                 |_, _, _, _, _| panic!("unexpected SSH"),
             )
         };
 
         assert!(matches!(
-            local_error("lab", Direction::Push),
+            local_error("lab", Direction::Pull, &over_push),
+            Err(InspectError::Profile(ProfileError::MissingIndexDirectory))
+        ));
+        assert!(matches!(
+            local_error("lab", Direction::Push, "out/data"),
             Err(InspectError::Profile(ProfileError::MissingIndexDirectory))
         ));
         let pair = PushPrincipals {
@@ -1088,7 +1112,7 @@ mod tests {
         };
         profile().import(&account, "lab", &pair, || Ok(()))?;
         assert!(matches!(
-            local_error("Lab", Direction::Push),
+            local_error("Lab", Direction::Push, "out/data"),
             Err(InspectError::Prepare(
                 PrepareInspectError::MissingPrincipals
             ))
@@ -1096,13 +1120,13 @@ mod tests {
         set_acl(&file, "");
         set_acl(&parent, "");
         assert!(matches!(
-            local_error("lab", Direction::Pull),
+            local_error("lab", Direction::Pull, "out/data"),
             Err(InspectError::Prepare(PrepareInspectError::Destination(e)))
                 if e.kind() == io::ErrorKind::AlreadyExists
         ));
 
         let result = inspect_with(
-            index(),
+            index,
             &account,
             "lab",
             Direction::Push,
@@ -1120,7 +1144,7 @@ mod tests {
             Err(InspectError::Refused(Refusal::Denied))
         ));
         let result = inspect_with(
-            index(),
+            index,
             &account,
             "lab",
             Direction::Pull,
@@ -1133,7 +1157,7 @@ mod tests {
         );
         assert!(matches!(result, Err(InspectError::Ssh(e)) if e.kind() == io::ErrorKind::TimedOut));
         let accepted = inspect_with(
-            index(),
+            index,
             &account,
             "lab",
             Direction::Pull,

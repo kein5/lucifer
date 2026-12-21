@@ -77,7 +77,7 @@ mod native {
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
         account_format::{Access, PushPrincipals},
-        control::inspect::{Refusal, Remote},
+        control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Refusal, Remote},
         job_format::{self, JobState},
         layout::Layout,
         recovery::{
@@ -731,6 +731,7 @@ mod native {
 
     #[derive(Debug)]
     pub enum InspectError {
+        InvalidInput,
         Profile(ProfileError),
         Prepare(PrepareInspectError),
         Ssh(io::Error),
@@ -745,7 +746,7 @@ mod native {
         name: &str,
     ) -> Result<Layout, InspectError> {
         inspect_with(
-            IndexChain::open(account),
+            || IndexChain::open(account),
             account,
             alias,
             direction,
@@ -756,7 +757,7 @@ mod native {
     }
 
     fn inspect_with(
-        index: Result<IndexChain, ProfileError>,
+        open_index: impl FnOnce() -> Result<IndexChain, ProfileError>,
         account: &Account,
         alias: &str,
         direction: Direction,
@@ -770,7 +771,14 @@ mod native {
             &str,
         ) -> io::Result<Result<Layout, Refusal>>,
     ) -> Result<Layout, InspectError> {
-        let (ids, remote) = index
+        let limit = match direction {
+            Direction::Push => MAX_PUSH_NAME,
+            Direction::Pull => MAX_PULL_NAME,
+        };
+        if !crate::valid_alias(alias) || name.len() > limit || !crate::valid_name(name) {
+            return Err(InspectError::InvalidInput);
+        }
+        let (ids, remote) = open_index()
             .map_err(InspectError::Profile)?
             .prepare_inspect(account, alias, direction, path)
             .map_err(InspectError::Prepare)?;
