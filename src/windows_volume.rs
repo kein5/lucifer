@@ -65,6 +65,7 @@ fn file_identity(volume_serial: u64, file_id: [u8; 16], internal: u64) -> Option
 #[cfg(windows)]
 mod native {
     mod child;
+    mod staging;
     pub use child::{
         ChildKind, SourceStamp, StageFile, create_private_file, open_child, open_private_child,
         recheck_final,

@@ -368,9 +368,20 @@ impl<'a> StageFile<'a> {
         if saved.binding != *request {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let nonce = u128::from_str_radix(&saved.name[PARTIAL_PREFIX.len()..], 16)
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        Ok((Self::reopen(parent, nonce, saved.identity, account)?, saved))
+        Ok((Self::reopen_saved(parent, &saved, account)?, saved))
+    }
+
+    pub(super) fn reopen_saved(
+        parent: BorrowedHandle<'a>,
+        saved: &stage_record::ReceiverHeader<'_>,
+        account: &Account,
+    ) -> io::Result<Self> {
+        let nonce = saved
+            .name
+            .strip_prefix(PARTIAL_PREFIX)
+            .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Self::reopen(parent, nonce, saved.identity, account)
     }
 
     fn open(parent: BorrowedHandle<'a>, nonce: u128, operation: Operation<'_>) -> io::Result<Self> {
