@@ -40,6 +40,11 @@ impl StartedPush<'_> {
     pub fn attempt(&self) -> Attempt {
         self.attempt
     }
+    #[cfg(windows)]
+    pub fn file_digest(&self) -> &Digest {
+        self.plan.manifest.file_digest()
+    }
+
     /// Supply fresh SSH streams. Request 1 negotiates push with a result
     /// query, then SRCE repeats the saved source and PRNT must return the saved
     /// parent. Manifest 2 resends the saved manifest and result 3 answers.

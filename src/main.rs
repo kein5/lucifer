@@ -1653,6 +1653,43 @@ fn write_new_pull_completion(
     Ok(write_completion(output, job, &digest, failure))
 }
 
+#[cfg(all(windows, test))]
+fn write_recovered_push<'a>(
+    output: &mut impl Write,
+    push: lucifer_xfer::sender::StartedPush<'a>,
+    resume: impl FnOnce(
+        lucifer_xfer::sender::StartedPush<'a>,
+    ) -> std::io::Result<lucifer_xfer::ssh::PushStatus>,
+) -> ExitCode {
+    use lucifer_xfer::{control, sender::StdioError, ssh::PushStatus};
+
+    let job = push.attempt().job;
+    let digest = *push.file_digest();
+    let (code, message) = match resume(push) {
+        Ok(PushStatus::Complete(shutdown)) => {
+            let failure = shutdown
+                .err()
+                .map(|_| "SSH shutdown failed after completion");
+            return write_completion(output, job, &digest, failure);
+        }
+        Ok(PushStatus::Conflict) => (6, "push destination conflict"),
+        Ok(PushStatus::InsufficientSpace) => (7, "insufficient space"),
+        Ok(PushStatus::RecoveryInsufficientSpace) => {
+            (7, "unknown: insufficient space for push recovery")
+        }
+        Err(error) | Ok(PushStatus::Failed(StdioError::OutcomeUnknown(error))) => {
+            if control::is_unsupported_hello(&error) {
+                (8, "unknown: unsupported SSH agent protocol")
+            } else {
+                (4, "unknown: push completion unconfirmed")
+            }
+        }
+        Ok(PushStatus::Failed(error)) => return sender_failure(error, "push"),
+    };
+    let _ = writeln!(output, "xfer: {message}");
+    ExitCode::from(code)
+}
+
 #[cfg(windows)]
 fn write_recovered_pull<'j, 'r>(
     output: &mut impl Write,
@@ -2365,4 +2402,123 @@ fn recovered_pull_reports_completion_or_the_recovery_failure() {
             (expected.0, ExitCode::from(expected.1))
         );
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
+fn push_retry_reports_the_published_job() -> std::io::Result<()> {
+    use lucifer_xfer::{
+        job_format::WindowsPushSource,
+        layout::Layout,
+        manifest::{self, Manifest},
+        push_binding::Principals,
+        recovery::reconcile::Binding,
+        ssh::PushStatus,
+        windows_account::Account,
+        windows_volume::IndexChain,
+    };
+    use std::io::{ErrorKind, sink};
+
+    assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
+    let account = Account::current()?;
+    let chain = IndexChain::open(&account).unwrap();
+    let ids = chain.push_principals(&account, "lab")?.unwrap();
+    let principals = Principals {
+        initiator: &ids.initiator,
+        agent: &ids.agent,
+    };
+    let missing = account.profile().join(".xfer").join("missing-source");
+    assert!(!missing.try_exists()?);
+    let source = WindowsPushSource::resolve(missing.as_os_str(), "".as_ref())?;
+    let open = || {
+        chain
+            .open_push(&account, &source, "lab", "file", None, principals)
+            .unwrap()
+    };
+    let (job, retry) = open();
+    assert_eq!(retry, Retry::Transfer);
+    let id = job.job();
+    let digest = blake3::hash(b"old");
+    let encoded = manifest::encode(
+        Layout::new(3).unwrap(),
+        digest.as_bytes(),
+        &[*digest.as_bytes()],
+    )
+    .unwrap();
+    let binding = Binding {
+        job: id,
+        initiator: principals.initiator,
+        agent: principals.agent,
+        direction: Direction::Push,
+        source: &source.source_id(),
+        parent: &[7; 16],
+        final_name: "file",
+        manifest_id: Manifest::parse(&encoded, None).unwrap().id(),
+        expected: None,
+        no_replace: true,
+    };
+    drop(job.save_plan(&binding, &encoded)?.record_start()?);
+    let (job, retry) = open();
+    assert_eq!(retry, Retry::Query);
+    let query = || job.started_push(&source, "lab", principals, "file", None);
+    let mut output = Vec::new();
+    let code = write_recovered_push(&mut output, query()?, |_| {
+        Ok(PushStatus::RecoveryInsufficientSpace)
+    });
+    assert_eq!(code, ExitCode::from(7));
+    assert_eq!(
+        output,
+        b"xfer: unknown: insufficient space for push recovery\n"
+    );
+
+    for (mut hello, status, message) in [
+        (
+            b"\0\0\0\x06XFER\x01\x01".as_slice(),
+            8,
+            "unsupported SSH agent protocol",
+        ),
+        (&[][..], 4, "push completion unconfirmed"),
+    ] {
+        output.clear();
+        let code = write_recovered_push(&mut output, query()?, |push| {
+            let error = push.resume_over_stdio(&mut hello, &mut sink()).unwrap_err();
+            Ok(PushStatus::Failed(error))
+        });
+        assert_eq!(code, ExitCode::from(status));
+        assert_eq!(output, format!("xfer: unknown: {message}\n").as_bytes());
+    }
+
+    for (shutdown, code, warning) in [
+        (Ok(()), ExitCode::SUCCESS, ""),
+        (
+            Err(ErrorKind::BrokenPipe.into()),
+            ExitCode::from(4),
+            "xfer: SSH shutdown failed after completion\n",
+        ),
+    ] {
+        output.clear();
+        let returned = write_recovered_push(&mut output, query()?, |push| {
+            let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+            let mut frame = |number: u64, payload: &[u8]| {
+                replies.extend((40 + payload.len() as u32).to_be_bytes());
+                replies.extend(id.to_be_bytes());
+                replies.extend(push.attempt().nonce.to_be_bytes());
+                replies.extend(number.to_be_bytes());
+                replies.extend(payload);
+            };
+            frame(1, &[0]);
+            frame(1, &[b"PRNT".as_slice(), binding.parent].concat());
+            frame(3, &[b"DONE".as_slice(), digest.as_bytes()].concat());
+            push.resume_over_stdio(&mut replies.as_slice(), &mut sink())
+                .unwrap();
+            Ok(PushStatus::Complete(shutdown))
+        });
+        assert_eq!(returned, code);
+        assert_eq!(
+            output,
+            format!("xfer: completed: job {id:032x} blake3:{digest}\n{warning}").as_bytes()
+        );
+    }
+    Ok(())
 }
