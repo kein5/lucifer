@@ -3053,7 +3053,7 @@ pub(super) mod tests {
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
         use crate::recovery::checkpoint::confirmation::QueryResult::{Receipt, Staging};
-        let resume = |reply| {
+        let peer = |reply, send_done| {
             let query = job
                 .started_push(&source, "host", principals, "in/file", None)
                 .unwrap();
@@ -3085,17 +3085,25 @@ pub(super) mod tests {
                     }
                     chunk::request(&mut replies, request).unwrap();
                     chunk::finish(&mut replies, attempt, 1).unwrap();
-                    frame(&mut replies, 5, [b"DONE".as_slice(), &digest].concat());
+                    if send_done {
+                        frame(&mut replies, 5, [b"DONE".as_slice(), &digest].concat());
+                    }
                 }
                 Some(Receipt) => frame(&mut replies, 3, [b"DONE".as_slice(), &digest].concat()),
                 None => {}
             }
 
+            (query, replies, request)
+        };
+        let resume = |reply| {
+            let staged = reply == Some(Staging);
+            let (query, replies, request) = peer(reply, true);
+            let attempt = query.attempt();
             let mut sent = Vec::new();
             let mut input = replies.as_slice();
             let result = query.resume_over_stdio(&mut input, &mut sent);
             assert_eq!(&sent[54..62], b"\x03in/file");
-            if reply == Some(Staging) && result.is_ok() {
+            if staged && result.is_ok() {
                 assert!(input.is_empty());
                 let source_frame = &sent[62..];
                 let source_len = u32::from_be_bytes(source_frame[..4].try_into().unwrap()) as usize;
@@ -3118,6 +3126,24 @@ pub(super) mod tests {
             resume(None),
             Err(crate::sender::windows::StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
+        use crate::ssh::PushFailure;
+        let (query, replies, _) = peer(None, false);
+        assert!(matches!(
+            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink()),
+            Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        let (query, mut replies, _) = peer(None, false);
+        let attempt = query.attempt();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        confirmation::write_staging(&mut replies, attempt, 3, &manifest).unwrap();
+        let mut sent = Vec::new();
+        assert!(matches!(
+            query.resume_for_ssh(&mut replies.as_slice(), &mut sent),
+            Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        let mut start = Vec::new();
+        confirmation::write_start(&mut start, attempt, 4, binding.manifest_id).unwrap();
+        assert!(sent.ends_with(&start));
         resume(Some(Receipt)).unwrap();
         fs::write(path.join("missing"), b"new").unwrap();
         assert!(matches!(
@@ -3127,6 +3153,12 @@ pub(super) mod tests {
             ))
         ));
         fs::write(path.join("missing"), b"old").unwrap();
+        let (query, replies, _) = peer(Some(Staging), false);
+        assert!(matches!(
+            query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink()),
+            Err(PushFailure::Transfer(crate::sender::StdioError::OutcomeUnknown(e)))
+                if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
         resume(Some(Staging)).unwrap();
         drop(job);
 

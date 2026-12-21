@@ -215,9 +215,11 @@ After `STAG` 3, the CLI sends `STRT` 4 on the same stream. The agent locks
 the destination again, checks the journal and requires the final name to
 be absent. It rehashes the recorded chunks and syncs the corrected list.
 Only then does it send `STAG` 4 and request missing or damaged chunks.
-Without this second reply the CLI exits with code `4` and leaves the
-source unopened. This also applies to older agents that end the query
-after `STAG` 3.
+Until this second reply, the CLI leaves the source unopened. If it reads
+an unexpected EOF during recovery and the agent exits with code `7`, the
+CLI reports insufficient space and returns `7`. The outcome remains unknown.
+An older agent that ends the query after `STAG` 3 without reporting
+insufficient space still causes exit code `4`.
 
 The CLI opens the source and compares its manifest with the saved one.
 A mismatch stops the push with code `10`. The agent requires `CONF` 5

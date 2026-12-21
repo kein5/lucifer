@@ -23,7 +23,10 @@ fn receiver() -> io::Result<()> {
     process::exit(code.parse().unwrap());
 }
 
-fn reject(code: &str, error: impl FnOnce(&mut dyn Read) -> StdioError) -> io::Result<PushStatus> {
+fn reject<F: Into<PushFailure>>(
+    code: &str,
+    error: impl FnOnce(&mut dyn Read) -> F,
+) -> io::Result<PushStatus> {
     let mut child = Child::spawn(
         &Account::current()?,
         &env::current_exe()?,
@@ -54,7 +57,7 @@ fn reject(code: &str, error: impl FnOnce(&mut dyn Read) -> StdioError) -> io::Re
 }
 
 #[test]
-fn only_transport_eof_uses_receiver_exit() -> io::Result<()> {
+fn transport_eof_uses_receiver_exit() -> io::Result<()> {
     let conflict = reject("6", |input| {
         let error = input.read_exact(&mut [0]).unwrap_err();
         StdioError::Source(Send(Transport(error)))
@@ -82,6 +85,24 @@ fn only_transport_eof_uses_receiver_exit() -> io::Result<()> {
     assert!(matches!(
         timeout,
         PushStatus::Failed(StdioError::Source(Send(Transport(e)))) if e.kind() == io::ErrorKind::TimedOut
+    ));
+    Ok(())
+}
+
+#[test]
+fn recovery_eof_only_recognizes_insufficient_space() -> io::Result<()> {
+    let eof = |_: &mut dyn Read| PushFailure::Recovery(io::ErrorKind::UnexpectedEof.into());
+    assert!(matches!(
+        reject("7", eof)?,
+        PushStatus::RecoveryInsufficientSpace
+    ));
+    assert!(matches!(
+        reject("6", eof)?,
+        PushStatus::Failed(StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+    ));
+    assert!(matches!(
+        reject("7", |_| PushFailure::Recovery(io::ErrorKind::TimedOut.into()))?,
+        PushStatus::Failed(StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::TimedOut
     ));
     Ok(())
 }
