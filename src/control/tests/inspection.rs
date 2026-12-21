@@ -2,13 +2,9 @@ use super::*;
 
 const FEATURE: &[u8] = b"XFER\x01\x41";
 
+use crate::control::inspect_tests::IDS;
 use crate::layout::{Layout, MAX_SIZE};
 use inspect::{Refusal, Remote, request as inspect_remote};
-
-const IDS: PushPrincipals = PushPrincipals {
-    initiator: [1; 16],
-    agent: [2; 16],
-};
 
 #[test]
 fn inspect_binds_denial_before_destination_lookup() -> io::Result<()> {
@@ -103,36 +99,8 @@ fn malformed_inspections_never_open_the_account() -> io::Result<()> {
 }
 
 #[test]
-fn inspection_requires_exact_hello_and_bound_reply() -> io::Result<()> {
-    for (remote, limit) in [
-        (Remote::Pull, inspect::MAX_PULL_NAME),
-        (
-            Remote::Push(Layout::new(0).unwrap()),
-            inspect::MAX_PUSH_NAME,
-        ),
-    ] {
-        let mut output = Vec::new();
-        let error = inspect_remote(
-            &mut io::empty(),
-            &mut output,
-            &IDS,
-            remote,
-            &"a".repeat(limit + 1),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(output.is_empty());
-    }
-    let mut legacy = Vec::new();
-    write_frame(&mut legacy, HELLO)?;
-    let mut sent = Vec::new();
+fn inspection_requires_a_bound_reply() -> io::Result<()> {
     let push = Remote::Push(Layout::new(5).unwrap());
-    let error = inspect_remote(&mut legacy.as_slice(), &mut sent, &IDS, push, "new").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    let mut frames = sent.as_slice();
-    assert_eq!(read_frame(&mut frames)?, FEATURE);
-    assert!(frames.is_empty());
-
     for (index, status) in [(0, 0), (0, 1), (16, 0), (25, 0)] {
         let (mut peer, client) = UnixStream::pair()?;
         client.set_read_timeout(Some(Duration::from_secs(10)))?;

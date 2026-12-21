@@ -18,18 +18,18 @@
 //! then carry a status and, on success, the source size as a u64 BE.
 //! Configured CLI transfers wrap the copy exchange in the progress record layer.
 
+use crate::account_format::PushPrincipals;
 use crate::job_format::Retry;
 use crate::manifest::Digest;
 use crate::recovery::checkpoint::batch::Attempt;
 #[cfg(target_os = "linux")]
 use crate::{
-    agent::{AgentRoot, PrepareError, PushPrincipals, open_account_directory},
+    agent::{AgentRoot, PrepareError, open_account_directory},
     recovery::reconcile::Direction,
     sender::linux::rooted::StdioError,
 };
 use std::io::{self, ErrorKind, Read, Write};
 
-#[cfg(target_os = "linux")]
 pub mod inspect;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -136,11 +136,8 @@ pub(crate) fn import_hello(input: &mut impl Read, output: &mut impl Write) -> io
 
 pub(crate) fn import_response(
     input: &mut impl Read,
-) -> io::Result<(
-    crate::account_format::Access,
-    crate::account_format::PushPrincipals,
-)> {
-    use crate::account_format::{Access, PushPrincipals};
+) -> io::Result<(crate::account_format::Access, PushPrincipals)> {
+    use crate::account_format::Access;
     let frame = read_frame(input)?;
     let Some((&mode, raw)) = frame.split_first() else {
         return Err(invalid("empty configuration"));
@@ -430,6 +427,42 @@ mod pull_tests {
         assert!(request.attempt == ATTEMPT);
         assert!(request.operation == Operation::Pull);
         assert_eq!(request.name, "data");
+        assert!(frames.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+    use crate::layout::Layout;
+    use inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Remote, request};
+
+    pub(super) const IDS: PushPrincipals = PushPrincipals {
+        initiator: [1; 16],
+        agent: [2; 16],
+    };
+
+    #[test]
+    fn inspection_rejects_oversized_names_and_incompatible_peers() -> io::Result<()> {
+        for (remote, limit) in [
+            (Remote::Pull, MAX_PULL_NAME),
+            (Remote::Push(Layout::new(0).unwrap()), MAX_PUSH_NAME),
+        ] {
+            let mut output = Vec::new();
+            let name = "a".repeat(limit + 1);
+            let error = request(&mut io::empty(), &mut output, &IDS, remote, &name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(output.is_empty());
+        }
+        let mut legacy = Vec::new();
+        write_frame(&mut legacy, HELLO)?;
+        let mut sent = Vec::new();
+        let push = Remote::Push(Layout::new(5).unwrap());
+        let error = request(&mut legacy.as_slice(), &mut sent, &IDS, push, "new").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let mut frames = sent.as_slice();
+        assert_eq!(read_frame(&mut frames)?, b"XFER\x01\x41");
         assert!(frames.is_empty());
         Ok(())
     }

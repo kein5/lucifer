@@ -1,5 +1,8 @@
 use super::*;
-use crate::{agent::Inspection, layout::Layout, sender::linux::Error as SenderError};
+use crate::layout::Layout;
+#[cfg(target_os = "linux")]
+use crate::{agent::Inspection, sender::linux::Error as SenderError};
+#[cfg(target_os = "linux")]
 use std::fs::File;
 
 pub(super) const HELLO: &[u8; 6] = b"XFER\x01\x41";
@@ -50,7 +53,11 @@ pub fn request(
             "invalid remote name",
         ));
     }
-    let mut body = crate::linux::nonce()?.to_be_bytes().to_vec();
+    #[cfg(target_os = "linux")]
+    let nonce = crate::linux::nonce()?.to_be_bytes();
+    #[cfg(windows)]
+    let nonce = crate::windows_account::random_bytes::<16>()?;
+    let mut body = nonce.to_vec();
     body.push(direction);
     body.extend(ids.initiator);
     body.extend(ids.agent);
@@ -91,6 +98,7 @@ fn decode_size(bytes: &[u8]) -> io::Result<Layout> {
     Layout::new(u64::from_be_bytes(size)).ok_or_else(|| invalid("unsupported size"))
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn serve(
     body: &[u8],
     output: &mut impl Write,
@@ -131,6 +139,7 @@ pub(super) fn serve(
     write_frame(output, &reply)
 }
 
+#[cfg(target_os = "linux")]
 fn inspect(
     directory: &File,
     ids: PushPrincipals,
