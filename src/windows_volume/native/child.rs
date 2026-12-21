@@ -3635,10 +3635,17 @@ mod tests {
         assert!(chain.open_pull_root(&account)?.is_none());
 
         let root = agent.join("root");
+        let away = agent.join("root-away");
+        fs::rename(&root, &away)?;
+        assert!(matches!(
+            chain.open_pull_root(&account),
+            Err(AgentDirectoryError::RootOpen(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        fs::rename(&away, &root)?;
         set_acl(&root, "(A;;FR;;;BU)");
         assert!(matches!(
             chain.open_pull_root(&account),
-            Err(AgentDirectoryError::Root(error)) if error.kind() == io::ErrorKind::PermissionDenied
+            Err(AgentDirectoryError::RootAcl(error)) if error.kind() == io::ErrorKind::PermissionDenied
         ));
         set_acl(&root, "");
         let principals = agent.join("principals");

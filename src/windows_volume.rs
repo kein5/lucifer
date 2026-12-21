@@ -597,7 +597,8 @@ mod native {
 
     #[derive(Debug)]
     pub enum AgentDirectoryError {
-        Root(io::Error),
+        RootOpen(io::Error),
+        RootAcl(io::Error),
         Setup(io::Error),
     }
 
@@ -610,7 +611,9 @@ mod native {
     impl From<AgentDirectoryError> for io::Error {
         fn from(error: AgentDirectoryError) -> Self {
             match error {
-                AgentDirectoryError::Root(error) | AgentDirectoryError::Setup(error) => error,
+                AgentDirectoryError::RootOpen(error)
+                | AgentDirectoryError::RootAcl(error)
+                | AgentDirectoryError::Setup(error) => error,
             }
         }
     }
@@ -705,8 +708,9 @@ mod native {
             account: &Account,
         ) -> Result<(AgentConfiguration, File), AgentDirectoryError> {
             require_private_acl(dir, account)?;
-            let root = open_private_child(dir, "root", ChildKind::Directory, account)
-                .map_err(AgentDirectoryError::Root)?;
+            let root = child::open_profile_directory(dir, "root")
+                .map_err(AgentDirectoryError::RootOpen)?;
+            require_private_acl(root.as_handle(), account).map_err(AgentDirectoryError::RootAcl)?;
             let principals = open_private_child(dir, "principals", ChildKind::Source, account)?;
             let policy = open_private_child(dir, "access", ChildKind::Source, account)?;
             let config = AgentConfiguration {
