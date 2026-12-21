@@ -493,6 +493,22 @@ pub(super) fn try_open_private_file(
     )
 }
 
+pub(super) fn publication_files(
+    parent: BorrowedHandle<'_>,
+    stage_name: &str,
+    final_name: &str,
+    account: &Account,
+) -> io::Result<(Option<File>, Option<File>)> {
+    stage_record::validate_name(stage_name)?;
+    let stage = try_open(parent, stage_name, Operation::OpenStage(account))?;
+    let destination = try_open(
+        parent,
+        final_name,
+        Operation::Existing(ChildKind::Source, Some(account)),
+    )?;
+    Ok((stage, destination))
+}
+
 fn try_open(
     parent: BorrowedHandle<'_>,
     name: &str,
