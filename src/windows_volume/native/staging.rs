@@ -3,11 +3,32 @@ use super::{
     receiver,
 };
 use crate::recovery::{
-    self, Bitmap, RecoveryError, journal::receiver::Publication, reconcile::Binding,
+    self, Bitmap, RecoveryError, journal::receiver::Publication, readback, reconcile::Binding,
 };
 use std::{fs::File, io};
 
 impl LockedReceiverParent<'_> {
+    /// Reopen and flush the stage for an unexpired intent, then verify all bytes.
+    /// The caller still needs source confirmation and a synced intent before rename.
+    pub fn reverify_intent(&self, request: &Binding<'_>) -> Result<StageFile<'_>, readback::Error> {
+        use readback::Error::Io;
+
+        let (bytes, journal) = self.read_job(request.job).map_err(Io)?;
+        let (header, replay) = self.replay(&bytes, request).map_err(Io)?;
+        if replay.publication != Publication::Intent
+            || !journal_io::current_journal(&journal).map_err(Io)?
+        {
+            return Err(Io(io::ErrorKind::InvalidData.into()));
+        }
+        child::require_absent(self.parent(), request.final_name).map_err(Io)?;
+        let stage = StageFile::reopen_saved(self.parent(), &header, self.account).map_err(Io)?;
+        readback::verify_stage(stage.file(), &header.manifest, request.expected.as_ref())?;
+        self.check_staging(&stage, request.final_name).map_err(Io)?;
+        let name = format!("job-{:032x}", request.job);
+        child::recheck_final(self.metadata(), &name, &journal, self.account).map_err(Io)?;
+        Ok(stage)
+    }
+
     /// Rehash a locked staging job and sync the corrected checkpoint before reuse.
     pub fn resume_staging(
         &self,

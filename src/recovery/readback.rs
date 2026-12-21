@@ -15,13 +15,13 @@ pub enum Error {
 
 /// Sync and verify the locked, identity-checked stage after all writers close.
 /// The coordinator still owns source confirmation, intent and publication.
-pub(super) fn verify_stage(
-    stage: &mut std::fs::File,
+pub(crate) fn verify_stage(
+    mut stage: &std::fs::File,
     manifest: &Manifest<'_>,
     expected: Option<&Digest>,
 ) -> Result<Digest, Error> {
     stage.sync_all().map_err(Error::Io)?;
-    readback(stage, manifest, expected)
+    readback(&mut stage, manifest, expected)
 }
 
 pub(super) fn readback(
@@ -203,10 +203,10 @@ mod tests {
         let encoded = fixture(b"abc");
         let manifest = Manifest::parse(&encoded, None).unwrap();
         file.write_all(b"abc").unwrap();
-        let good = verify_stage(&mut file, &manifest, None);
+        let good = verify_stage(&file, &manifest, None);
         file.rewind().unwrap();
         file.write_all(b"x").unwrap();
-        let damaged = verify_stage(&mut file, &manifest, None);
+        let damaged = verify_stage(&file, &manifest, None);
         drop(file);
         let remaining = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
