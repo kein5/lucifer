@@ -272,6 +272,11 @@ mod native {
         FinishPull,
     }
 
+    enum ReceiverMetadata {
+        Existing,
+        Initialize,
+    }
+
     fn append_receipt(
         mut journal: &File,
         prefix: &[u8],
@@ -305,8 +310,46 @@ mod native {
             name: &'a str,
             account: &'a Account,
         ) -> io::Result<Self> {
+            Self::acquire(anchor, name, account, ReceiverMetadata::Existing)
+        }
+
+        /// Like [`Self::open`], but create a missing private `.lucifer` and
+        /// empty `lock` under the existing private parent. Existing entries
+        /// pass the same checks as `open` and are never replaced. A failed
+        /// check can leave a created entry behind empty.
+        pub fn open_or_create(
+            anchor: BorrowedHandle<'a>,
+            name: &'a str,
+            account: &'a Account,
+        ) -> io::Result<Self> {
+            Self::acquire(anchor, name, account, ReceiverMetadata::Initialize)
+        }
+
+        fn acquire(
+            anchor: BorrowedHandle<'a>,
+            name: &'a str,
+            account: &'a Account,
+            mode: ReceiverMetadata,
+        ) -> io::Result<Self> {
             let parent = open_private_child(anchor, name, ChildKind::Directory, account)?;
-            let metadata = open_metadata_directory(parent.as_handle(), account)?;
+            let metadata = match mode {
+                ReceiverMetadata::Existing => open_metadata_directory(parent.as_handle(), account)?,
+                ReceiverMetadata::Initialize => {
+                    let metadata = match create_metadata_directory(parent.as_handle(), account) {
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            open_metadata_directory(parent.as_handle(), account)?
+                        }
+                        created => created?,
+                    };
+                    match create_private_file(metadata.as_handle(), ParentLock::NAME, account) {
+                        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                            return Err(error);
+                        }
+                        _ => {}
+                    }
+                    metadata
+                }
+            };
             let lock = ParentLock::try_acquire_checked(parent.as_handle(), &metadata, account)?;
             let id = child::ntfs_identity(&parent)?;
             let held = Self {
