@@ -463,6 +463,12 @@ fn sender_failure(error: lucifer_xfer::sender::StdioError, operation: &str) -> E
 
 #[cfg(any(target_os = "linux", windows))]
 fn source_failure(source: lucifer_xfer::sender::SourceError, operation: &str) -> ExitCode {
+    let (code, message) = source_diagnostic(source, operation);
+    diagnostic(code, &message)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn source_diagnostic(source: lucifer_xfer::sender::SourceError, operation: &str) -> (u8, String) {
     use lucifer_xfer::{
         plan,
         sender::{self, SourceError as Error},
@@ -470,18 +476,16 @@ fn source_failure(source: lucifer_xfer::sender::SourceError, operation: &str) ->
     match source {
         Error::Changed
         | Error::Plan(plan::Error::SourceChanged)
-        | Error::Send(sender::Error::SourceChanged) => {
-            diagnostic(10, &format!("{operation} source changed"))
-        }
-        Error::Unsupported => diagnostic(8, &format!("unsupported {operation} source")),
+        | Error::Send(sender::Error::SourceChanged) => (10, format!("{operation} source changed")),
+        Error::Unsupported => (8, format!("unsupported {operation} source")),
         Error::Io(_) | Error::Plan(plan::Error::Io(_)) | Error::Send(sender::Error::Io(_)) => {
-            diagnostic(9, &format!("cannot read {operation} source"))
+            (9, format!("cannot read {operation} source"))
         }
         Error::Plan(plan::Error::ExpectationMismatch) => {
-            diagnostic(5, &format!("{operation} source does not match --hash"))
+            (5, format!("{operation} source does not match --hash"))
         }
-        Error::Plan(_) => diagnostic(5, &format!("invalid {operation} manifest")),
-        Error::Send(_) => diagnostic(4, &format!("{operation} exchange failed")),
+        Error::Plan(_) => (5, format!("invalid {operation} manifest")),
+        Error::Send(_) => (4, format!("{operation} exchange failed")),
     }
 }
 
@@ -1684,7 +1688,11 @@ fn write_recovered_push<'a>(
                 (4, "unknown: push completion unconfirmed")
             }
         }
-        Ok(PushStatus::Failed(error)) => return sender_failure(error, "push"),
+        Ok(PushStatus::Failed(StdioError::Source(error))) => {
+            let (code, message) = source_diagnostic(error, "push");
+            let _ = writeln!(output, "xfer: {message}");
+            return ExitCode::from(code);
+        }
     };
     let _ = writeln!(output, "xfer: {message}");
     ExitCode::from(code)
@@ -2471,6 +2479,14 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
         output,
         b"xfer: unknown: insufficient space for push recovery\n"
     );
+
+    output.clear();
+    let code = write_recovered_push(&mut output, query()?, |_| {
+        use lucifer_xfer::sender::{SourceError, StdioError};
+        Ok(PushStatus::Failed(StdioError::Source(SourceError::Changed)))
+    });
+    assert_eq!(code, ExitCode::from(10));
+    assert_eq!(output, b"xfer: push source changed\n");
 
     for (mut hello, status, message) in [
         (
