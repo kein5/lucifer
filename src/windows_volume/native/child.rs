@@ -1329,11 +1329,17 @@ mod tests {
         restart_repaired_chunk(RepairExit::KillAfterIntentSync)
     }
 
+    #[test]
+    fn repaired_push_is_complete_after_receiver_exits_on_lost_done() -> io::Result<()> {
+        restart_repaired_chunk(RepairExit::LostDone)
+    }
+
     #[derive(Clone, Copy)]
     enum RepairExit {
         KillAfterIntentSync,
         Ack = 75,
         FailedIntentSync = 77,
+        LostDone = 78,
     }
 
     fn restart_repaired_chunk(stop: RepairExit) -> io::Result<()> {
@@ -1360,6 +1366,11 @@ mod tests {
             RepairExit::KillAfterIntentSync => (
                 "repair-kill-intent",
                 "repaired_push_recovers_after_kill_between_intent_sync_and_rename",
+                3,
+            ),
+            RepairExit::LostDone => (
+                "repair-lost-done",
+                "repaired_push_is_complete_after_receiver_exits_on_lost_done",
                 3,
             ),
             RepairExit::FailedIntentSync => (
@@ -1430,6 +1441,24 @@ mod tests {
             };
             match stop {
                 RepairExit::Ack => std::process::exit(stop as i32),
+                RepairExit::LostDone => {
+                    use crate::recovery::checkpoint::publication::StdioError;
+
+                    let mut input = Vec::new();
+                    confirmation::write(&mut input, 1, confirmed)?;
+                    let result = receiver.commit_over_stdio(
+                        &manifest,
+                        None,
+                        1,
+                        &mut input.as_slice(),
+                        &mut &mut [][..],
+                    );
+                    assert!(matches!(
+                        result,
+                        Err(StdioError::Published(e)) if e.kind() == io::ErrorKind::WriteZero
+                    ));
+                    std::process::exit(stop as i32);
+                }
                 RepairExit::KillAfterIntentSync => {
                     SYNC_NEW_INTENT
                         .set(|file| {
@@ -1468,6 +1497,14 @@ mod tests {
         };
         let path = scratch.as_ref().unwrap().0.join("destination");
         let completion = match stop {
+            RepairExit::LostDone => {
+                assert_eq!(replay.publication, Publication::Receipt);
+                assert_eq!(held.query_publication(&request).unwrap(), Action::Completed);
+                assert_eq!(held.read_journal(request.job)?, saved);
+                assert!(!path.join(STAGE_NAME).try_exists()?);
+                assert_eq!(fs::read(path.join(request.final_name))?, b"a");
+                return Ok(());
+            }
             RepairExit::Ack => {
                 let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
                 assert_eq!(receiver.bitmap().missing().next(), None);
