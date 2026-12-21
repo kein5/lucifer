@@ -281,22 +281,9 @@ fn ancestor_and_private_acls_distinguish_creation_from_replacement() {
     private().unwrap();
 }
 
-#[test]
-fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
--> std::io::Result<()> {
-    use lucifer_xfer::{
-        layout::Layout,
-        manifest::{self, Manifest},
-        recovery::{
-            checkpoint::publication::stage_record,
-            journal::{self, receiver::Publication},
-            reconcile::{Binding, Direction},
-        },
-        windows_volume::{LockedReceiverParent, create_metadata_directory, create_private_file},
-    };
-
-    let account = Account::current()?;
-    let dir = std::env::temp_dir().join(format!("lucifer-receiver-{}", std::process::id()));
+fn receiver_directory(label: &str, account: &Account) -> std::io::Result<(Scratch, File, PathBuf)> {
+    use lucifer_xfer::windows_volume::{create_metadata_directory, create_private_file};
+    let dir = std::env::temp_dir().join(format!("lucifer-{label}-{}", std::process::id()));
     fs::create_dir(&dir)?;
     let scratch = Scratch(dir);
     let anchor = OpenOptions::new()
@@ -312,11 +299,30 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
             anchor.as_handle(),
             "destination",
             ChildKind::Directory,
-            &account,
+            account,
         )?;
-        let metadata = create_metadata_directory(parent.as_handle(), &account)?;
-        create_private_file(metadata.as_handle(), "lock", &account)?;
+        let metadata = create_metadata_directory(parent.as_handle(), account)?;
+        create_private_file(metadata.as_handle(), "lock", account)?;
     }
+    Ok((scratch, anchor, path))
+}
+
+#[test]
+fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
+-> std::io::Result<()> {
+    use lucifer_xfer::{
+        layout::Layout,
+        manifest::{self, Manifest},
+        recovery::{
+            checkpoint::publication::stage_record,
+            journal::{self, receiver::Publication},
+            reconcile::{Binding, Direction},
+        },
+        windows_volume::{LockedReceiverParent, create_private_file},
+    };
+
+    let account = Account::current()?;
+    let (_scratch, anchor, path) = receiver_directory("receiver", &account)?;
     let acquire = || LockedReceiverParent::open(anchor.as_handle(), "destination", &account);
     let held = acquire()?;
     assert!(matches!(acquire(), Err(e) if e.kind() == ErrorKind::WouldBlock));
@@ -451,5 +457,141 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
     set_acl(&path, PRIVATE);
     drop(held);
     drop(acquire()?);
+    Ok(())
+}
+
+#[test]
+fn locked_receiver_rehashes_staging_and_keeps_only_intact_recorded_chunks() -> std::io::Result<()> {
+    use lucifer_xfer::{
+        layout::{CHUNK_SIZE, Layout},
+        manifest::{self, Manifest},
+        recovery::{
+            RecoveryError,
+            checkpoint::publication::stage_record,
+            journal,
+            reconcile::{Binding, Direction},
+        },
+        windows_volume::{LockedReceiverParent, StageFile, create_private_file},
+    };
+    use std::os::windows::fs::FileExt;
+    let account = Account::current()?;
+    let (_scratch, anchor, path) = receiver_directory("staging", &account)?;
+    let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+
+    let chunk = CHUNK_SIZE as usize;
+    let data: Vec<u8> = (0..=chunk).map(|i| i as u8).collect();
+    let layout = Layout::new(data.len() as u64).unwrap();
+    let digests = [&data[..chunk], &data[chunk..]].map(|part| *blake3::hash(part).as_bytes());
+    let canonical = manifest::encode(layout, blake3::hash(&data).as_bytes(), &digests).unwrap();
+    let request = Binding {
+        job: 1,
+        initiator: b"alice",
+        agent: b"bob",
+        direction: Direction::Push,
+        source: b"source",
+        parent: held.parent_id(),
+        final_name: "result",
+        manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+        expected: None,
+        no_replace: true,
+    };
+
+    let stage = StageFile::create(held.parent(), 0xab, &account)?;
+    let mut staged = data.clone();
+    *staged.last_mut().unwrap() ^= 1;
+    stage.file().write_all(&staged)?;
+    let mut bytes = stage.receiver_header(&request, &canonical)?;
+    drop(stage);
+    bytes.extend(journal::encode(layout, 1, &[1, 0])?);
+
+    let other = Binding { job: 2, ..request };
+    assert!(matches!(
+        held.recover_staging(&bytes, &other, |_, _, _| panic!("different request")),
+        Err(RecoveryError::Binding(
+            lucifer_xfer::recovery::reconcile::BindingError::Conflict
+        ))
+    ));
+
+    let failed = held
+        .recover_staging(&bytes, &request, |end, generation, good| {
+            assert_eq!((end, generation), (bytes.len(), 2));
+            assert_eq!(good.collect::<Vec<_>>(), [0]);
+            Err(ErrorKind::StorageFull.into())
+        })
+        .map(drop);
+    assert!(matches!(failed, Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::StorageFull));
+
+    let mut corrected = Vec::new();
+    let mut torn = bytes.clone();
+    torn.extend(b"LCS");
+    let (stage, map, generation) = held
+        .recover_staging(&torn, &request, |end, generation, good| {
+            assert_eq!(end, bytes.len());
+            assert_eq!(good.collect::<Vec<_>>(), [0]);
+            corrected.extend(&torn[..end]);
+            corrected.extend(b"LCS1");
+            corrected.extend(generation.to_be_bytes());
+            corrected.push(1);
+            corrected.extend(blake3::hash(&corrected).as_bytes());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(generation, 2);
+    assert_eq!(map.missing().collect::<Vec<_>>(), [1]);
+    assert_eq!(map.resume_bytes_read(), data.len() as u64);
+    assert_eq!(stage.file().seek_write(&data[chunk..], chunk as u64)?, 1);
+    drop(stage);
+
+    corrected.extend(journal::encode(layout, 3, &[1])?);
+    let (stage, map, generation) = held
+        .recover_staging(&corrected, &request, |end, generation, good| {
+            assert_eq!((end, generation), (corrected.len(), 4));
+            assert_eq!(good.collect::<Vec<_>>(), [0, 1]);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(generation, 4);
+    assert_eq!(map.missing().next(), None);
+    drop(stage);
+
+    let changed = held
+        .recover_staging(&bytes, &request, |_, _, _| {
+            set_acl(&path, "D:P(A;;FA;;;USER)(A;;FR;;;OTHER)");
+            Ok(())
+        })
+        .map(drop);
+    set_acl(&path, PRIVATE);
+    assert!(
+        matches!(changed, Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::PermissionDenied)
+    );
+
+    let name = format!(".lucifer-partial-{:032x}", 1);
+    let mut intent = stage_record::encode(&request, &canonical, &name, || Ok([7; 16]))?;
+    intent.extend(journal::encode(layout, 1, &[0, 1])?);
+    intent.extend(b"LCI1");
+    intent.extend(blake3::hash(&data).as_bytes());
+    intent.extend(blake3::hash(&intent).as_bytes());
+    let published = held
+        .recover_staging(&intent, &request, |_, _, _| {
+            panic!("a publication must not be rehashed")
+        })
+        .map(drop);
+    assert!(matches!(published, Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::InvalidInput));
+    let collision = held.recover_staging(&bytes, &request, |_, _, _| {
+        create_private_file(held.parent(), request.final_name, &account)?;
+        Ok(())
+    });
+    assert!(matches!(collision, Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(path.join(request.final_name).is_file());
+    let occupied = held.recover_staging(&bytes, &request, |_, _, _| panic!("occupied destination"));
+    assert!(matches!(occupied, Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::AlreadyExists));
+    fs::remove_file(path.join("result"))?;
+    let (stage, _) = StageFile::reopen_receiver(held.parent(), &bytes, &request, &account)?;
+    stage.file().set_len(data.len() as u64 + 1)?;
+    drop(stage);
+    let resume = || held.recover_staging(&bytes, &request, |_, _, _| panic!("oversized stage"));
+    assert!(matches!(resume(), Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::InvalidData));
+    fs::create_dir(path.join("RESULT"))?;
+    assert!(matches!(resume(), Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::AlreadyExists));
     Ok(())
 }
