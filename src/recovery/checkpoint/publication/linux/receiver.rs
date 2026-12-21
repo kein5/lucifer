@@ -11,9 +11,16 @@ use crate::recovery::{
     checkpoint::{
         batch::{ReceiveError, STREAM_BATCH},
         confirmation,
-        publication::{StdioError, stage_record},
+        publication::{
+            StdioError,
+            journal_io::{
+                correction_bytes, journal_limit, max_journal_bytes, read_journal,
+                remaining_journal_bytes,
+            },
+            stage_record,
+        },
     },
-    journal::{self, header},
+    journal::header,
     reconcile::Direction,
 };
 use std::io;
@@ -97,40 +104,6 @@ pub(crate) fn receive_and_commit(
         .map_err(ReceiveNewError::Receive)?
         .commit_over_stdio(manifest, expected, number, input, output)
         .map_err(ReceiveNewError::Commit)
-}
-
-fn journal_limit(header: usize, layout: crate::layout::Layout) -> u64 {
-    (header + STAGE_BYTES) as u64 + remaining_journal_bytes(layout.count())
-}
-
-fn remaining_journal_bytes(missing: u32) -> u64 {
-    let checkpoints = missing as usize * journal::RECORD;
-    const INTENT: usize = 4 + 32 + 32;
-    const RECEIPT: usize = 4 + 32;
-    (checkpoints + INTENT + RECEIPT) as u64
-}
-
-fn correction_bytes(layout: crate::layout::Layout) -> u64 {
-    4 + 8 + u64::from(layout.count().div_ceil(8)) + 32
-}
-
-fn max_journal_bytes() -> u64 {
-    let layout = crate::layout::Layout::new(crate::layout::MAX_SIZE).unwrap();
-    journal_limit(header::MAX_HEADER, layout)
-        + correction_bytes(layout)
-        + u64::from(layout.count()) * journal::RECORD as u64
-}
-
-fn read_journal(file: &File) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-
-    let limit = max_journal_bytes();
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
 }
 
 /// Reopen a staging job with an authenticated binding and a fresh nonce.
@@ -360,7 +333,11 @@ mod tests {
     use super::super::tests::{LocalDir, Log, create_fixture, fixture_binding};
     use super::*;
     use crate::recovery::checkpoint::publication::PARTIAL_PREFIX;
-    use crate::{layout::Layout, plan::plan, recovery::reconcile::Direction};
+    use crate::{
+        layout::Layout,
+        plan::plan,
+        recovery::{journal, reconcile::Direction},
+    };
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
 
     #[test]
