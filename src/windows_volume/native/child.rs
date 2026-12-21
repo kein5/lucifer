@@ -3368,6 +3368,41 @@ mod tests {
     }
 
     #[test]
+    fn import_serves_only_the_current_private_configuration() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{account_format::Access, control::serve_import};
+
+        let scratch = Scratch::new("agent-import");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = ProfilePath::open_path(path).unwrap();
+        let config = profile.configure(&account, Some(Access::Create), || Ok(()))?;
+        let chain = profile.open_agent(&account).unwrap();
+        let hello = b"\0\0\0\x06XFER\x01\x09";
+        let mut output = Vec::new();
+        serve_import(&hello[..], &mut output, &chain, &account)?;
+        let mut expected = hello.to_vec();
+        expected.extend([0, 0, 0, 33, 2]);
+        expected.extend(config.ids.initiator);
+        expected.extend(config.ids.agent);
+        assert_eq!(output, expected);
+
+        set_acl(&path.join(".xfer-agent/access"), "(A;;FR;;;BU)");
+        output.clear();
+        let error = serve_import(&hello[..], &mut output, &chain, &account).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(output, hello);
+
+        output.clear();
+        let inspect = b"\0\0\0\x06XFER\x01\x41";
+        let error = serve_import(&inspect[..], &mut output, &chain, &account).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn inspect_requires_a_complete_private_agent_configuration() -> io::Result<()> {
         use super::super::ProfilePath;
         use crate::account_format::Access;
