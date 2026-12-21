@@ -365,6 +365,10 @@ pub(super) static SYNC_NEW_INTENT: std::sync::OnceLock<fn(&File) -> io::Result<(
 pub(super) static SYNC_PUBLICATION: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
     std::sync::OnceLock::new();
 
+#[cfg(test)]
+pub(super) static SYNC_RECEIPT: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
+    std::sync::OnceLock::new();
+
 impl PublicationStore for ResumedStore<'_> {
     fn finish_writes(&mut self) -> io::Result<&mut File> {
         self.check_locked()?;
@@ -441,7 +445,10 @@ impl PublicationStore for ResumedStore<'_> {
         let prefix = self.intent.take().ok_or(io::ErrorKind::InvalidInput)?;
         self.check_published()?;
         append_receipt(&self.journal, &prefix, false, File::sync_all)?;
-        self.journal.sync_all()?;
+        let sync = File::sync_all;
+        #[cfg(test)]
+        let sync = SYNC_RECEIPT.get().copied().unwrap_or(sync);
+        sync(&self.journal)?;
         self.check_published()
     }
 }

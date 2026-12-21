@@ -1387,7 +1387,13 @@ mod tests {
         recover_pull(PullInterruption::PublicationSync)
     }
 
+    #[test]
+    fn pull_recovers_when_commit_cannot_flush_the_receipt() -> io::Result<()> {
+        recover_pull(PullInterruption::ReceiptSync)
+    }
+
     enum PullInterruption {
+        ReceiptSync,
         KillAfterRename,
         PublicationSync,
     }
@@ -1420,15 +1426,29 @@ mod tests {
         const CHILD: &str = "LUCIFER_TEST_PULL_RENAME";
         const READY: &str = "lucifer-pull-renamed";
         let account = Account::current()?;
-        let label = match interruption {
-            PullInterruption::KillAfterRename => "pull-rename",
-            PullInterruption::PublicationSync => "pull-publication-sync",
+        use super::super::staging::{SYNC_PUBLICATION, SYNC_RECEIPT};
+        let (label, failure) = match interruption {
+            PullInterruption::KillAfterRename => ("pull-rename", None),
+            PullInterruption::PublicationSync => (
+                "pull-publication-sync",
+                Some((
+                    "pull_recovers_when_commit_cannot_flush_the_renamed_file",
+                    &SYNC_PUBLICATION,
+                )),
+            ),
+            PullInterruption::ReceiptSync => (
+                "pull-receipt-sync",
+                Some((
+                    "pull_recovers_when_commit_cannot_flush_the_receipt",
+                    &SYNC_RECEIPT,
+                )),
+            ),
         };
         let (scratch, anchor) = receiver_fixture(label, CHILD, &account)?;
-        if scratch.is_some() && matches!(interruption, PullInterruption::PublicationSync) {
+        if let (Some(_), Some((test, _))) = (&scratch, failure) {
             let status = Command::new(std::env::current_exe()?)
                 .arg("--exact")
-                .arg("windows_volume::native::child::tests::pull_recovers_when_commit_cannot_flush_the_renamed_file")
+                .arg(format!("windows_volume::native::child::tests::{test}"))
                 .env(CHILD, std::process::id().to_string())
                 .status()?;
             assert_eq!(status.code(), Some(76));
@@ -1497,21 +1517,25 @@ mod tests {
                 attempt,
                 manifest_id: manifest.id(),
             };
-            if matches!(interruption, PullInterruption::PublicationSync) {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                static INJECTED: AtomicBool = AtomicBool::new(false);
-                super::super::staging::SYNC_PUBLICATION
-                    .set(|file| {
-                        assert_eq!(file.metadata()?.len(), 1);
-                        INJECTED.store(true, Ordering::Relaxed);
-                        Err(io::ErrorKind::StorageFull.into())
-                    })
-                    .unwrap();
+            if let Some((_, hook)) = failure {
+                use std::sync::OnceLock;
+                static INJECTED: OnceLock<u64> = OnceLock::new();
+                hook.set(|file| {
+                    INJECTED.set(file.metadata()?.len()).unwrap();
+                    Err(io::ErrorKind::StorageFull.into())
+                })
+                .unwrap();
                 assert!(matches!(
                     receiver.commit(&manifest, Some(confirmed), None),
                     Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::StorageFull
                 ));
-                assert!(INJECTED.load(Ordering::Relaxed));
+                let expected_len = if matches!(interruption, PullInterruption::ReceiptSync) {
+                    drop(receiver);
+                    held.read_journal(request.job)?.len() as u64
+                } else {
+                    1
+                };
+                assert_eq!(INJECTED.get(), Some(&expected_len));
                 std::process::exit(76);
             }
             super::super::staging::AFTER_RENAME
@@ -1528,26 +1552,6 @@ mod tests {
             panic!("commit returned before the parent killed the receiver");
         }
 
-        assert_eq!(
-            held.query_publication(&request).unwrap(),
-            Action::FinishSync
-        );
-        let intent = held.read_journal(request.job)?;
-        let (_, replay) = held.replay(&intent, &request)?;
-        assert_eq!(replay.publication, Publication::Intent);
-        assert_eq!(replay.valid_end, intent.len());
-        let mut receipt = intent.clone();
-        receipt.extend(b"LCR1");
-        receipt.extend(blake3::hash(&receipt).as_bytes());
-        let path = scratch.as_ref().unwrap().0.join("destination");
-        if matches!(interruption, PullInterruption::PublicationSync) {
-            assert_eq!(fs::read(path.join("result"))?, b"a");
-            assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
-            assert_eq!(held.read_journal(request.job)?, receipt);
-            assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
-            assert_eq!(held.read_journal(request.job)?, receipt);
-            return Ok(());
-        }
         let fail_at = |length| {
             let injected = std::cell::Cell::new(false);
             let result = held.finish_pull_with_sync(&request, |file| {
@@ -1562,6 +1566,38 @@ mod tests {
                 matches!(result, Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::StorageFull)
             );
         };
+        let path = scratch.as_ref().unwrap().0.join("destination");
+        if matches!(interruption, PullInterruption::ReceiptSync) {
+            let receipt = held.read_journal(request.job)?;
+            let (_, replay) = held.replay(&receipt, &request)?;
+            assert_eq!(replay.publication, Publication::Receipt);
+            assert_eq!(replay.valid_end, receipt.len());
+            fail_at(receipt.len() as u64);
+            assert_eq!(held.read_journal(request.job)?, receipt);
+            assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
+            assert_eq!(held.read_journal(request.job)?, receipt);
+            assert_eq!(fs::read(path.join("result"))?, b"a");
+            return Ok(());
+        }
+        assert_eq!(
+            held.query_publication(&request).unwrap(),
+            Action::FinishSync
+        );
+        let intent = held.read_journal(request.job)?;
+        let (_, replay) = held.replay(&intent, &request)?;
+        assert_eq!(replay.publication, Publication::Intent);
+        assert_eq!(replay.valid_end, intent.len());
+        let mut receipt = intent.clone();
+        receipt.extend(b"LCR1");
+        receipt.extend(blake3::hash(&receipt).as_bytes());
+        if matches!(interruption, PullInterruption::PublicationSync) {
+            assert_eq!(fs::read(path.join("result"))?, b"a");
+            assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
+            assert_eq!(held.read_journal(request.job)?, receipt);
+            assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
+            assert_eq!(held.read_journal(request.job)?, receipt);
+            return Ok(());
+        }
         fail_at(1);
         assert_eq!(held.read_journal(request.job)?, intent);
         OpenOptions::new()
