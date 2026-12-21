@@ -1161,12 +1161,15 @@ mod tests {
         receipt.extend(b"LCR1");
         receipt.extend(blake3::hash(&receipt).as_bytes());
         let fail_at = |length| {
+            let injected = std::cell::Cell::new(false);
             let result = held.finish_pull_with_sync(&request, |file| {
                 if file.metadata()?.len() == length {
+                    injected.set(true);
                     return Err(io::ErrorKind::StorageFull.into());
                 }
                 file.sync_all()
             });
+            assert!(injected.get());
             assert!(
                 matches!(result, Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::StorageFull)
             );
