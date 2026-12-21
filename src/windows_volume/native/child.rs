@@ -8,6 +8,10 @@ use super::{
     device_information, local_disk,
 };
 use crate::{
+    recovery::{
+        checkpoint::publication::{PARTIAL_PREFIX, stage_record},
+        reconcile::Binding,
+    },
     windows_path::single_component,
     windows_volume::{file_identity, listing::lists},
 };
@@ -347,8 +351,29 @@ impl<'a> StageFile<'a> {
         Ok(stage)
     }
 
+    /// Append this stage's name and identity to LJB1 as LST1.
+    pub fn receiver_header(&self, request: &Binding, canonical: &[u8]) -> io::Result<Vec<u8>> {
+        stage_record::encode(request, canonical, &self.name, || self.identity())
+    }
+
+    /// Reopen the stage an LST1 record names. Reject a saved binding unequal
+    /// to `request` as `InvalidData` before looking up the stage.
+    pub fn reopen_receiver<'b>(
+        parent: BorrowedHandle<'a>,
+        bytes: &'b [u8],
+        request: &Binding,
+        account: &Account,
+    ) -> io::Result<(Self, stage_record::ReceiverHeader<'b>)> {
+        let saved = stage_record::decode(bytes)?;
+        if saved.binding != *request {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let nonce = u128::from_str_radix(&saved.name[PARTIAL_PREFIX.len()..], 16)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok((Self::reopen(parent, nonce, saved.identity, account)?, saved))
+    }
+
     fn open(parent: BorrowedHandle<'a>, nonce: u128, operation: Operation<'_>) -> io::Result<Self> {
-        use crate::recovery::checkpoint::publication::PARTIAL_PREFIX;
         let name = format!("{PARTIAL_PREFIX}{nonce:032x}");
         let file = open(parent, &name, operation)?;
         Ok(Self { parent, name, file })
@@ -961,6 +986,57 @@ mod tests {
             b"replacement"
         );
         assert_eq!(fs::read(scratch.0.join("saved")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn receiver_header_reopens_its_stage_after_checking_the_binding() {
+        use crate::{
+            layout::Layout,
+            manifest::{self, Manifest},
+            recovery::reconcile::{Binding, Direction},
+        };
+        let scratch = Scratch::new("receiver-header");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let digest = *blake3::hash(b"staged").as_bytes();
+        let canonical = manifest::encode(Layout::new(6).unwrap(), &digest, &[digest]).unwrap();
+        let request = Binding {
+            job: 1,
+            initiator: b"alice",
+            agent: b"server",
+            direction: Direction::Pull,
+            source: b"data",
+            parent: &[1; 16],
+            final_name: "final",
+            manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
+            expected: None,
+            no_replace: true,
+        };
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        stage.file().write_all(b"staged").unwrap();
+        let identity = stage.identity().unwrap();
+        let mut bytes = stage.receiver_header(&request, &canonical).unwrap();
+        drop(stage);
+        let header = bytes.len();
+        bytes.extend_from_slice(b"journal records");
+
+        let reopen = |request: &Binding| {
+            StageFile::reopen_receiver(parent.as_handle(), &bytes, request, &account)
+        };
+        let (resumed, saved) = reopen(&request).unwrap();
+        assert!(saved.binding == request);
+        assert_eq!(saved.name, STAGE_NAME);
+        assert_eq!(saved.identity, identity);
+        assert_eq!(saved.consumed, header);
+        let mut contents = Vec::new();
+        resumed.file().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"staged");
+
+        resumed.rename_noreplace("saved").unwrap();
+        let other = Binding { job: 2, ..request };
+        let kind = |request| reopen(request).map(drop).unwrap_err().kind();
+        assert_eq!(kind(&other), io::ErrorKind::InvalidData);
+        assert_eq!(kind(&request), io::ErrorKind::NotFound);
     }
 
     #[test]
