@@ -389,7 +389,9 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
     assert_eq!(replay.valid_end, bytes.len());
     {
         use lucifer_xfer::{
-            recovery::{readback, reconcile::Action},
+            recovery::{
+                checkpoint::publication::Error as PublishError, readback, reconcile::Action,
+            },
             windows_volume::StageFile,
         };
         use std::{
@@ -424,14 +426,49 @@ fn locked_receiver_replays_a_receipt_without_a_stage_only_for_the_bound_parent()
         assert_eq!(check(&intent).unwrap(), Action::ReverifyStage);
         drop(reader);
         fs::write(&journal, &pull_intent)?;
+        let finish = || held.finish_pull(&pull);
         assert_eq!(held.query_publication(&pull).unwrap(), Action::Unknown);
+        assert_eq!(finish().unwrap(), Action::Unknown);
+        assert_eq!(fs::read(&journal)?, pull_intent);
         let stage = StageFile::reopen(held.parent(), 42, id, &account)?;
         drop(stage.rename_noreplace("result")?);
         assert_eq!(check(&intent).unwrap(), Action::FinishSync);
         fs::write(&journal, &intent)?;
         assert_eq!(query().unwrap(), Action::Unknown);
+        assert!(matches!(
+            held.finish_pull(&request),
+            Err(PublishError::Unknown(e)) if e.kind() == ErrorKind::InvalidInput
+        ));
+        assert_eq!(fs::read(&journal)?, intent);
         fs::write(&journal, &pull_intent)?;
         assert_eq!(held.query_publication(&pull).unwrap(), Action::FinishSync);
+        let mut expected = pull_intent.clone();
+        expected.extend(b"LCR1");
+        expected.extend(blake3::hash(&expected).as_bytes());
+        let torn = &expected[..expected.len() - 1];
+        fs::write(&journal, torn)?;
+        let writer = File::options().write(true).open(&journal)?;
+        let now = SystemTime::now();
+        writer.set_modified(now - Duration::from_secs(8 * 24 * 60 * 60))?;
+        drop(writer);
+        assert_eq!(finish().unwrap(), Action::Unknown);
+        assert_eq!(fs::read(&journal)?, torn);
+        File::options()
+            .write(true)
+            .open(&journal)?
+            .set_modified(now)?;
+        fs::write(path.join("result"), b"b")?;
+        assert!(matches!(
+            finish(),
+            Err(PublishError::Verification(readback::Error::Digest))
+        ));
+        assert_eq!(fs::read(&journal)?, torn);
+        fs::write(path.join("result"), b"a")?;
+        assert_eq!(finish().unwrap(), Action::Completed);
+        assert_eq!(fs::read(&journal)?, expected);
+        assert_eq!(held.query_publication(&pull).unwrap(), Action::Completed);
+        assert_eq!(finish().unwrap(), Action::Completed);
+        assert_eq!(fs::read(&journal)?, expected);
         fs::rename(path.join("result"), path.join("saved"))?;
         assert_eq!(check(&intent).unwrap(), Action::Unknown);
         drop(StageFile::create(held.parent(), 42, &account)?);

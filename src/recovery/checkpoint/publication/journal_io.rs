@@ -17,7 +17,7 @@ pub(super) fn correction_bytes(layout: crate::layout::Layout) -> u64 {
     4 + 8 + u64::from(layout.count().div_ceil(8)) + 32
 }
 
-pub(super) fn max_journal_bytes() -> u64 {
+pub(crate) fn max_journal_bytes() -> u64 {
     let layout = crate::layout::Layout::new(crate::layout::MAX_SIZE).unwrap();
     journal_limit(header::MAX_HEADER, layout)
         + correction_bytes(layout)
