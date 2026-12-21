@@ -635,7 +635,7 @@ fn pull_local_diagnostic(kind: std::io::ErrorKind, other: &'static str) -> (u8, 
 
 #[cfg(all(windows, test))]
 #[test]
-fn new_pull_handshake_keeps_refusals_and_separates_unsupported_hello() {
+fn pull_handshake_keeps_refusals_and_separates_unsupported_hello() {
     use lucifer_xfer::{
         control, recovery::checkpoint::batch::Attempt, windows_volume::NewPullError::Handshake,
     };
@@ -657,17 +657,21 @@ fn new_pull_handshake_keeps_refusals_and_separates_unsupported_hello() {
         &[10],
     ]
     .concat();
-    assert_eq!(
-        new_pull_diagnostic(&Handshake(handshake(&[b"XFER\x01\x03", &refused]))),
+    let check = |frames: &[&[u8]], expected| {
+        assert_eq!(new_pull_diagnostic(&Handshake(handshake(frames))), expected);
+        assert_eq!(
+            resume_pull_diagnostic(&PullReceiveError::Handshake(handshake(frames))),
+            expected
+        );
+    };
+    check(
+        &[b"XFER\x01\x03", &refused],
         (
             4,
-            "remote .xfer-agent missing: ask the account owner to run xfer setup"
-        )
+            "remote .xfer-agent missing: ask the account owner to run xfer setup",
+        ),
     );
-    assert_eq!(
-        new_pull_diagnostic(&Handshake(handshake(&[b"XFER\x01\x01"]))),
-        (8, "unsupported SSH agent protocol")
-    );
+    check(&[b"XFER\x01\x01"], (8, "unsupported SSH agent protocol"));
     for error in [
         ErrorKind::Unsupported.into(),
         io::Error::new(ErrorKind::Unsupported, "unsupported version or features"),
