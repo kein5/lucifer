@@ -11,24 +11,59 @@ pub(super) type OpenProfile = Result<(Account, ProfileChain), ProfileError>;
 /// requests get status 8 without opening the profile. Import opens it after the
 /// hello. Inspect opens it after validating the request and refuses with setup
 /// when it cannot.
-pub fn serve(input: impl Read, output: impl Write) -> io::Result<()> {
-    serve_from(input, output, || {
+pub fn serve(mut input: impl Read, output: impl Write) -> io::Result<()> {
+    let hello = read_frame(&mut input)?;
+    serve_hello(input, output, &hello, || {
         let account = Account::current().map_err(ProfileError::Setup)?;
         let chain = ProfileChain::open(&account)?;
         Ok((account, chain))
     })
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum AgentError {
+    Exchange(io::Error),
+    Plan(crate::sender::SourceError),
+    Transfer(crate::sender::windows::StdioError),
+}
+
+#[cfg(test)]
+impl From<io::Error> for AgentError {
+    fn from(error: io::Error) -> Self {
+        Self::Exchange(error)
+    }
+}
+
+#[cfg(test)]
+impl AgentError {
+    pub(crate) fn into_exchange(self) -> io::Error {
+        match self {
+            Self::Exchange(error) => error,
+            other => panic!("expected exchange error, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn serve_from(
     mut input: impl Read,
-    mut output: impl Write,
+    output: impl Write,
     open: impl FnOnce() -> OpenProfile,
-) -> io::Result<()> {
+) -> Result<(), AgentError> {
     let hello = read_frame(&mut input)?;
-    #[cfg(test)]
     if let Some(progress::Transfer::Pull) = progress::Transfer::offered(&hello) {
         return progress::serve_pull(input, output, open);
     }
+    serve_hello(input, output, &hello, open).map_err(AgentError::Exchange)
+}
+
+fn serve_hello(
+    mut input: impl Read,
+    mut output: impl Write,
+    hello: &[u8],
+    open: impl FnOnce() -> OpenProfile,
+) -> io::Result<()> {
     if hello == IMPORT {
         return answer_import(&mut output, || {
             let (account, chain) = open()?;
@@ -42,7 +77,7 @@ pub(crate) fn serve_from(
         HELLO
     };
     write_frame(&mut output, feature)?;
-    check_hello(&hello, feature)?;
+    check_hello(hello, feature)?;
     let request = read_frame(&mut input)?;
     if feature == inspect::HELLO {
         return inspect::answer(&request, &mut output, |ids, remote, name| {
@@ -92,7 +127,8 @@ mod tests {
             let error = serve_from(input.as_slice(), &mut output, || {
                 Err(ProfileError::Setup(io::Error::new(kind, message)))
             })
-            .unwrap_err();
+            .unwrap_err()
+            .into_exchange();
             assert_eq!(error.kind(), kind);
             assert_eq!(error.to_string(), message);
             assert!(!is_unsupported_hello(&error));
@@ -111,7 +147,8 @@ mod tests {
                 frames(&[inspect::HELLO, &body]).as_slice(),
                 &mut output,
                 || Err(ProfileError::MissingAgentDirectory),
-            )?;
+            )
+            .map_err(AgentError::into_exchange)?;
             let refusal = [&body[..17], &[inspect::Refusal::Setup as u8]].concat();
             assert_eq!(output, frames(&[inspect::HELLO, &refusal]));
         }
@@ -134,7 +171,9 @@ mod tests {
         ] {
             let mut output = Vec::new();
             let input = frames(&[inspect::HELLO, &body]);
-            let error = serve_from(input.as_slice(), &mut output, unopened).unwrap_err();
+            let error = serve_from(input.as_slice(), &mut output, unopened)
+                .unwrap_err()
+                .into_exchange();
             assert_eq!(error.kind(), ErrorKind::InvalidData, "{body:?}");
             assert_eq!(output, frames(&[inspect::HELLO]), "{body:?}");
         }
@@ -153,7 +192,9 @@ mod tests {
             (b"", ErrorKind::InvalidData),
         ] {
             let mut output = Vec::new();
-            let error = serve_from(frames(&[hello]).as_slice(), &mut output, unopened).unwrap_err();
+            let error = serve_from(frames(&[hello]).as_slice(), &mut output, unopened)
+                .unwrap_err()
+                .into_exchange();
             assert_eq!(error.kind(), kind, "{hello:?}");
             assert_eq!(is_unsupported_hello(&error), kind == ErrorKind::Unsupported);
             assert_eq!(output, frames(&[HELLO]), "{hello:?}");
@@ -171,7 +212,8 @@ mod tests {
             };
             let input = frames(&[HELLO, &request.encode()]);
             let mut output = Vec::new();
-            serve_from(input.as_slice(), &mut output, unopened)?;
+            serve_from(input.as_slice(), &mut output, unopened)
+                .map_err(AgentError::into_exchange)?;
             assert_eq!(output, frames(&[HELLO, &reply(ATTEMPT, UNSUPPORTED)]));
             let mut sent = Vec::new();
             initiate(output.as_slice(), &mut sent, ATTEMPT, operation, "dir/data")?;
@@ -189,7 +231,9 @@ mod tests {
         ] {
             let mut output = Vec::new();
             let input = frames(&[HELLO, &request]);
-            let error = serve_from(input.as_slice(), &mut output, unopened).unwrap_err();
+            let error = serve_from(input.as_slice(), &mut output, unopened)
+                .unwrap_err()
+                .into_exchange();
             assert_eq!(error.kind(), ErrorKind::InvalidData, "{request:?}");
             assert_eq!(output, frames(&[HELLO]), "{request:?}");
         }
