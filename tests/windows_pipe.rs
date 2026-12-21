@@ -3,7 +3,7 @@
 use lucifer_xfer::{
     windows_account::Account,
     windows_acl::require_private_acl,
-    windows_pipe::{Child, child_stdin, child_stdout},
+    windows_pipe::{Child, agent_stdio, child_stdin, child_stdout},
 };
 use std::{
     env,
@@ -151,13 +151,11 @@ fn spawned_as(name: &str) -> bool {
 fn echo_helper() {
     if spawned_as("echo_helper") {
         let mut bytes = Vec::new();
-        io::stdin().read_to_end(&mut bytes).unwrap();
-        let mut stdout = io::stdout();
+        let (mut stdin, mut stdout) = agent_stdio().unwrap();
+        stdin.read_to_end(&mut bytes).unwrap();
         stdout.write_all(b"\0").unwrap();
-        stdout.flush().unwrap();
         io::stderr().write_all(b"diagnostic").unwrap();
         stdout.write_all(&bytes).unwrap();
-        stdout.flush().unwrap();
         std::process::exit(HELPER_DONE);
     }
 }

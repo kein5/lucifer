@@ -12,7 +12,10 @@ use std::{
     ffi::c_void,
     fs::File,
     io,
-    os::windows::io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle, RawHandle},
+    os::windows::io::{
+        AsHandle, AsRawHandle, BorrowedHandle, HandleOrInvalid, HandleOrNull, OwnedHandle,
+        RawHandle,
+    },
     ptr,
     time::{Duration, Instant},
 };
@@ -42,6 +45,7 @@ const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 0x102;
 const INFINITE: u32 = u32::MAX;
 const STATUS_PENDING: u32 = 0x103;
+const FILE_TYPE_PIPE: u32 = 3;
 
 #[repr(C)]
 struct SecurityAttributes {
@@ -111,6 +115,7 @@ unsafe extern "system" {
     ) -> i32;
     fn CancelIoEx(file: RawHandle, overlapped: *const Overlapped) -> i32;
     fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
+    fn GetFileType(file: RawHandle) -> u32;
 }
 
 /// A manual-reset event reserved for this pipe's one operation at a time.
@@ -154,6 +159,27 @@ pub fn child_stdout(account: &Account) -> io::Result<(ParentReader, File)> {
         GENERIC_WRITE | FILE_READ_ATTRIBUTES,
     )?;
     Ok((ParentReader(endpoint), child))
+}
+
+/// Duplicate stdin and stdout for binary I/O when both report FILE_TYPE_PIPE.
+/// Dropping the files leaves the original standard handles open.
+pub fn agent_stdio() -> io::Result<(File, File)> {
+    Ok((
+        pipe_file(io::stdin().as_handle(), "stdin")?,
+        pipe_file(io::stdout().as_handle(), "stdout")?,
+    ))
+}
+
+fn pipe_file(handle: BorrowedHandle<'_>, name: &str) -> io::Result<File> {
+    let file = File::from(handle.try_clone_to_owned()?);
+    // SAFETY: The file owns this live handle.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_PIPE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("agent {name} is not a pipe"),
+        ));
+    }
+    Ok(file)
 }
 
 impl ParentWriter {
