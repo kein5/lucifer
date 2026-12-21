@@ -17,6 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod child;
+
+pub use child::Child;
+
 const PIPE_ACCESS_INBOUND: u32 = 0x1;
 const PIPE_ACCESS_OUTBOUND: u32 = 0x2;
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
@@ -135,14 +139,14 @@ pub struct ParentWriter(Endpoint);
 pub struct ParentReader(Endpoint);
 
 /// Create the child's stdin. The returned file is synchronous and
-/// non-inheritable. Supply an inheritable duplicate in the child's handle list.
+/// non-inheritable. Child::spawn enables inheritance only on its own child ends.
 pub fn child_stdin(account: &Account) -> io::Result<(ParentWriter, File)> {
     let (endpoint, child) = pair(account, PIPE_ACCESS_OUTBOUND, GENERIC_READ)?;
     Ok((ParentWriter(endpoint), child))
 }
 
 /// Create the child's stdout. The returned file is synchronous and
-/// non-inheritable. Supply an inheritable duplicate in the child's handle list.
+/// non-inheritable. Child::spawn enables inheritance only on its own child ends.
 pub fn child_stdout(account: &Account) -> io::Result<(ParentReader, File)> {
     let (endpoint, child) = pair(
         account,
