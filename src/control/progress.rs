@@ -28,16 +28,41 @@ impl Transfer {
             Self::Push
         }
     }
+
+    fn hellos(&self) -> (&'static [u8; 6], &'static [u8; 6]) {
+        match self {
+            Self::Pull => (PULL_RECORDS, PULL_HELLO),
+            Self::Push => (PUSH_RECORDS, PUSH_HELLO),
+            Self::HashPush => (HASH_PUSH_RECORDS, HASH_PUSH_HELLO),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn offered(hello: &[u8]) -> Option<Self> {
+        [Self::Pull, Self::Push, Self::HashPush]
+            .into_iter()
+            .find(|transfer| transfer.hellos().0 == hello)
+    }
 }
 
 pub fn start(input: &mut impl Read, output: &mut impl Write, transfer: Transfer) -> io::Result<()> {
-    let feature = match transfer {
-        Transfer::Pull => PULL_RECORDS,
-        Transfer::Push => PUSH_RECORDS,
-        Transfer::HashPush => HASH_PUSH_RECORDS,
-    };
+    let (feature, _) = transfer.hellos();
     write_frame(output, feature)?;
     check_hello(&read_frame(input)?, feature)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn accept<W: Write>(
+    input: &mut impl Read,
+    mut output: W,
+    transfer: Transfer,
+) -> io::Result<(Records<W>, &'static [u8; 6])> {
+    let (outer, inner) = transfer.hellos();
+    write_frame(&mut output, outer)?;
+    let mut records = Records(output);
+    check_hello(&read_frame(input)?, inner)?;
+    write_frame(&mut records, inner)?;
+    Ok((records, inner))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -94,19 +119,12 @@ pub(crate) fn worked(bytes: u64) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn serve_cli() -> Result<(), AgentError> {
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let output = io::stdout().lock();
     let hello = read_frame(&mut input)?;
-    let inner = match hello.as_slice() {
-        h if h == PULL_RECORDS => PULL_HELLO,
-        h if h == PUSH_RECORDS => PUSH_HELLO,
-        h if h == HASH_PUSH_RECORDS => HASH_PUSH_HELLO,
-        _ => return serve_hello(input, output, open_account_directory, &hello),
+    let Some(transfer) = Transfer::offered(&hello) else {
+        return serve_hello(input, output, open_account_directory, &hello);
     };
-    write_frame(&mut output, &hello)?;
-    let mut records = Records(output);
-    let greeting = read_frame(&mut input)?;
-    check_hello(&greeting, inner)?;
-    write_frame(&mut records, inner)?;
+    let (records, inner) = accept(&mut input, output, transfer)?;
     let body = read_frame(&mut input)?;
     let request = CopyRequest::decode(&body, inner).ok_or_else(|| invalid("malformed request"))?;
     METER.set(Some(Meter {
@@ -237,6 +255,37 @@ mod tests {
         }
         assert!(decoder.at_boundary() && input.is_empty());
         assert_eq!(count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn record_pull_answers_only_its_inner_hello_and_leaves_the_request() -> io::Result<()> {
+        let request = b"\0\0\0\x07request";
+        for inner in [PULL_HELLO, PUSH_HELLO] {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, inner)?;
+            wire.extend(request);
+            let mut input = wire.as_slice();
+            let mut sent = Vec::new();
+            let transfer = Transfer::offered(b"XFER\x01\x13").unwrap();
+            let result = accept(&mut input, &mut sent, transfer).map(|(_, inner)| inner);
+            let mut output = sent.as_slice();
+            assert_eq!(read_frame(&mut output)?, b"XFER\x01\x13");
+            if inner == PULL_HELLO {
+                assert_eq!(result?, PULL_HELLO);
+                let mut decoder = Decoder::new(ATTEMPT);
+                for byte in b"\0\0\0\x06XFER\x01\x03" {
+                    let mut buf = [0];
+                    assert_eq!(decoder.read(&mut output, &mut buf, || panic!())?, 1);
+                    assert_eq!(buf[0], *byte);
+                }
+                assert!(decoder.at_boundary());
+            } else {
+                assert!(is_unsupported_hello(&result.unwrap_err()));
+            }
+            assert!(output.is_empty());
+            assert_eq!(input, request);
+        }
         Ok(())
     }
 
