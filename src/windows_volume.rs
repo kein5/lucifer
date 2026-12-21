@@ -7,10 +7,10 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    AgentConfiguration, ChildKind, IndexChain, LockedJob, LockedReceiverParent, OpenPushError,
-    ParentLock, PendingJob, PlanPushError, PrepareInspectError, PreparedPush, ProfileChain,
-    ProfileError, ProfileLocation, TransferPushError, VolumeRoot, inspect_local_destination,
-    open_child, open_private_child,
+    AgentConfiguration, ChildKind, IndexChain, InspectError, LockedJob, LockedReceiverParent,
+    OpenPushError, ParentLock, PendingJob, PlanPushError, PrepareInspectError, PreparedPush,
+    ProfileChain, ProfileError, ProfileLocation, TransferPushError, VolumeRoot,
+    inspect_local_destination, inspect_over_ssh, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -77,7 +77,7 @@ mod native {
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
         account_format::{Access, PushPrincipals},
-        control::inspect::Remote,
+        control::inspect::{Refusal, Remote},
         job_format::{self, JobState},
         layout::Layout,
         recovery::{
@@ -668,6 +668,56 @@ mod native {
         MissingPrincipals,
         Source(crate::sender::SourceError),
         Destination(io::Error),
+    }
+
+    #[derive(Debug)]
+    pub enum InspectError {
+        Profile(ProfileError),
+        Prepare(PrepareInspectError),
+        Ssh(io::Error),
+        Refused(Refusal),
+    }
+
+    pub fn inspect_over_ssh(
+        account: &Account,
+        alias: &str,
+        direction: Direction,
+        path: &Path,
+        name: &str,
+    ) -> Result<Layout, InspectError> {
+        inspect_with(
+            IndexChain::open(account),
+            account,
+            alias,
+            direction,
+            path,
+            name,
+            crate::ssh::inspect,
+        )
+    }
+
+    fn inspect_with(
+        index: Result<IndexChain, ProfileError>,
+        account: &Account,
+        alias: &str,
+        direction: Direction,
+        path: &Path,
+        name: &str,
+        inspect: impl FnOnce(
+            &Account,
+            &str,
+            &PushPrincipals,
+            Remote,
+            &str,
+        ) -> io::Result<Result<Layout, Refusal>>,
+    ) -> Result<Layout, InspectError> {
+        let (ids, remote) = index
+            .map_err(InspectError::Profile)?
+            .prepare_inspect(account, alias, direction, path)
+            .map_err(InspectError::Prepare)?;
+        inspect(account, alias, &ids, remote, name)
+            .map_err(InspectError::Ssh)?
+            .map_err(InspectError::Refused)
     }
 
     /// A fresh push planned under its job lock, with the attempt for request 1.

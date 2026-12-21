@@ -1048,6 +1048,109 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_contacts_the_imported_peer_only_after_local_checks() -> io::Result<()> {
+        use super::super::{
+            InspectError, PrepareInspectError, ProfileError, ProfilePath, inspect_with,
+        };
+        use crate::{
+            account_format::PushPrincipals,
+            control::inspect::{Refusal, Remote},
+            recovery::reconcile::Direction,
+        };
+
+        let scratch = Scratch::new("dry-run");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = || ProfilePath::open_path(path).unwrap();
+        let index = || profile().open_index(&account);
+        let parent = path.join("dir");
+        let file = parent.join("file.txt");
+        let local_error = |alias, direction| {
+            inspect_with(
+                index(),
+                &account,
+                alias,
+                direction,
+                &file,
+                "out/data",
+                |_, _, _, _, _| panic!("unexpected SSH"),
+            )
+        };
+
+        assert!(matches!(
+            local_error("lab", Direction::Push),
+            Err(InspectError::Profile(ProfileError::MissingIndexDirectory))
+        ));
+        let pair = PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        profile().import(&account, "lab", &pair, || Ok(()))?;
+        assert!(matches!(
+            local_error("Lab", Direction::Push),
+            Err(InspectError::Prepare(
+                PrepareInspectError::MissingPrincipals
+            ))
+        ));
+        set_acl(&file, "");
+        set_acl(&parent, "");
+        assert!(matches!(
+            local_error("lab", Direction::Pull),
+            Err(InspectError::Prepare(PrepareInspectError::Destination(e)))
+                if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+
+        let result = inspect_with(
+            index(),
+            &account,
+            "lab",
+            Direction::Push,
+            &file,
+            "out/data",
+            |_, alias, ids, remote, name| {
+                assert_eq!((alias, name), ("lab", "out/data"));
+                assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+                assert!(matches!(remote, Remote::Push(layout) if layout.size() == 8));
+                Ok(Err(Refusal::Denied))
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(InspectError::Refused(Refusal::Denied))
+        ));
+        let result = inspect_with(
+            index(),
+            &account,
+            "lab",
+            Direction::Pull,
+            &parent.join("new"),
+            "in/data",
+            |_, _, _, remote, _| {
+                assert!(matches!(remote, Remote::Pull));
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        );
+        assert!(matches!(result, Err(InspectError::Ssh(e)) if e.kind() == io::ErrorKind::TimedOut));
+        let accepted = inspect_with(
+            index(),
+            &account,
+            "lab",
+            Direction::Pull,
+            &parent.join("new"),
+            "in/data",
+            |_, alias, _, remote, name| {
+                assert_eq!((alias, name), ("lab", "in/data"));
+                assert!(matches!(remote, Remote::Pull));
+                Ok(Ok(crate::layout::Layout::new(42).unwrap()))
+            },
+        );
+        assert_eq!(accepted.unwrap().size(), 42);
+        assert!(!parent.join("new").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn sender_inspection_checks_names_and_size_without_reading_contents() {
         use crate::sender::windows::{Error, RootedSource};
 
