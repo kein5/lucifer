@@ -410,6 +410,31 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn pull_does_not_report_a_missing_profile_as_a_missing_agent() -> io::Result<()> {
+        let request = CopyRequest {
+            attempt: ATTEMPT,
+            operation: Operation::Pull,
+            name: "data",
+            expected: None,
+        };
+        let mut input = Vec::new();
+        write_frame(&mut input, PULL_HELLO)?;
+        write_frame(&mut input, &request.encode())?;
+        let mut wire = Vec::new();
+        let error = serve_pull(input.as_slice(), &mut wire, || {
+            Err(io::Error::new(ErrorKind::NotFound, "profile"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        let mut expected = Vec::new();
+        write_frame(&mut expected, PULL_RECORDS)?;
+        write_frame(&mut Records(&mut expected), PULL_HELLO)?;
+        assert_eq!(wire, expected);
+        Ok(())
+    }
+
     #[test]
     fn no_silent_downgrade_or_cross_direction_agreement() {
         for feature in [HELLO, PUSH_HELLO, PULL_RECORDS] {
