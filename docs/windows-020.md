@@ -12,13 +12,18 @@ below, inspect means the complete `--dry-run` operation.
 
 ## Split at owned handles
 
-The agent, initiator, inspect and push binding acceptance remain Linux-only.
+The agent, copy CLI, inspect and push binding acceptance remain Linux-only.
 Linux and Windows share progress negotiation and record decoding.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
-The Windows CLI returns 8 for a valid copy. A green Windows build currently
-exercises shared primitives without exercising a Windows transfer.
+On Windows, `PreparedPush::transfer_over_ssh` starts a fresh push and returns
+the locked job even if the transfer fails after the start record. Only an
+unexpected transport EOF before CONF lets the sender report receiver exit
+6 as a destination conflict or 7 as insufficient space. A missing DONE
+leaves publication unconfirmed.
+The Windows CLI still returns 8 for a valid copy. The Windows tests use
+local child processes. They do not establish interoperability over SSH.
 
 | Current dependency | Boundary to introduce |
 | --- | --- |
