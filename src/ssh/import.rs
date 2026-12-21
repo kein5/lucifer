@@ -103,7 +103,11 @@ mod tests {
         let mut request = [0; 10];
         io::stdin().read_exact(&mut request)?;
         assert_eq!(&request, HELLO);
-        if mode == "stall" {
+        if mode == "mixed" {
+            stdout.write_all(b"\0\0\0\x06XFER\x01\x01")?;
+            stdout.flush()?;
+        }
+        if mode == "stall" || mode == "mixed" {
             thread::sleep(Duration::from_secs(10));
         }
         stdout.write_all(HELLO)?;
@@ -177,5 +181,10 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
         Ok(())
+    }
+
+    #[test]
+    fn import_rejects_a_base_hello_from_a_mixed_peer() {
+        assert!(control::is_unsupported_hello(&run("mixed").err().unwrap()));
     }
 }
