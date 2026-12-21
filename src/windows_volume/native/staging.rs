@@ -265,6 +265,9 @@ impl CheckpointStore for ResumedStore<'_> {
     }
 }
 
+#[cfg(test)]
+pub(super) static AFTER_RENAME: std::sync::OnceLock<fn() -> !> = std::sync::OnceLock::new();
+
 impl PublicationStore for ResumedStore<'_> {
     fn finish_writes(&mut self) -> io::Result<&mut File> {
         self.check_locked()?;
@@ -297,6 +300,10 @@ impl PublicationStore for ResumedStore<'_> {
     fn rename_noreplace(&mut self, _: RenamePermit) -> Result<(), RenameError> {
         self.check_locked().map_err(RenameError::Unpublished)?;
         let Err(error) = self.stage.rename_held(&self.final_name) else {
+            #[cfg(test)]
+            if let Some(stop) = AFTER_RENAME.get() {
+                stop();
+            }
             return Ok(());
         };
         match self.check_locked() {
