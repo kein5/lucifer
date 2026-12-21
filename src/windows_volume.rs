@@ -1083,16 +1083,58 @@ mod native {
             remote: &str,
             expected: Option<crate::manifest::Digest>,
         ) -> Result<Action, readback::Error> {
-            use readback::Error::Io;
+            self.with_started_pull(
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                |held, request| held.query_publication(request),
+            )
+            .map_err(readback::Error::Io)?
+        }
+
+        /// Finish a started pull under the held index lock, as `finish_pull`
+        /// does under the destination parent lock taken for this call.
+        /// Contention on that lock is `Unknown(WouldBlock)`, and a saved plan
+        /// that differs from the request is `Unknown(AlreadyExists)`.
+        pub fn finish_started_pull(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<Action, publication::Error> {
+            self.with_started_pull(
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                |held, request| held.finish_pull(request),
+            )
+            .map_err(publication::Error::Unknown)?
+        }
+
+        fn with_started_pull<T>(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+            f: impl FnOnce(&LockedReceiverParent<'_>, &Binding<'_>) -> T,
+        ) -> io::Result<T> {
             let JobState::Started(bytes) = &self.state else {
-                return Err(Io(io::ErrorKind::InvalidInput.into()));
+                return Err(io::ErrorKind::InvalidInput.into());
             };
             if self.index.name != job_name(&destination.request(alias, remote)) {
-                return Err(Io(io::ErrorKind::InvalidInput.into()));
+                return Err(io::ErrorKind::InvalidInput.into());
             }
-            let plan = crate::recovery::journal::header::decode(bytes).map_err(Io)?;
-            let chain = PullDestinationChain::open(destination).map_err(Io)?;
-            let held = chain.lock(self.index.account).map_err(Io)?;
+            let plan = crate::recovery::journal::header::decode(bytes)?;
+            let chain = PullDestinationChain::open(destination)?;
+            let held = chain.lock(self.index.account)?;
             let request = Binding {
                 job: self.id,
                 initiator: principals.initiator,
@@ -1106,10 +1148,10 @@ mod native {
                 no_replace: true,
             };
             if plan.binding != request {
-                return Err(Io(io::ErrorKind::AlreadyExists.into()));
+                return Err(io::ErrorKind::AlreadyExists.into());
             }
-            self.index.recheck().map_err(Io)?;
-            held.query_publication(&request)
+            self.index.recheck()?;
+            Ok(f(&held, &request))
         }
 
         /// Supply the authenticated binding. Saving a plan does not authorize a start.

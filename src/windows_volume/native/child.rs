@@ -3114,7 +3114,7 @@ pub(super) mod tests {
             manifest::{self, Digest, Manifest},
             push_binding::Principals,
             recovery::{
-                checkpoint::{SourceConfirmation, batch::Attempt},
+                checkpoint::{SourceConfirmation, batch::Attempt, publication::Error},
                 readback,
                 reconcile::{Action, Binding, Direction},
             },
@@ -3241,6 +3241,41 @@ pub(super) mod tests {
                 .unwrap(),
             Action::Completed
         );
+        let journal = path
+            .join("destination/.lucifer")
+            .join(format!("job-{id:032x}"));
+        let receipt = fs::read(&journal).unwrap();
+        let intent = receipt.len() - (4 + 32);
+        assert_eq!(&receipt[intent..intent + 4], b"LCR1");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(intent as u64)
+            .unwrap();
+        assert_eq!(
+            job.query_started_pull(&absolute, "host", principals, "out/file", hash)
+                .unwrap(),
+            Action::FinishSync
+        );
+        let finish = |who| job.finish_started_pull(&relative, "host", who, "out/file", hash);
+        let held = destination.lock(&account).unwrap();
+        assert!(
+            matches!(finish(principals), Err(Error::Unknown(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(held);
+        assert!(
+            matches!(finish(changed), Err(Error::Unknown(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(matches!(
+            job.finish_started_pull(&relative, "other", principals, "out/file", hash),
+            Err(Error::Unknown(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(fs::read(&journal).unwrap(), &receipt[..intent]);
+        for _ in 0..2 {
+            assert_eq!(finish(principals).unwrap(), Action::Completed);
+            assert_eq!(fs::read(&journal).unwrap(), receipt);
+        }
     }
 
     #[test]
