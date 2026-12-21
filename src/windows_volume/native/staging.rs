@@ -4,9 +4,9 @@ use super::{
 };
 use crate::manifest::Digest;
 use crate::recovery::checkpoint::{
-    CheckpointStore, Coordinator,
-    batch::StageStore,
-    publication::{PublicationStore, RenameError, RenamePermit},
+    CheckpointStore, Coordinator, SourceConfirmation,
+    batch::{Attempt, StageStore},
+    publication::{self, Completion, PublicationStore, RenameError, RenamePermit},
 };
 use crate::recovery::{
     self, Bitmap, RecoveryError, journal::receiver::Publication, readback, reconcile::Binding,
@@ -23,19 +23,77 @@ impl LockedReceiverParent<'_> {
         use readback::Error::Io;
 
         let (bytes, journal) = self.read_job(request.job).map_err(Io)?;
-        let (header, replay) = self.replay(&bytes, request).map_err(Io)?;
-        if replay.publication != Publication::Intent
-            || !journal_io::current_journal(&journal).map_err(Io)?
-        {
-            return Err(Io(io::ErrorKind::InvalidData.into()));
-        }
-        child::require_absent(self.parent(), request.final_name).map_err(Io)?;
-        let stage = StageFile::reopen_saved(self.parent(), &header, self.account).map_err(Io)?;
+        let (header, stage, _) = self.open_intent(&bytes, &journal, request).map_err(Io)?;
         readback::verify_stage(stage.file(), &header.manifest, request.expected.as_ref())?;
         self.check_staging(&stage, request.final_name).map_err(Io)?;
         let name = format!("job-{:032x}", request.job);
         child::recheck_final(self.metadata(), &name, &journal, self.account).map_err(Io)?;
         Ok(stage)
+    }
+
+    /// Publish an unexpired intent left by an earlier attempt under this lock.
+    /// Supply a fresh authenticated attempt nonce and its source confirmation.
+    /// Reverify the stage before trimming a torn receipt and resyncing intent.
+    /// If the stage is gone, reconcile the final name separately.
+    pub fn commit_intent(
+        &self,
+        request: &Binding<'_>,
+        nonce: u128,
+        confirmed: Option<SourceConfirmation>,
+    ) -> Result<Completion, publication::Error> {
+        use publication::Error::{Conflict, Unknown};
+
+        let attempt = Attempt {
+            job: request.job,
+            nonce,
+        };
+        let confirmed = confirmed
+            .filter(|proof| proof.attempt == attempt && proof.manifest_id == request.manifest_id)
+            .ok_or(publication::Error::Verification(
+                readback::Error::Unconfirmed,
+            ))?;
+        self.recheck().map_err(Unknown)?;
+        let name = format!("job-{:032x}", request.job);
+        let journal = child::open_journal(self.metadata(), &name, self.account).map_err(Unknown)?;
+        let bytes = journal_io::read_journal(&journal).map_err(Unknown)?;
+        let (header, stage, end) = self.open_intent(&bytes, &journal, request).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Conflict(e)
+            } else {
+                Unknown(e)
+            }
+        })?;
+        let store = ResumedStore {
+            parent: self,
+            stage,
+            journal,
+            name,
+            layout: header.manifest.layout(),
+            final_name: request.final_name.to_owned(),
+            header: bytes[..header.consumed].to_vec(),
+            intent: Some(bytes[..end].to_vec()),
+        };
+        publication::commit_intent(
+            store,
+            &header.manifest,
+            confirmed,
+            request.expected.as_ref(),
+        )
+    }
+
+    fn open_intent<'b>(
+        &self,
+        bytes: &'b [u8],
+        journal: &File,
+        request: &Binding<'_>,
+    ) -> io::Result<(ReceiverHeader<'b>, StageFile<'_>, usize)> {
+        let (header, replay) = self.replay(bytes, request)?;
+        if replay.publication != Publication::Intent || !journal_io::current_journal(journal)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let stage = StageFile::reopen_saved(self.parent(), &header, self.account)?;
+        child::require_absent(self.parent(), request.final_name)?;
+        Ok((header, stage, replay.valid_end))
     }
 
     /// Rehash a locked staging job and sync the corrected checkpoint before reuse.
@@ -217,25 +275,28 @@ impl ResumedStore<'_> {
         )
     }
 
-    fn read_complete(&self, digest: &Digest) -> io::Result<Vec<u8>> {
+    fn read_replayed(
+        &self,
+        digest: &Digest,
+        publication: Publication,
+    ) -> io::Result<(Vec<u8>, usize)> {
         (&self.journal).rewind()?;
         let bytes = journal_io::read_journal(&self.journal)?;
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        if !bytes.starts_with(&self.header) {
+        if !bytes.starts_with(self.intent.as_ref().unwrap_or(&self.header)) {
             return Err(invalid());
         }
         let header = stage_record::decode(&bytes)?;
         let replay = receiver::replay(&bytes, header.consumed, &header.manifest)?;
         if header.consumed != self.header.len()
-            || replay.publication != Publication::Staging
-            || replay.valid_end != bytes.len()
+            || replay.publication != publication
             || replay.checkpoints.recorded.len() != self.layout.count() as usize
             || header.manifest.file_digest() != digest
             || header.identity != self.stage.identity()?
         {
             return Err(invalid());
         }
-        Ok(bytes)
+        Ok((bytes, replay.valid_end))
     }
 }
 
@@ -285,8 +346,22 @@ impl PublicationStore for ResumedStore<'_> {
 
     fn sync_intent(&mut self, digest: Digest) -> io::Result<()> {
         self.check_locked()?;
-        let mut bytes = self.read_complete(&digest)?;
-        let end = bytes.len() as u64;
+        if let Some(intent) = &self.intent {
+            let (bytes, end) = self.read_replayed(&digest, Publication::Intent)?;
+            if end != intent.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if end < bytes.len() {
+                self.journal.set_len(end as u64)?;
+            }
+            self.journal.sync_all()?;
+            return self.check_locked();
+        }
+        let (mut bytes, end) = self.read_replayed(&digest, Publication::Staging)?;
+        if end != bytes.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let end = end as u64;
         if end + journal_io::remaining_journal_bytes(0) > journal_io::max_journal_bytes() {
             return Err(io::ErrorKind::StorageFull.into());
         }
