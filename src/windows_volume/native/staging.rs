@@ -115,6 +115,16 @@ impl LockedReceiverParent<'_> {
         canonical: &[u8],
         nonce: u128,
     ) -> io::Result<Coordinator<impl StageStore + PublicationStore + '_>> {
+        self.create_with_sync(request, canonical, nonce, File::sync_all)
+    }
+
+    pub(super) fn create_with_sync(
+        &self,
+        request: &Binding<'_>,
+        canonical: &[u8],
+        nonce: u128,
+        mut sync: impl FnMut(&File) -> io::Result<()>,
+    ) -> io::Result<Coordinator<impl StageStore + PublicationStore + '_>> {
         if request.parent != self.parent_id() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -127,11 +137,11 @@ impl LockedReceiverParent<'_> {
 
         let id = u128::from_be_bytes(super::random_bytes()?);
         let stage = StageFile::create(self.parent(), id, self.account)?;
-        stage.file().sync_all()?;
+        sync(stage.file())?;
         let header = stage.receiver_header(request, canonical)?;
         let mut journal = child::create_journal(self.metadata(), &name, self.account)?;
         journal.write_all(&header)?;
-        let mut store = ResumedStore {
+        let store = ResumedStore {
             parent: self,
             stage,
             journal,
@@ -143,7 +153,8 @@ impl LockedReceiverParent<'_> {
             before_checkpoint_sync: None,
             intent: None,
         };
-        store.sync_journal()?;
+        sync(&store.journal)?;
+        store.recheck()?;
         Ok(Coordinator::new(store, map, 0, nonce))
     }
 
