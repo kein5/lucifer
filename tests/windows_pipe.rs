@@ -146,6 +146,69 @@ fn spawned_as(name: &str) -> bool {
         .eq(["--ignored", "--exact", name, "--skip", "xfer agent --stdio"])
 }
 
+const UNSUPPORTED_HELLO: i32 = 43;
+const INVALID_REQUEST: i32 = 44;
+
+#[test]
+#[ignore = "child process for control negotiation"]
+fn control_helper() {
+    if spawned_as("control_helper") {
+        let (stdin, mut stdout) = agent_stdio().unwrap();
+        stdout.write_all(&[0]).unwrap();
+        let error = lucifer_xfer::control::serve(stdin, stdout).unwrap_err();
+        std::process::exit(match error.kind() {
+            ErrorKind::Unsupported => UNSUPPORTED_HELLO,
+            ErrorKind::InvalidData => INVALID_REQUEST,
+            _ => panic!("unexpected agent error: {error}"),
+        });
+    }
+}
+
+fn greet_agent(hello: &[u8; 10], expected: &[u8; 10]) -> io::Result<(Child, Instant)> {
+    let mut child = spawn_helper("control_helper");
+    let deadline = Instant::now() + WATCHDOG;
+    let mut byte = [1];
+    while byte != [0] {
+        assert_eq!(
+            child.stdout.read(&mut byte, deadline)?,
+            1,
+            "agent not ready"
+        );
+    }
+    let stdin = child.stdin.as_mut().unwrap();
+    assert_eq!(stdin.write(hello, deadline)?, hello.len());
+    for &value in expected {
+        assert_eq!(child.stdout.read(&mut byte, deadline)?, 1);
+        assert_eq!(byte, [value]);
+    }
+    Ok((child, deadline))
+}
+
+#[test]
+fn unsupported_import_and_inspect_versions_get_only_the_base_hello() -> io::Result<()> {
+    for hello in [b"\0\0\0\x06XFER\x02\x09", b"\0\0\0\x06XFER\x02\x41"] {
+        let (mut child, deadline) = greet_agent(hello, b"\0\0\0\x06XFER\x01\x01")?;
+        assert_eq!(child.stdout.read(&mut [0], deadline)?, 0);
+        assert_eq!(child.wait(deadline)?, UNSUPPORTED_HELLO as u32);
+    }
+    Ok(())
+}
+
+#[test]
+fn inspect_waits_for_the_full_request_across_a_read_timeout() -> io::Result<()> {
+    let hello = b"\0\0\0\x06XFER\x01\x41";
+    let (mut child, deadline) = greet_agent(hello, hello)?;
+    let stdin = child.stdin.as_mut().unwrap();
+    assert_eq!(stdin.write(b"\0\0\0\x02a", deadline)?, 5);
+    let timeout = Instant::now() + Duration::from_millis(20);
+    let error = child.stdout.read(&mut [0], timeout).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(stdin.write(b"b", deadline)?, 1);
+    assert_eq!(child.stdout.read(&mut [0], deadline)?, 0);
+    assert_eq!(child.wait(deadline)?, INVALID_REQUEST as u32);
+    Ok(())
+}
+
 #[test]
 #[ignore = "child process for spawned_child_echoes_every_byte"]
 fn echo_helper() {
