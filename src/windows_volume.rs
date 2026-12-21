@@ -1251,6 +1251,21 @@ mod native {
             Ok(Self { index, id, state })
         }
 
+        fn push_retry(
+            &self,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<job_format::Retry, OpenPushError> {
+            self.state.retry(expected).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    OpenPushError::HashConflict {
+                        started: matches!(self.state, JobState::Started(_)),
+                    }
+                } else {
+                    OpenPushError::Index(error)
+                }
+            })
+        }
+
         fn pull_retry(
             &self,
             expected: Option<crate::manifest::Digest>,
@@ -1734,15 +1749,7 @@ mod native {
             let job = self
                 .open_pending_job(account, &source.request(alias, remote))
                 .map_err(OpenPushError::Index)?;
-            let retry = job.state.retry(expected).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    OpenPushError::HashConflict {
-                        started: matches!(job.state, JobState::Started(_)),
-                    }
-                } else {
-                    OpenPushError::Index(error)
-                }
-            })?;
+            let retry = job.push_retry(expected)?;
             if retry == job_format::Retry::Query {
                 let plan = job
                     .state
@@ -1754,6 +1761,28 @@ mod native {
                     .map_err(|_| OpenPushError::SavedPushMismatch)?;
             }
             Ok((job, retry))
+        }
+
+        /// Inspect an existing job for diagnostics only. Before retrying, call
+        /// `open_push` with authenticated principals to lock and verify the job.
+        pub fn existing_push_retry(
+            &self,
+            account: &Account,
+            source: &job_format::WindowsPushSource,
+            alias: &str,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<Option<job_format::Retry>, OpenPushError> {
+            let Some((job, id)) = self
+                .existing_job(account, &source.request(alias, remote))
+                .map_err(OpenPushError::Index)?
+            else {
+                return Ok(None);
+            };
+            PendingJob::read(job, id)
+                .map_err(OpenPushError::Index)?
+                .push_retry(expected)
+                .map(Some)
         }
 
         /// Lock a pull for a validated alias and remote path without opening the destination.
