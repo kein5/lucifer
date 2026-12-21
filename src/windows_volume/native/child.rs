@@ -1112,11 +1112,28 @@ mod tests {
 
     #[test]
     fn repaired_chunk_survives_exit_after_ack_and_publishes_after_restart() -> io::Result<()> {
+        restart_repaired_chunk(RepairExit::Ack)
+    }
+
+    #[test]
+    fn failed_new_intent_sync_leaves_the_repaired_stage_for_retry() -> io::Result<()> {
+        restart_repaired_chunk(RepairExit::FailedIntentSync)
+    }
+
+    #[derive(Clone, Copy)]
+    enum RepairExit {
+        Ack = 75,
+        FailedIntentSync = 77,
+    }
+
+    fn restart_repaired_chunk(stop: RepairExit) -> io::Result<()> {
         use crate::{
             layout::Layout,
             manifest::{self, Manifest},
             recovery::{
-                checkpoint::{SourceConfirmation, batch::Attempt, confirmation},
+                checkpoint::{
+                    SourceConfirmation, batch::Attempt, confirmation, publication::Error,
+                },
                 journal::{self, receiver::Publication},
                 reconcile::{Action, Binding, Direction},
             },
@@ -1124,16 +1141,27 @@ mod tests {
         };
 
         const CHILD: &str = "LUCIFER_TEST_REPAIR_ACK";
-        const ACKED: i32 = 75;
+        let (label, test, generation) = match stop {
+            RepairExit::Ack => (
+                "repair-ack",
+                "repaired_chunk_survives_exit_after_ack_and_publishes_after_restart",
+                4,
+            ),
+            RepairExit::FailedIntentSync => (
+                "repair-intent",
+                "failed_new_intent_sync_leaves_the_repaired_stage_for_retry",
+                3,
+            ),
+        };
         let account = Account::current()?;
-        let (scratch, anchor) = receiver_fixture("repair-ack", CHILD, &account)?;
+        let (scratch, anchor) = receiver_fixture(label, CHILD, &account)?;
         if scratch.is_some() {
             let status = Command::new(std::env::current_exe()?)
                 .arg("--exact")
-                .arg("windows_volume::native::child::tests::repaired_chunk_survives_exit_after_ack_and_publishes_after_restart")
+                .arg(format!("windows_volume::native::child::tests::{test}"))
                 .env(CHILD, std::process::id().to_string())
                 .status()?;
-            assert_eq!(status.code(), Some(ACKED));
+            assert_eq!(status.code(), Some(stop as i32));
         }
         let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
         let layout = Layout::new(1).unwrap();
@@ -1178,7 +1206,20 @@ mod tests {
             let ack = batch.finish()?;
             assert_eq!(ack.generation(), 3);
             assert_eq!(ack.indices(), [0]);
-            std::process::exit(ACKED);
+            if let RepairExit::FailedIntentSync = stop {
+                super::super::staging::SYNC_NEW_INTENT
+                    .set(|_| Err(io::ErrorKind::StorageFull.into()))
+                    .unwrap();
+                let confirmed = SourceConfirmation {
+                    attempt,
+                    manifest_id: manifest.id(),
+                };
+                assert!(matches!(
+                    receiver.commit(&manifest, Some(confirmed), None),
+                    Err(Error::Unpublished(e)) if e.kind() == io::ErrorKind::StorageFull
+                ));
+            }
+            std::process::exit(stop as i32);
         }
 
         let saved = held.read_journal(request.job)?;
@@ -1190,15 +1231,26 @@ mod tests {
             job: request.job,
             nonce: 43,
         };
-        let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
-        assert_eq!(receiver.bitmap().missing().next(), None);
-        super::require_absent(held.parent(), request.final_name)?;
         let confirmed = SourceConfirmation {
             attempt,
             manifest_id: manifest.id(),
         };
-        let completion = receiver.commit(&manifest, Some(confirmed), None).unwrap();
-        drop(receiver);
+        let path = scratch.as_ref().unwrap().0.join("destination");
+        let completion = match stop {
+            RepairExit::Ack => {
+                let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
+                assert_eq!(receiver.bitmap().missing().next(), None);
+                super::require_absent(held.parent(), request.final_name)?;
+                receiver.commit(&manifest, Some(confirmed), None).unwrap()
+            }
+            RepairExit::FailedIntentSync => {
+                assert_eq!(replay.publication, Publication::Intent);
+                super::require_absent(held.parent(), request.final_name)?;
+                assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
+                held.commit_intent(&request, attempt.nonce, Some(confirmed))
+                    .unwrap()
+            }
+        };
         let mut done = Vec::new();
         completion.write(&mut done, 1)?;
         confirmation::read_completion(&mut done.as_slice(), attempt, 1, digest)?;
@@ -1207,10 +1259,9 @@ mod tests {
         let (_, replay) = held.replay(&published, &request)?;
         assert_eq!(replay.publication, Publication::Receipt);
         assert_eq!(replay.valid_end, published.len());
-        assert_eq!(replay.checkpoints.generation, 4);
+        assert_eq!(replay.checkpoints.generation, generation);
         assert_eq!(replay.checkpoints.recorded, [0]);
         assert_eq!(held.query_publication(&request).unwrap(), Action::Completed);
-        let path = scratch.as_ref().unwrap().0.join("destination");
         assert!(!path.join(STAGE_NAME).try_exists()?);
         assert_eq!(fs::read(path.join(request.final_name))?, b"a");
         Ok(())
