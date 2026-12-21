@@ -3066,18 +3066,23 @@ pub(super) mod tests {
 
     #[test]
     fn open_pull_locks_equivalent_destinations_and_routes_started_jobs_to_query() {
-        use super::super::{OpenPullError, ProfilePath};
+        use super::super::{OpenPullError, ProfilePath, PullDestinationChain};
         use crate::{
             job_format::{JobState, Retry, WindowsPullDestination},
             layout::Layout,
             manifest::{self, Digest, Manifest},
-            recovery::reconcile::{Binding, Direction},
+            push_binding::Principals,
+            recovery::{
+                checkpoint::{SourceConfirmation, batch::Attempt},
+                readback,
+                reconcile::{Action, Binding, Direction},
+            },
         };
 
-        let scratch = Scratch::new("job-pull");
+        let account = Account::current().unwrap();
+        let (scratch, _) = new_receiver_fixture("job-pull", &account).unwrap();
         let canonical = scratch.0.canonicalize().unwrap();
         let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
-        let account = Account::current().unwrap();
         drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
         fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
         let chain = ProfilePath::open_path(path)
@@ -3085,12 +3090,16 @@ pub(super) mod tests {
             .open_index(&account)
             .unwrap();
         let relative =
-            WindowsPullDestination::resolve(r".\file".as_ref(), path.as_os_str()).unwrap();
-        let absolute =
-            WindowsPullDestination::resolve(path.join("file").as_os_str(), r"Z:\".as_ref())
+            WindowsPullDestination::resolve(r".\destination\file".as_ref(), path.as_os_str())
                 .unwrap();
+        let absolute = WindowsPullDestination::resolve(
+            path.join("destination/file").as_os_str(),
+            r"Z:\".as_ref(),
+        )
+        .unwrap();
         assert_eq!(relative.path(), absolute.path());
-        let hash = Some([7; 32]);
+        let digest = *blake3::hash(b"abc").as_bytes();
+        let hash = Some(digest);
         let open = |destination: &WindowsPullDestination, expected: Option<Digest>| {
             chain.open_pull(&account, destination, "host", "out/file", expected)
         };
@@ -3102,33 +3111,63 @@ pub(super) mod tests {
         assert!(
             matches!(open(&absolute, hash), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
         );
-        let encoded = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+        let encoded = manifest::encode(Layout::new(3).unwrap(), &digest, &[digest]).unwrap();
+        let destination = PullDestinationChain::open(&absolute).unwrap();
+        let held = destination.lock(&account).unwrap();
+        let parent = *held.parent_id();
         let binding = Binding {
             job: id,
             initiator: b"alice",
             agent: b"server",
             direction: Direction::Pull,
             source: b"out/file",
-            parent: &[7; 16],
+            parent: &parent,
             final_name: "file",
             manifest_id: Manifest::parse(&encoded, None).unwrap().id(),
             expected: hash,
             no_replace: true,
         };
         drop(job.save_plan(&binding, &encoded).unwrap());
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
         assert!(matches!(
             open(&absolute, None),
             Err(OpenPullError::HashConflict { started: false })
         ));
         let (planned, retry) = open(&relative, hash).unwrap();
         assert_eq!((planned.job(), retry), (id, Retry::Transfer));
+        assert!(matches!(
+            planned.query_started_pull(&relative, "host", principals, "out/file", hash),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
         drop(planned.record_start().unwrap());
+        drop(held.create_receiver(&binding, &encoded, 42).unwrap());
+        drop(held);
 
         let (job, retry) = open(&absolute, hash).unwrap();
         assert_eq!((job.job(), retry), (id, Retry::Query));
         assert!(matches!(job.state(), JobState::Started(_)));
         assert!(
             matches!(open(&relative, hash), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let changed = Principals {
+            agent: b"other",
+            ..principals
+        };
+        assert!(matches!(
+            job.query_started_pull(&absolute, "host", changed, "out/file", hash),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(matches!(
+            job.query_started_pull(&absolute, "other", principals, "out/file", hash),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(
+            job.query_started_pull(&relative, "host", principals, "out/file", hash)
+                .unwrap(),
+            Action::Unknown
         );
         drop(job);
         for expected in [Some([8; 32]), None] {
@@ -3139,6 +3178,28 @@ pub(super) mod tests {
         }
         let (job, retry) = open(&relative, hash).unwrap();
         assert_eq!((job.job(), retry), (id, Retry::Query));
+        {
+            let held = destination.lock(&account).unwrap();
+            let attempt = Attempt { job: id, nonce: 43 };
+            let manifest = Manifest::parse(&encoded, None).unwrap();
+            let mut receiver = held.resume_receiver(&binding, attempt.nonce).unwrap();
+            let mut batch = receiver.batch(&manifest).unwrap();
+            let assignment = batch.request(attempt, 0).unwrap();
+            batch.receive(assignment, b"abc").unwrap();
+            batch.finish().unwrap();
+            let confirmed = SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            };
+            receiver
+                .commit(&manifest, Some(confirmed), hash.as_ref())
+                .unwrap();
+        }
+        assert_eq!(
+            job.query_started_pull(&absolute, "host", principals, "out/file", hash)
+                .unwrap(),
+            Action::Completed
+        );
     }
 
     #[test]

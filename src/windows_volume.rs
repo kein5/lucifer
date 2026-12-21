@@ -1028,6 +1028,47 @@ mod native {
             })
         }
 
+        /// Query a started pull under the held index lock. The destination
+        /// parent lock lasts only for this call and is released on return,
+        /// so reopen and recheck the files before applying the action.
+        /// Contention on that lock is `WouldBlock`. This creates nothing.
+        pub fn query_started_pull(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<Action, readback::Error> {
+            use readback::Error::Io;
+            let JobState::Started(bytes) = &self.state else {
+                return Err(Io(io::ErrorKind::InvalidInput.into()));
+            };
+            if self.index.name != job_name(&destination.request(alias, remote)) {
+                return Err(Io(io::ErrorKind::InvalidInput.into()));
+            }
+            let plan = crate::recovery::journal::header::decode(bytes).map_err(Io)?;
+            let chain = PullDestinationChain::open(destination).map_err(Io)?;
+            let held = chain.lock(self.index.account).map_err(Io)?;
+            let request = Binding {
+                job: self.id,
+                initiator: principals.initiator,
+                agent: principals.agent,
+                direction: Direction::Pull,
+                source: remote.as_bytes(),
+                parent: held.parent_id(),
+                final_name: chain.leaf(),
+                manifest_id: plan.manifest.id(),
+                expected,
+                no_replace: true,
+            };
+            if plan.binding != request {
+                return Err(Io(io::ErrorKind::AlreadyExists.into()));
+            }
+            self.index.recheck().map_err(Io)?;
+            held.query_publication(&request)
+        }
+
         /// Supply the authenticated binding. Saving a plan does not authorize a start.
         pub fn save_plan(mut self, binding: &Binding, canonical: &[u8]) -> io::Result<Self> {
             self.state
