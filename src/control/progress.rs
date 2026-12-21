@@ -4,10 +4,9 @@
 //! request identity and cumulative u64 BE work count, never a heartbeat.
 use super::*;
 #[cfg(target_os = "linux")]
-use std::{
-    cell::RefCell,
-    time::{Duration, Instant},
-};
+use std::cell::RefCell;
+#[cfg(any(target_os = "linux", test))]
+use std::time::{Duration, Instant};
 
 const PULL_RECORDS: &[u8; 6] = b"XFER\x01\x13";
 const PUSH_RECORDS: &[u8; 6] = b"XFER\x01\x15";
@@ -82,11 +81,36 @@ impl<W: Write> Write for Records<W> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 struct Meter {
     attempt: Attempt,
     total: u64,
     last: Option<Instant>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Meter {
+    fn worked(
+        &mut self,
+        bytes: u64,
+        out: &mut impl Write,
+        now: impl Fn() -> Instant,
+    ) -> io::Result<()> {
+        self.total += bytes;
+        if bytes != 0
+            && self
+                .last
+                .is_none_or(|t| now() - t >= Duration::from_secs(10))
+        {
+            let mut frame = identity(self.attempt);
+            frame.extend(self.total.to_be_bytes());
+            out.write_all(&[0; 4])?;
+            out.write_all(&frame)?;
+            out.flush()?;
+            self.last = Some(now());
+        }
+        Ok(())
+    }
 }
 
 // One synchronous CLI agent serves exactly one request on this thread.
@@ -96,23 +120,9 @@ thread_local! {static METER:RefCell<Option<Meter>>=const {RefCell::new(None)};}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn worked(bytes: u64) -> io::Result<()> {
-    METER.with_borrow_mut(|slot| {
-        let Some(meter) = slot else { return Ok(()) };
-        meter.total += bytes;
-        if bytes != 0
-            && meter
-                .last
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
-        {
-            let mut frame = identity(meter.attempt);
-            frame.extend(meter.total.to_be_bytes());
-            let mut out = io::stdout().lock();
-            out.write_all(&[0; 4])?;
-            out.write_all(&frame)?;
-            out.flush()?;
-            meter.last = Some(Instant::now());
-        }
-        Ok(())
+    METER.with_borrow_mut(|slot| match slot {
+        Some(meter) => meter.worked(bytes, &mut io::stdout(), Instant::now),
+        None => Ok(()),
     })
 }
 
@@ -203,6 +213,28 @@ mod tests {
         frame.extend(identity(attempt));
         frame.extend(count.to_be_bytes());
         frame
+    }
+
+    #[test]
+    fn work_records_share_the_data_pipe_and_count_suppressed_bytes() -> io::Result<()> {
+        let mut wire = Vec::new();
+        let mut meter = Meter {
+            attempt: ATTEMPT,
+            total: 0,
+            last: None,
+        };
+        let start = Instant::now();
+        let at = |secs| move || start + Duration::from_secs(secs);
+        meter.worked(0, &mut wire, at(0))?;
+        meter.worked(3, &mut wire, at(0))?;
+        meter.worked(4, &mut wire, at(9))?;
+        Records(&mut wire).write_all(b"abc")?;
+        meter.worked(5, &mut wire, at(10))?;
+        let mut expected = notification(ATTEMPT, 3);
+        expected.extend(b"\0\0\0\x03abc");
+        expected.extend(notification(ATTEMPT, 12));
+        assert_eq!(wire, expected);
+        Ok(())
     }
 
     #[test]
