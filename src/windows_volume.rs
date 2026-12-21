@@ -13,8 +13,8 @@ pub use native::{
     AgentConfiguration, AgentDirectoryError, ChildKind, IndexChain, InspectError, LockedJob,
     LockedReceiverParent, OpenPullError, OpenPushError, ParentLock, PendingJob, PlanPushError,
     PrepareInspectError, PreparedPush, ProfileChain, ProfileError, ProfileLocation,
-    PullDestinationChain, StartedPull, TransferPushError, VolumeRoot, inspect_local_destination,
-    inspect_over_ssh, open_child, open_private_child,
+    PullDestinationChain, ResumePull, ResumePullError, StartedPull, TransferPushError, VolumeRoot,
+    inspect_local_destination, inspect_over_ssh, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -86,9 +86,10 @@ mod native {
         control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME, Refusal, Remote},
         job_format::{self, JobState},
         layout::Layout,
+        manifest::Manifest,
         recovery::{
             checkpoint::{
-                batch::Attempt,
+                batch::{Attempt, ReceiveError},
                 publication::{
                     self, journal_io,
                     stage_record::{self, ReceiverHeader},
@@ -920,6 +921,37 @@ mod native {
         Publication(Action),
     }
 
+    /// A started pull with the attempt for request 1. Send and authenticate
+    /// request 1 with this attempt before supplying its streams.
+    pub struct ResumePull<'j, 'r> {
+        job: &'r PendingJob<'j>,
+        destination: &'r job_format::WindowsPullDestination,
+        alias: &'r str,
+        principals: crate::push_binding::Principals<'r>,
+        remote: &'r str,
+        expected: Option<crate::manifest::Digest>,
+        attempt: Attempt,
+    }
+
+    /// The job keeps the index lock. Errors before `Resume` change no file.
+    #[derive(Debug)]
+    pub enum ResumePullError {
+        /// The request, saved plan, parent lock or recovery inspection failed.
+        Classify(readback::Error),
+        /// The relocked job is not revalidated staging. This never authorizes resend.
+        NotStaging(StartedPull),
+        /// Manifest 2 was unreadable.
+        Manifest(crate::manifest::wire::ReadError),
+        /// Manifest 2 differs from the saved plan.
+        SourceChanged,
+        /// Reopening the stage failed. Classify again before retrying.
+        Resume(crate::recovery::RecoveryError),
+        /// The transfer stopped after the stage reopened. Classify again before retrying.
+        Receive(ReceiveError),
+        /// CONF 3, publication or DONE 3 failed, as the inner error says.
+        Commit(publication::StdioError),
+    }
+
     #[must_use = "dropping the pending job releases the index lock"]
     pub struct PendingJob<'a> {
         index: LockedJob<'a>,
@@ -1095,6 +1127,58 @@ mod native {
         }
     }
 
+    impl ResumePull<'_, '_> {
+        pub fn attempt(&self) -> Attempt {
+            self.attempt
+        }
+
+        /// Supply the streams after request 1. Under a fresh parent lock, accept
+        /// only revalidated staging and a manifest 2 equal to the saved plan
+        /// before reopening the stage, then receive and commit with completion 3.
+        pub fn receive_over_stdio(
+            self,
+            input: &mut impl io::Read,
+            output: &mut impl Write,
+        ) -> Result<(), ResumePullError> {
+            let attempt = self.attempt;
+            self.job
+                .with_started_pull(
+                    self.destination,
+                    self.alias,
+                    self.principals,
+                    self.remote,
+                    self.expected,
+                    |held, request, manifest| {
+                        match held
+                            .classify_pull(request)
+                            .map_err(ResumePullError::Classify)?
+                        {
+                            StartedPull::Staging => {}
+                            other => return Err(ResumePullError::NotStaging(other)),
+                        }
+                        let canonical = crate::manifest::wire::read(input, attempt, 2, None)
+                            .map_err(ResumePullError::Manifest)?;
+                        if canonical != manifest.canonical() {
+                            return Err(ResumePullError::SourceChanged);
+                        }
+                        held.resume_receiver(request, attempt.nonce)
+                            .map_err(ResumePullError::Resume)?
+                            .receive_all(manifest, &mut *input, &mut *output)
+                            .map_err(ResumePullError::Receive)?
+                            .commit_over_stdio(
+                                manifest,
+                                request.expected.as_ref(),
+                                3,
+                                input,
+                                output,
+                            )
+                            .map_err(ResumePullError::Commit)
+                    },
+                )
+                .map_err(|error| ResumePullError::Classify(readback::Error::Io(error)))?
+        }
+    }
+
     impl<'j> PendingJob<'j> {
         pub fn job(&self) -> u128 {
             self.id
@@ -1156,7 +1240,7 @@ mod native {
                 principals,
                 remote,
                 expected,
-                |held, request| held.query_publication(request),
+                |held, request, _| held.query_publication(request),
             )
             .map_err(readback::Error::Io)?
         }
@@ -1179,7 +1263,7 @@ mod native {
                 principals,
                 remote,
                 expected,
-                |held, request| held.finish_pull(request),
+                |held, request, _| held.finish_pull(request),
             )
             .map_err(publication::Error::Unknown)?
         }
@@ -1201,9 +1285,31 @@ mod native {
                 principals,
                 remote,
                 expected,
-                |held, request| held.classify_pull(request),
+                |held, request, _| held.classify_pull(request),
             )
             .map_err(readback::Error::Io)?
+        }
+
+        /// Call only after `classify_started_pull` returns `StartedPull::Staging`
+        /// for this request. This draws a fresh attempt without opening the
+        /// destination. Receiving the streams rechecks staging under lock.
+        pub fn resume_started_pull<'r>(
+            &'r self,
+            destination: &'r job_format::WindowsPullDestination,
+            alias: &'r str,
+            principals: crate::push_binding::Principals<'r>,
+            remote: &'r str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> io::Result<ResumePull<'j, 'r>> {
+            Ok(ResumePull {
+                job: self,
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                attempt: self.new_attempt()?,
+            })
         }
 
         fn with_started_pull<T>(
@@ -1213,7 +1319,7 @@ mod native {
             principals: crate::push_binding::Principals<'_>,
             remote: &str,
             expected: Option<crate::manifest::Digest>,
-            f: impl FnOnce(&LockedReceiverParent<'_>, &Binding<'_>) -> T,
+            f: impl FnOnce(&LockedReceiverParent<'_>, &Binding<'_>, &Manifest<'_>) -> T,
         ) -> io::Result<T> {
             let JobState::Started(bytes) = &self.state else {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -1240,7 +1346,7 @@ mod native {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
             self.index.recheck()?;
-            Ok(f(&held, &request))
+            Ok(f(&held, &request, &plan.manifest))
         }
 
         /// Supply the authenticated binding. Saving a plan does not authorize a start.

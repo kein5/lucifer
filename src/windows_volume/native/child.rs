@@ -3112,14 +3112,19 @@ pub(super) mod tests {
 
     #[test]
     fn open_pull_locks_equivalent_destinations_and_routes_started_jobs_to_query() {
-        use super::super::{OpenPullError, ProfilePath, PullDestinationChain, StartedPull};
+        use super::super::{
+            OpenPullError, ProfilePath, PullDestinationChain, ResumePullError, StartedPull,
+        };
         use crate::{
+            chunk,
             job_format::{JobState, Retry, WindowsPullDestination},
             layout::Layout,
-            manifest::{self, Digest, Manifest},
+            manifest::{self, Digest, Manifest, wire},
             push_binding::Principals,
             recovery::{
-                checkpoint::{SourceConfirmation, batch::Attempt, publication::Error},
+                checkpoint::{
+                    SourceConfirmation, batch::Request, confirmation, publication::Error,
+                },
                 readback,
                 reconcile::{Action, Binding, Direction},
             },
@@ -3196,6 +3201,15 @@ pub(super) mod tests {
                 .unwrap(),
             StartedPull::NoJournal
         );
+        let mut output = Vec::new();
+        assert!(matches!(
+            started
+                .resume_started_pull(&relative, "host", principals, "out/file", hash)
+                .unwrap()
+                .receive_over_stdio(&mut &[][..], &mut output),
+            Err(ResumePullError::NotStaging(StartedPull::NoJournal))
+        ));
+        assert!(output.is_empty());
         let final_path = path.join("destination/file");
         fs::write(&final_path, b"abc").unwrap();
         assert_eq!(
@@ -3262,7 +3276,19 @@ pub(super) mod tests {
             Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
         ));
         fs::rename(&moved, path.join("destination")).unwrap();
+        assert_eq!(classify(principals).unwrap(), StartedPull::Staging);
+        let resume = job
+            .resume_started_pull(&relative, "host", principals, "out/file", hash)
+            .unwrap();
         fs::write(&final_path, b"abc").unwrap();
+        assert!(matches!(
+            resume.receive_over_stdio(&mut &[][..], &mut output),
+            Err(ResumePullError::NotStaging(StartedPull::Publication(
+                Action::Unknown
+            )))
+        ));
+        assert!(output.is_empty());
+        assert_eq!(fs::read(&final_path).unwrap(), b"abc");
         assert_eq!(
             classify(principals).unwrap(),
             StartedPull::Publication(Action::Unknown)
@@ -3278,31 +3304,65 @@ pub(super) mod tests {
         }
         let (job, retry) = open(&relative, hash).unwrap();
         assert_eq!((job.job(), retry), (id, Retry::Query));
-        {
-            let held = destination.lock(&account).unwrap();
-            let attempt = Attempt { job: id, nonce: 43 };
-            let manifest = Manifest::parse(&encoded, None).unwrap();
-            let mut receiver = held.resume_receiver(&binding, attempt.nonce).unwrap();
-            let mut batch = receiver.batch(&manifest).unwrap();
-            let assignment = batch.request(attempt, 0).unwrap();
-            batch.receive(assignment, b"abc").unwrap();
-            batch.finish().unwrap();
-            let confirmed = SourceConfirmation {
+        let journal = path
+            .join("destination/.lucifer")
+            .join(format!("job-{id:032x}"));
+        let staged = fs::read(&journal).unwrap();
+        let resume = job
+            .resume_started_pull(&relative, "host", principals, "out/file", hash)
+            .unwrap();
+        let attempt = resume.attempt();
+        assert_eq!(attempt.job, id);
+        let other = *blake3::hash(b"abd").as_bytes();
+        let replaced = manifest::encode(Layout::new(3).unwrap(), &other, &[other]).unwrap();
+        let replaced = Manifest::parse(&replaced, None).unwrap();
+        let mut replies = Vec::new();
+        wire::write(&mut replies, attempt, 2, &replaced).unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            resume.receive_over_stdio(&mut replies.as_slice(), &mut output),
+            Err(ResumePullError::SourceChanged)
+        ));
+        assert!(output.is_empty());
+        assert_eq!(fs::read(&journal).unwrap(), staged);
+
+        let resume = job
+            .resume_started_pull(&absolute, "host", principals, "out/file", hash)
+            .unwrap();
+        let attempt = resume.attempt();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut sent = Vec::new();
+        chunk::request(
+            &mut sent,
+            Request {
                 attempt,
-                manifest_id: manifest.id(),
-            };
-            receiver
-                .commit(&manifest, Some(confirmed), hash.as_ref())
-                .unwrap();
-        }
+                number: 1,
+                index: 0,
+            },
+        )
+        .unwrap();
+        let mut replies = Vec::new();
+        wire::write(&mut replies, attempt, 2, &manifest).unwrap();
+        replies.extend([&sent[4..], &3u32.to_be_bytes(), b"abc"].concat());
+        let confirmed = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        confirmation::write(&mut replies, 3, confirmed).unwrap();
+        chunk::finish(&mut sent, attempt, 1).unwrap();
+        let mut input = replies.as_slice();
+        output.clear();
+        resume.receive_over_stdio(&mut input, &mut output).unwrap();
+        assert!(input.is_empty());
+        let mut done = output.strip_prefix(sent.as_slice()).unwrap();
+        confirmation::read_completion(&mut done, attempt, 3, digest).unwrap();
+        assert!(done.is_empty());
+        assert_eq!(fs::read(&final_path).unwrap(), b"abc");
         assert_eq!(
             job.query_started_pull(&absolute, "host", principals, "out/file", hash)
                 .unwrap(),
             Action::Completed
         );
-        let journal = path
-            .join("destination/.lucifer")
-            .join(format!("job-{id:032x}"));
         let receipt = fs::read(&journal).unwrap();
         let intent = receipt.len() - (4 + 32);
         assert_eq!(&receipt[intent..intent + 4], b"LCR1");
