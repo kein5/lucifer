@@ -1486,6 +1486,48 @@ fn write_new_pull_completion(
     Ok(write_completion(output, job, &digest, failure))
 }
 
+#[cfg(all(windows, test))]
+fn write_recovered_pull(
+    output: &mut impl Write,
+    recovered: Result<
+        lucifer_xfer::windows_volume::RecoveredPull<'_, '_>,
+        lucifer_xfer::windows_volume::RecoverPullError,
+    >,
+) -> ExitCode {
+    use lucifer_xfer::{
+        recovery::{
+            checkpoint::publication::{Error, StdioError},
+            readback,
+        },
+        windows_volume::{RecoverPullError, RecoveredPull},
+    };
+
+    let (code, message) = match recovered {
+        Ok(RecoveredPull::Completed { job, digest }) => {
+            return write_completion(output, job, &digest, None);
+        }
+        Ok(RecoveredPull::Resume(resume)) => match resume.saved_job_and_digest() {
+            Ok((job, digest)) => {
+                let _ = writeln!(output, "xfer: job {job:032x}");
+                match pull_completion(resume.transfer_over_ssh()) {
+                    Ok(failure) => return write_completion(output, job, &digest, failure),
+                    Err(error) => resume_pull_diagnostic(&error),
+                }
+            }
+            Err(error) => resume_pull_diagnostic(&error),
+        },
+        Err(RecoverPullError::Resume(error)) => resume_pull_diagnostic(&error),
+        Err(RecoverPullError::Finish(
+            Error::Unknown(error) | Error::Verification(readback::Error::Io(error)),
+        )) => resume_pull_diagnostic(&PullReceiveError::Classify(readback::Error::Io(error))),
+        Err(RecoverPullError::Finish(error)) => {
+            pull_commit_diagnostic(&StdioError::Publication(error))
+        }
+    };
+    let _ = writeln!(output, "xfer: {message}");
+    ExitCode::from(code)
+}
+
 #[cfg(any(target_os = "linux", all(windows, test)))]
 fn write_completion(
     output: &mut impl Write,
@@ -1621,4 +1663,92 @@ fn new_pull_reports_the_verified_digest_only_after_publication() {
             if source.kind() == ErrorKind::StorageFull
     ));
     assert!(output.is_empty());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn recovered_pull_reports_completion_or_the_recovery_failure() {
+    use lucifer_xfer::recovery::{readback, reconcile::Action};
+    use lucifer_xfer::{
+        recovery::checkpoint::publication::Error,
+        windows_volume::{RecoverPullError, RecoveredPull, ResumePullError, StartedPull},
+    };
+    use std::io::{self, ErrorKind};
+
+    let error = || io::Error::other("cause");
+    let unconfirmed = ("xfer: unknown: pull completion unconfirmed\n".to_owned(), 4);
+    let capacity = (
+        "xfer: unknown: insufficient space for pull recovery\n".to_owned(),
+        7,
+    );
+    for (recovered, expected) in [
+        (
+            Ok(RecoveredPull::Completed {
+                job: 42,
+                digest: [0xab; 32],
+            }),
+            (
+                format!(
+                    "xfer: completed: job {:032x} blake3:{}\n",
+                    42,
+                    "ab".repeat(32)
+                ),
+                0,
+            ),
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::NoJournal,
+            ))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Unknown(error()))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Verification(
+                readback::Error::Io(ErrorKind::PermissionDenied.into()),
+            ))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Verification(
+                readback::Error::Io(ErrorKind::StorageFull.into()),
+            ))),
+            capacity.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Unknown(
+                ErrorKind::QuotaExceeded.into(),
+            ))),
+            capacity,
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Verification(
+                readback::Error::Digest,
+            ))),
+            ("xfer: pull verification failed\n".to_owned(), 5),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::PublishedUncertain(error()))),
+            (
+                "xfer: pull published with uncertain durability\n".to_owned(),
+                4,
+            ),
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Conflict),
+            ))),
+            unconfirmed,
+        ),
+    ] {
+        let mut output = Vec::new();
+        let code = write_recovered_pull(&mut output, recovered);
+        assert_eq!(
+            (String::from_utf8(output).unwrap(), code),
+            (expected.0, ExitCode::from(expected.1))
+        );
+    }
 }
