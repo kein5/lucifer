@@ -1379,6 +1379,20 @@ mod tests {
 
     #[test]
     fn pull_retries_failed_flushes_after_exit_at_rename() -> io::Result<()> {
+        recover_pull(PullInterruption::KillAfterRename)
+    }
+
+    #[test]
+    fn pull_recovers_when_commit_cannot_flush_the_renamed_file() -> io::Result<()> {
+        recover_pull(PullInterruption::PublicationSync)
+    }
+
+    enum PullInterruption {
+        KillAfterRename,
+        PublicationSync,
+    }
+
+    fn recover_pull(interruption: PullInterruption) -> io::Result<()> {
         use crate::{
             layout::Layout,
             manifest::{self, Manifest},
@@ -1406,8 +1420,19 @@ mod tests {
         const CHILD: &str = "LUCIFER_TEST_PULL_RENAME";
         const READY: &str = "lucifer-pull-renamed";
         let account = Account::current()?;
-        let (scratch, anchor) = receiver_fixture("pull-rename", CHILD, &account)?;
-        if scratch.is_some() {
+        let label = match interruption {
+            PullInterruption::KillAfterRename => "pull-rename",
+            PullInterruption::PublicationSync => "pull-publication-sync",
+        };
+        let (scratch, anchor) = receiver_fixture(label, CHILD, &account)?;
+        if scratch.is_some() && matches!(interruption, PullInterruption::PublicationSync) {
+            let status = Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("windows_volume::native::child::tests::pull_recovers_when_commit_cannot_flush_the_renamed_file")
+                .env(CHILD, std::process::id().to_string())
+                .status()?;
+            assert_eq!(status.code(), Some(76));
+        } else if scratch.is_some() {
             let mut child = Reap(Command::new(std::env::current_exe()?)
                 .arg("--exact")
                 .arg("windows_volume::native::child::tests::pull_retries_failed_flushes_after_exit_at_rename")
@@ -1472,6 +1497,23 @@ mod tests {
                 attempt,
                 manifest_id: manifest.id(),
             };
+            if matches!(interruption, PullInterruption::PublicationSync) {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static INJECTED: AtomicBool = AtomicBool::new(false);
+                super::super::staging::SYNC_PUBLICATION
+                    .set(|file| {
+                        assert_eq!(file.metadata()?.len(), 1);
+                        INJECTED.store(true, Ordering::Relaxed);
+                        Err(io::ErrorKind::StorageFull.into())
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    receiver.commit(&manifest, Some(confirmed), None),
+                    Err(Error::PublishedUncertain(e)) if e.kind() == io::ErrorKind::StorageFull
+                ));
+                assert!(INJECTED.load(Ordering::Relaxed));
+                std::process::exit(76);
+            }
             super::super::staging::AFTER_RENAME
                 .set(|| {
                     let mut stdout = io::stdout().lock();
@@ -1497,6 +1539,15 @@ mod tests {
         let mut receipt = intent.clone();
         receipt.extend(b"LCR1");
         receipt.extend(blake3::hash(&receipt).as_bytes());
+        let path = scratch.as_ref().unwrap().0.join("destination");
+        if matches!(interruption, PullInterruption::PublicationSync) {
+            assert_eq!(fs::read(path.join("result"))?, b"a");
+            assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
+            assert_eq!(held.read_journal(request.job)?, receipt);
+            assert_eq!(held.finish_pull(&request).unwrap(), Action::Completed);
+            assert_eq!(held.read_journal(request.job)?, receipt);
+            return Ok(());
+        }
         let fail_at = |length| {
             let injected = std::cell::Cell::new(false);
             let result = held.finish_pull_with_sync(&request, |file| {
@@ -1513,7 +1564,6 @@ mod tests {
         };
         fail_at(1);
         assert_eq!(held.read_journal(request.job)?, intent);
-        let path = scratch.as_ref().unwrap().0.join("destination");
         OpenOptions::new()
             .append(true)
             .open(path.join(".lucifer").join(name))?

@@ -361,6 +361,10 @@ pub(super) static AFTER_RENAME: std::sync::OnceLock<fn() -> !> = std::sync::Once
 pub(super) static SYNC_NEW_INTENT: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
     std::sync::OnceLock::new();
 
+#[cfg(test)]
+pub(super) static SYNC_PUBLICATION: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
+    std::sync::OnceLock::new();
+
 impl PublicationStore for ResumedStore<'_> {
     fn finish_writes(&mut self) -> io::Result<&mut File> {
         self.check_locked()?;
@@ -427,7 +431,10 @@ impl PublicationStore for ResumedStore<'_> {
 
     fn sync_publication(&mut self) -> io::Result<()> {
         self.check_published()?;
-        self.stage.file().sync_all()
+        let sync = File::sync_all;
+        #[cfg(test)]
+        let sync = SYNC_PUBLICATION.get().copied().unwrap_or(sync);
+        sync(self.stage.file())
     }
 
     fn sync_receipt(&mut self) -> io::Result<()> {
