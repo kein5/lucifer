@@ -1486,18 +1486,23 @@ fn write_pull(
     };
 
     if remote.len() > MAX_NAME {
-        return usage();
+        let _ = writeln!(output, "xfer: pull source name is too long");
+        return ExitCode::from(2);
     }
     let Ok(account) = Account::current() else {
         let _ = writeln!(output, "xfer: unknown: cannot identify current account");
         return ExitCode::from(9);
     };
+    let mut missing_setup = || {
+        let _ = writeln!(
+            output,
+            "xfer: no setup for {alias}; run xfer setup --import {alias} first"
+        );
+        ExitCode::from(8)
+    };
     let chain = match IndexChain::open(&account) {
         Ok(chain) => chain,
-        Err(ProfileError::MissingIndexDirectory) => {
-            let _ = writeln!(output, "xfer: no setup for {alias}");
-            return ExitCode::from(8);
-        }
+        Err(ProfileError::MissingIndexDirectory) => return missing_setup(),
         Err(_) => {
             let _ = writeln!(output, "xfer: unknown: cannot open the pending copy index");
             return ExitCode::from(9);
@@ -1513,13 +1518,7 @@ fn write_pull(
             let _ = writeln!(output, "xfer: unknown: pull completion unconfirmed");
             return ExitCode::from(4);
         }
-        (Ok(None), Retry::Transfer) => {
-            let _ = writeln!(
-                output,
-                "xfer: no setup for {alias}; run xfer setup --import {alias} first"
-            );
-            return ExitCode::from(8);
-        }
+        (Ok(None), Retry::Transfer) => return missing_setup(),
         (Err(_), Retry::Transfer) => {
             let _ = writeln!(
                 output,
@@ -1737,7 +1736,7 @@ fn pull_rejects_an_oversized_remote_name_as_usage_error() {
         write_pull(&mut output, &destination, "host", &name, None),
         ExitCode::from(2)
     );
-    assert!(output.is_empty());
+    assert_eq!(output, b"xfer: pull source name is too long\n");
 }
 
 #[cfg(all(windows, test))]
