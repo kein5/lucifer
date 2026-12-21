@@ -182,6 +182,66 @@ pub(super) fn open<'a, 'b>(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn pull_timeout_changes_after_verified_progress() -> io::Result<()> {
+        use crate::{control::initiate_pull, windows_account::Account, windows_pipe::child_stdout};
+        use std::time::Duration;
+
+        struct StalledPeer<'a> {
+            pipe: Endpoint<'a, ParentReader>,
+            remaining: usize,
+        }
+
+        impl Read for StalledPeer<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.remaining > 0 {
+                    let n = self.pipe.read(buf)?;
+                    self.remaining -= n;
+                    return Ok(n);
+                }
+                let Endpoint(_, clock) = &self.pipe;
+                let (stage, deadline) = clock.get();
+
+                clock.0.set((
+                    stage,
+                    deadline.min(Instant::now() + Duration::from_millis(50)),
+                ));
+                self.pipe.read(buf)
+            }
+        }
+
+        let attempt = Attempt { job: 1, nonce: 2 };
+        for (progress, message) in [
+            (false, "response or progress timeout after 30s"),
+            (true, "transfer progress timeout after 120s"),
+        ] {
+            let (mut reader, mut peer) = child_stdout(&Account::current()?)?;
+            let mut wire = b"\0\0\0\x06XFER\x01\x13".to_vec();
+            wire.extend(b"\0\0\0\x0a\0\0\0\x06XFER\x01\x03");
+            if progress {
+                wire.extend([0; 4]);
+                wire.extend(attempt.job.to_be_bytes());
+                wire.extend(attempt.nonce.to_be_bytes());
+                wire.extend(1u64.to_be_bytes());
+                wire.extend(3u64.to_be_bytes());
+            }
+            peer.write_all(&wire)?;
+
+            let clock = Clock::new(Stage::Greeting, Stage::Greeting.deadline());
+            let pipe = StalledPeer {
+                pipe: Endpoint(&mut reader, clock.clone()),
+                remaining: wire.len(),
+            };
+            let (mut input, mut output) =
+                clock.open(pipe, Vec::new(), Some((Transfer::Pull, attempt)))?;
+            let error = initiate_pull(&mut input, &mut output, attempt, "data").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), message);
+        }
+        Ok(())
+    }
+
     #[test]
     fn verified_progress_extends_both_pipes_before_status() -> io::Result<()> {
         let attempt = Attempt { job: 1, nonce: 2 };
