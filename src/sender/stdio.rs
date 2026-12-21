@@ -28,6 +28,8 @@ pub struct StartedPush<'a> {
     pub(crate) attempt: Attempt,
     pub(crate) plan: header::Header<'a>,
     pub(crate) remote: &'a str,
+    #[cfg(windows)]
+    pub(crate) source: &'a crate::job_format::WindowsPushSource,
 }
 
 impl StartedPush<'_> {
@@ -48,11 +50,12 @@ impl StartedPush<'_> {
 
     /// Request recovery with STRT 4 after STAG 3. Only STAG 4 confirms that the
     /// receiver holds the lock and has revalidated the stage. Complete with CONF and DONE 5.
-    pub fn resume_over_stdio<'a>(
+    /// On Windows, resume reopens the path checked against the saved request.
+    pub fn resume_over_stdio<#[cfg(target_os = "linux")] 'a>(
         self,
         input: &mut impl Read,
         output: &mut impl Write,
-        open_source: impl FnOnce() -> Result<RootedSource<'a>, Error>,
+        #[cfg(target_os = "linux")] open_source: impl FnOnce() -> Result<RootedSource<'a>, Error>,
     ) -> Result<(), StdioError> {
         if self
             .query(input, output)
@@ -61,6 +64,8 @@ impl StartedPush<'_> {
         {
             return Ok(());
         }
+        #[cfg(windows)]
+        let open_source = || self.source.plan(None);
         RootedSource::resume_staged_push(
             self.attempt,
             &self.plan.manifest,
