@@ -21,7 +21,7 @@ a transfer record.
 On Windows, `xfer agent --stdio` accepts import and inspect over pipes.
 It replies to valid base copy requests with status 8. It returns the base
 hello and exits with code 8 for incompatible versions or features.
-The copy CLI and push binding acceptance remain Linux-only.
+Only Linux can initiate a push or accept a push binding.
 Linux and Windows share progress negotiation and record decoding.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
@@ -34,8 +34,15 @@ the locked job even if the transfer fails after the start record. Only an
 unexpected transport EOF before CONF lets the sender report receiver exit
 6 as a destination conflict or 7 as insufficient space. A missing DONE
 leaves publication unconfirmed.
-The Windows CLI still returns 8 for a valid copy. The Windows tests use
-local child processes. They do not establish interoperability over SSH.
+The Windows CLI can pull from a Linux agent over system OpenSSH.
+Use `xfer pull [--hash blake3:HEX] HOST:FILE LOCAL`. Repeat the same command
+to resume or confirm publication. A Windows push without flags still exits
+with code 8. The Windows tests use local child processes. They do not
+establish interoperability over SSH.
+
+Run the Windows CLI argument tests in a clean profile without `.xfer`.
+They check for a missing index before running valid pull commands so
+they do not use an existing setup.
 
 | Current dependency | Boundary to introduce |
 | --- | --- |

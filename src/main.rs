@@ -11,7 +11,7 @@ use lucifer_xfer::{
         publication::linux::{FinishError, receiver::ReceiveNewError as PullReceiveError},
     },
 };
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 use lucifer_xfer::{
     job_format::{Retry, WindowsPullDestination},
     manifest::Digest,
@@ -33,7 +33,7 @@ use {
 fn main() -> ExitCode {
     run(
         env::args_os().skip(1),
-        #[cfg(all(windows, test))]
+        #[cfg(windows)]
         |destination, alias, name, expected| {
             write_pull(
                 &mut std::io::stderr(),
@@ -50,16 +50,11 @@ fn main() -> ExitCode {
 
 fn run(
     mut args: impl Iterator<Item = std::ffi::OsString>,
-    #[cfg(all(windows, test))] pull: impl FnOnce(
-        &WindowsPullDestination,
-        &str,
-        &str,
-        Option<Digest>,
-    ) -> ExitCode,
+    #[cfg(windows)] pull: impl FnOnce(&WindowsPullDestination, &str, &str, Option<Digest>) -> ExitCode,
 ) -> ExitCode {
     let command = args.next();
     let first = args.next();
-    #[cfg(any(target_os = "linux", all(windows, test)))]
+    #[cfg(any(target_os = "linux", windows))]
     let (first, mode) = {
         let copy = matches!(
             command.as_deref().and_then(OsStr::to_str),
@@ -78,13 +73,6 @@ fn run(
         } else {
             (first, Mode::Copy(None))
         }
-    };
-    #[cfg(all(windows, not(test)))]
-    let (first, dry_run) = match command.as_deref().and_then(OsStr::to_str) {
-        Some("push" | "pull") if first.as_deref() == Some(OsStr::new("--dry-run")) => {
-            (args.next(), true)
-        }
-        _ => (first, false),
     };
     match (command, first, args.next(), args.next()) {
         #[cfg(windows)]
@@ -129,13 +117,11 @@ fn run(
                 } else {
                     (Direction::Pull, &destination)
                 };
-                #[cfg(all(windows, test))]
-                let dry_run = matches!(mode, Mode::Inspect);
                 #[cfg(windows)]
-                if dry_run {
+                if matches!(mode, Mode::Inspect) {
                     return inspect(direction, path.as_ref(), alias, name);
                 }
-                #[cfg(all(windows, test))]
+                #[cfg(windows)]
                 if let (Direction::Pull, Mode::Copy(expected)) = (direction, mode) {
                     let cwd = if std::path::Path::new(path).is_absolute() {
                         std::path::PathBuf::new()
@@ -246,7 +232,7 @@ fn run(
     usage()
 }
 
-#[cfg(any(target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Copy)]
 enum Mode {
     Copy(Option<Digest>),
@@ -404,7 +390,7 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     }
 }
 
-#[cfg(any(target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "linux", windows))]
 fn parse_hash(value: &OsStr) -> Option<Digest> {
     let hex = value.to_str()?.strip_prefix("blake3:")?;
     if hex.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -419,7 +405,7 @@ fn usage() -> ExitCode {
         #[cfg(not(any(target_os = "linux", windows)))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(windows)]
-        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull --dry-run HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
+        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(target_os = "linux")]
         "usage: xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
@@ -569,7 +555,7 @@ fn receive_failure(
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u8, &'static str) {
     use lucifer_xfer::{
         manifest::{self, wire::ReadError},
@@ -597,7 +583,7 @@ fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
     use lucifer_xfer::{
         manifest::wire::ReadError,
@@ -624,7 +610,7 @@ fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn pull_handshake_diagnostic(error: &std::io::Error) -> (u8, &'static str) {
     use lucifer_xfer::control;
 
@@ -635,7 +621,7 @@ fn pull_handshake_diagnostic(error: &std::io::Error) -> (u8, &'static str) {
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn pull_receive_diagnostic(
     error: &lucifer_xfer::recovery::checkpoint::batch::ReceiveError,
 ) -> (u8, &'static str) {
@@ -648,7 +634,7 @@ fn pull_receive_diagnostic(
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn pull_commit_diagnostic(
     error: &lucifer_xfer::recovery::checkpoint::publication::StdioError,
 ) -> (u8, &'static str) {
@@ -672,7 +658,7 @@ fn pull_commit_diagnostic(
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn pull_local_diagnostic(kind: std::io::ErrorKind, other: &'static str) -> (u8, &'static str) {
     use std::io::ErrorKind;
 
@@ -1475,7 +1461,7 @@ fn pull_result(
     }
 }
 
-#[cfg(any(target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "linux", windows))]
 fn pull_completion(
     result: Result<std::io::Result<()>, PullReceiveError>,
 ) -> Result<Option<&'static str>, PullReceiveError> {
@@ -1519,7 +1505,7 @@ fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
     )
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_pull(
     output: &mut impl Write,
     destination: &WindowsPullDestination,
@@ -1601,7 +1587,7 @@ fn write_pull(
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_pull_open_error(output: &mut impl Write, error: OpenPullError) -> ExitCode {
     let (code, message) = match error {
         OpenPullError::Index(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1617,7 +1603,7 @@ fn write_pull_open_error(output: &mut impl Write, error: OpenPullError) -> ExitC
     ExitCode::from(code)
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_new_pull<'j, 'r>(
     output: &mut impl Write,
     pull: Result<NewPull<'j, 'r>, NewPullError>,
@@ -1644,7 +1630,7 @@ fn write_new_pull<'j, 'r>(
     })
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_new_pull_completion(
     output: &mut impl Write,
     job: u128,
@@ -1661,7 +1647,7 @@ fn write_new_pull_completion(
     Ok(write_completion(output, job, &digest, failure))
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_recovered_pull<'j, 'r>(
     output: &mut impl Write,
     recovered: Result<
@@ -1706,7 +1692,7 @@ fn write_recovered_pull<'j, 'r>(
     ExitCode::from(code)
 }
 
-#[cfg(any(target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "linux", windows))]
 fn write_completion(
     output: &mut impl Write,
     job: u128,

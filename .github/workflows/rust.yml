@@ -47,6 +47,12 @@ jobs:
         env:
           XFER_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test --locked --bin xfer -- --ignored --exact pull_retry_reports_the_published_job --nocapture
+      - name: Query the completed pull with the Windows CLI
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          XFER_TEST_RUNNER: ${{ runner.environment }}
+        run: cargo test --locked --test windows_dry_run -- --ignored --exact binary_pull_checks_the_saved_hash_before_reporting_completion --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest
