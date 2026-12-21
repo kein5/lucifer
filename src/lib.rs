@@ -55,3 +55,11 @@ fn reserved_device(part: &str) -> bool {
         _ => false,
     }
 }
+
+pub fn valid_alias(alias: &str) -> bool {
+    alias.bytes().any(|b| b.is_ascii_alphanumeric())
+        && !alias.starts_with('-')
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
