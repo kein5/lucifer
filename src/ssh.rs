@@ -123,6 +123,10 @@ fn system_ssh_ignores_environment() -> std::io::Result<()> {
 mod import;
 #[cfg(windows)]
 pub use import::fetch;
+#[cfg(windows)]
+mod transfer;
+#[cfg(windows)]
+pub use transfer::transfer;
 
 #[test]
 fn agent_command_disables_interactive_login_and_forwarding() {
