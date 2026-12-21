@@ -1058,7 +1058,12 @@ mod native {
                 }
                 return Ok(config);
             }
-            let access = request.ok_or(io::ErrorKind::NotFound)?;
+            let access = request.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no configuration, run xfer setup --access with the desired mode",
+                )
+            })?;
             confirm()?;
             let ids = generate_push_principals()?;
             let dir = child::create_setup(profile, account)?;

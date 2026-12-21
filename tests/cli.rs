@@ -704,3 +704,41 @@ fn dry_run_rejects_combined_flags_and_oversized_requests_before_setup() {
     check(&["push", "--dry-run", "file", &push], 2);
     check(&["pull", "--dry-run", &pull, "file"], 2);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_owner_setup_without_confirmation_cannot_grant_new_access() {
+    check(&["setup", "--check", "extra"], 2);
+    check(&["setup", "--access", "all"], 2);
+
+    let inspect = || xfer().args(["setup", "--check"]).output().unwrap();
+    let before = inspect();
+    assert!(before.stdout.is_empty());
+    let report = String::from_utf8(before.stderr).unwrap();
+    match before.status.code() {
+        Some(0) => assert!(report.contains("Setup verified.")),
+        Some(9) => assert!(report.contains("xfer: setup:")),
+        code => panic!("unexpected setup result {code:?}: {report}"),
+    }
+    assert!(!report.contains("Type yes"));
+
+    for mode in ["read", "create", "read-create"] {
+        let output = xfer().args(["setup", "--access", mode]).output().unwrap();
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        let existing = format!("Access: {mode}");
+        if before.status.success() && report.lines().any(|line| line == existing) {
+            assert!(output.status.success(), "{message}");
+        } else {
+            assert_eq!(output.status.code(), Some(9), "{message}");
+            assert!(message.contains("xfer: setup:"));
+            if report.contains("no configuration, run xfer setup --access") {
+                assert!(message.contains(&format!("Grant {mode} under root")));
+                assert!(message.contains("cancelled"));
+            }
+        }
+    }
+    let after = inspect();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.stderr, report.as_bytes());
+}

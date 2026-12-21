@@ -51,7 +51,7 @@ fn main() -> ExitCode {
                 Err(error) => agent_failure(error),
             };
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         (Some(command), Some(flag), value, None) if command == "setup" => {
             return setup(
                 flag.to_str(),
@@ -175,23 +175,79 @@ enum Mode {
     Inspect,
 }
 
-#[cfg(target_os = "linux")]
-fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
-    use lucifer_xfer::agent::{Access, setup};
-    fn confirm() -> std::io::Result<()> {
-        use std::io::{BufRead, Read};
-        eprintln!("Type yes to confirm, or press Enter to cancel.");
-        let mut bytes = Vec::new();
-        std::io::stdin()
-            .lock()
-            .take(4)
-            .read_until(b'\n', &mut bytes)?;
-        if bytes == b"yes\n" {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("cancelled"))
-        }
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn setup_confirmation_requires_an_exact_yes_line() {
+    assert!(read_confirmation(&b"yes\n"[..]).is_ok());
+    assert_eq!(read_confirmation(&b"yes\r\n"[..]).is_ok(), cfg!(windows));
+    for input in ["", "yes", "yes\r", "yes\rX", "yesX\n", "\n"] {
+        assert!(read_confirmation(input.as_bytes()).is_err(), "{input:?}");
     }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn read_confirmation(input: impl std::io::BufRead) -> std::io::Result<()> {
+    use std::io::BufRead;
+    let mut bytes = Vec::new();
+    let limit = if cfg!(windows) { 5 } else { 4 };
+    std::io::Read::take(input, limit).read_until(b'\n', &mut bytes)?;
+    if bytes == b"yes\n" || (cfg!(windows) && bytes == b"yes\r\n") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("cancelled"))
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
+    use lucifer_xfer::account_format::Access;
+    #[cfg(target_os = "linux")]
+    use lucifer_xfer::agent::setup::{self, owner};
+
+    fn confirm() -> std::io::Result<()> {
+        eprintln!("Type yes to confirm, or press Enter to cancel.");
+        read_confirmation(std::io::stdin().lock())
+    }
+
+    #[cfg(windows)]
+    fn owner(
+        request: Option<Access>,
+        confirm: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use lucifer_xfer::{
+            windows_account::Account,
+            windows_volume::{ProfileChain, ProfileError},
+        };
+        use std::io::Error;
+
+        let account = Account::current()
+            .map_err(|e| Error::other(format!("cannot identify current account: {e}")))?;
+        eprintln!(
+            "Account directory {:?}",
+            account.profile().join(".xfer-agent")
+        );
+        let config = ProfileChain::configure(&account, request, || {
+            if let Some(access) = request {
+                eprintln!(
+                    "No configuration. Grant {} under root to everyone using this SSH account (read = download, create = upload new files).",
+                    access.label()
+                );
+            }
+            confirm()
+        })
+        .map_err(|error| match error {
+            ProfileError::Setup(e) => Error::new(e.kind(), format!(".xfer-agent: {e}")),
+            ProfileError::Path(e) => Error::other(format!("invalid profile path: {e}")),
+            ProfileError::Open(location, e) => Error::other(format!("cannot open {location:?}: {e}")),
+            ProfileError::Acl(location, e) => Error::other(format!("cannot verify ACL at {location:?}: {e}")),
+            ProfileError::MissingAgentDirectory => Error::other(".xfer-agent missing"),
+            ProfileError::MissingIndexDirectory => Error::other(".xfer missing"),
+        })?;
+        eprintln!("Access: {}", config.access.label());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     fn import(alias: &str) -> std::io::Result<()> {
         let home = env::var_os("HOME").ok_or(std::io::ErrorKind::NotFound)?;
         let (child, mut input, mut output) = session::open(alias, None)?;
@@ -207,8 +263,8 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
         setup::import(home.as_ref(), alias, config, confirm)
     }
     let result = match (flag, value) {
-        (Some("--check"), None) if !has_value => setup::owner(None, confirm),
-        (Some("--access"), Some(mode)) => setup::owner(
+        (Some("--check"), None) if !has_value => owner(None, confirm),
+        (Some("--access"), Some(mode)) => owner(
             Some(match mode {
                 "read" => Access::Read,
                 "create" => Access::Create,
@@ -217,6 +273,7 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
             }),
             confirm,
         ),
+        #[cfg(target_os = "linux")]
         (Some("--import"), Some(alias)) if valid_alias(alias) => import(alias),
         _ => return usage(),
     };
@@ -241,7 +298,9 @@ fn parse_hash(value: &OsStr) -> Option<Digest> {
 fn usage() -> ExitCode {
     diagnostic(
         2,
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        "usage: xfer setup (--access read|create|read-create | --check)",
+        #[cfg(not(any(target_os = "linux", windows)))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(target_os = "linux")]
         "usage: xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
