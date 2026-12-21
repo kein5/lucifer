@@ -40,6 +40,12 @@ to resume or confirm publication. A Windows push without flags still exits
 with code 8. The Windows tests use local child processes. They do not
 establish interoperability over SSH.
 
+Only the Windows test binary routes `xfer push [--hash blake3:HEX] LOCAL HOST:FILE`.
+A push for an alias without an imported pair creates no job. A fresh push
+prints its job before SSH starts. A retry of a started push sends a result
+query for the same job and opens the source only after the receiver reports
+a staged file. Without the pair, a started push stays unknown with code 4.
+
 Run the Windows CLI argument tests in a clean profile without `.xfer`.
 They check for a missing index before running valid pull commands so
 they do not use an existing setup.

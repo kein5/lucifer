@@ -11,6 +11,13 @@ use lucifer_xfer::{
         publication::linux::{FinishError, receiver::ReceiveNewError as PullReceiveError},
     },
 };
+#[cfg(all(windows, test))]
+use lucifer_xfer::{
+    job_format::WindowsPushSource,
+    sender::StartedPush,
+    ssh::PushStatus,
+    windows_volume::{OpenPushError, PendingJob, PlanPushError, PreparedPush, TransferPushError},
+};
 #[cfg(windows)]
 use lucifer_xfer::{
     job_format::{Retry, WindowsPullDestination},
@@ -45,12 +52,30 @@ fn main() -> ExitCode {
                 |resume| resume.transfer_over_ssh(),
             )
         },
+        #[cfg(all(windows, test))]
+        |source, alias, name, expected| {
+            write_push(
+                &mut std::io::stderr(),
+                source,
+                alias,
+                name,
+                expected,
+                |push| push.transfer_over_ssh(),
+                |push| push.resume_over_ssh(),
+            )
+        },
     )
 }
 
 fn run(
     mut args: impl Iterator<Item = std::ffi::OsString>,
     #[cfg(windows)] pull: impl FnOnce(&WindowsPullDestination, &str, &str, Option<Digest>) -> ExitCode,
+    #[cfg(all(windows, test))] push: impl FnOnce(
+        &WindowsPushSource,
+        &str,
+        &str,
+        Option<Digest>,
+    ) -> ExitCode,
 ) -> ExitCode {
     let command = args.next();
     let first = args.next();
@@ -61,7 +86,8 @@ fn run(
             Some("push" | "pull")
         );
         if copy
-            && (cfg!(target_os = "linux") || command.as_deref() == Some(OsStr::new("pull")))
+            && (cfg!(any(target_os = "linux", test))
+                || command.as_deref() == Some(OsStr::new("pull")))
             && first.as_deref() == Some(OsStr::new("--hash"))
         {
             let Some(digest) = args.next().as_deref().and_then(parse_hash) else {
@@ -131,6 +157,16 @@ fn run(
                         return diagnostic(9, "cannot open pull destination");
                     };
                     return pull(&destination, alias, name, expected);
+                }
+                #[cfg(all(windows, test))]
+                if let (Direction::Push, Mode::Copy(expected)) = (direction, mode) {
+                    let Ok(cwd) = working_directory(path) else {
+                        return diagnostic(9, "cannot read the current directory");
+                    };
+                    let Ok(source) = WindowsPushSource::resolve(path, cwd.as_os_str()) else {
+                        return diagnostic(9, "cannot read push source");
+                    };
+                    return push(&source, alias, name, expected);
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -1693,37 +1729,182 @@ fn write_new_pull_completion(
 }
 
 #[cfg(all(windows, test))]
+fn write_push(
+    output: &mut impl Write,
+    source: &WindowsPushSource,
+    alias: &str,
+    remote: &str,
+    expected: Option<Digest>,
+    start: impl for<'j, 'r> FnOnce(
+        PreparedPush<'j, 'r>,
+    ) -> Result<(PendingJob<'j>, PushStatus), TransferPushError>,
+    resume: impl for<'a> FnOnce(StartedPush<'a>) -> std::io::Result<PushStatus>,
+) -> ExitCode {
+    use lucifer_xfer::{
+        control::{MAX_HASH_NAME, MAX_NAME},
+        push_binding::Principals,
+    };
+
+    let limit = if expected.is_some() {
+        MAX_HASH_NAME
+    } else {
+        MAX_NAME
+    };
+    if remote.len() > limit {
+        let _ = writeln!(output, "xfer: push destination name is too long");
+        return ExitCode::from(2);
+    }
+    let (account, chain) = match open_index(output, alias) {
+        Ok(opened) => opened,
+        Err(code) => return code,
+    };
+    let pair = match chain.push_principals(&account, alias) {
+        Ok(Some(pair)) => pair,
+        unavailable => {
+            return match chain.existing_push_retry(&account, source, alias, remote, expected) {
+                Err(error) => write_push_open_error(output, error),
+                Ok(existing) => {
+                    write_unavailable_setup(output, alias, "push", unavailable.is_ok(), existing)
+                }
+            };
+        }
+    };
+    let principals = Principals {
+        initiator: &pair.initiator,
+        agent: &pair.agent,
+    };
+    let (job, retry) = match chain.open_push(&account, source, alias, remote, expected, principals)
+    {
+        Ok(opened) => opened,
+        Err(error) => return write_push_open_error(output, error),
+    };
+    match retry {
+        Retry::Transfer => write_new_push(
+            output,
+            job.prepare_push(source, alias, principals, remote, expected),
+            start,
+        ),
+        Retry::Query => match job.started_push(source, alias, principals, remote, expected) {
+            Ok(push) => write_recovered_push(output, push, resume),
+            Err(_) => {
+                let _ = writeln!(output, "xfer: unknown: push result query failed");
+                ExitCode::from(4)
+            }
+        },
+    }
+}
+
+#[cfg(all(windows, test))]
+fn write_push_open_error(output: &mut impl Write, error: OpenPushError) -> ExitCode {
+    let shared = match error {
+        OpenPushError::Index(error) => OpenPullError::Index(error),
+        OpenPushError::HashConflict { started } => OpenPullError::HashConflict { started },
+        OpenPushError::SavedPushMismatch => {
+            let _ = writeln!(output, "xfer: unknown: push result query failed");
+            return ExitCode::from(4);
+        }
+    };
+    write_pull_open_error(output, shared)
+}
+
+#[cfg(all(windows, test))]
+fn write_new_push<'j, 'r>(
+    output: &mut impl Write,
+    prepared: Result<PreparedPush<'j, 'r>, PlanPushError>,
+    transfer: impl FnOnce(
+        PreparedPush<'j, 'r>,
+    ) -> Result<(PendingJob<'j>, PushStatus), TransferPushError>,
+) -> ExitCode {
+    let (code, message) = match prepared {
+        Ok(prepared) => {
+            let job = prepared.attempt().job;
+            let _ = writeln!(output, "xfer: job {job:032x}");
+            match transfer(prepared) {
+                Ok((pending, status)) => {
+                    let digest = pending
+                        .state()
+                        .plan()
+                        .ok()
+                        .flatten()
+                        .map(|plan| *plan.manifest.file_digest());
+                    return write_push_status(output, job, digest, status);
+                }
+                Err(TransferPushError::Handshake(error)) => {
+                    handshake_diagnostic(&error, "push preparation failed")
+                }
+                Err(TransferPushError::Index(error)) => push_index_diagnostic(error.kind()),
+            }
+        }
+        Err(PlanPushError::Source(error)) => {
+            let (code, message) = source_diagnostic(error, "push");
+            let _ = writeln!(output, "xfer: {message}");
+            return ExitCode::from(code);
+        }
+        Err(PlanPushError::Index(error)) => push_index_diagnostic(error.kind()),
+    };
+    let _ = writeln!(output, "xfer: {message}");
+    ExitCode::from(code)
+}
+
+#[cfg(all(windows, test))]
+fn push_index_diagnostic(kind: std::io::ErrorKind) -> (u8, &'static str) {
+    use std::io::ErrorKind;
+
+    match kind {
+        ErrorKind::AlreadyExists => (6, "push conflicts with saved plan"),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
+        _ => (9, "cannot save push to pending copy index"),
+    }
+}
+
+#[cfg(all(windows, test))]
 fn write_recovered_push<'a>(
     output: &mut impl Write,
-    push: lucifer_xfer::sender::StartedPush<'a>,
-    resume: impl FnOnce(
-        lucifer_xfer::sender::StartedPush<'a>,
-    ) -> std::io::Result<lucifer_xfer::ssh::PushStatus>,
+    push: StartedPush<'a>,
+    resume: impl FnOnce(StartedPush<'a>) -> std::io::Result<PushStatus>,
 ) -> ExitCode {
-    use lucifer_xfer::{control, sender::StdioError, ssh::PushStatus};
+    use lucifer_xfer::sender::StdioError;
 
     let job = push.attempt().job;
     let digest = *push.file_digest();
-    let (code, message) = match resume(push) {
-        Ok(PushStatus::Complete(shutdown)) => {
+    let status =
+        resume(push).unwrap_or_else(|error| PushStatus::Failed(StdioError::OutcomeUnknown(error)));
+    write_push_status(output, job, Some(digest), status)
+}
+
+#[cfg(all(windows, test))]
+fn write_push_status(
+    output: &mut impl Write,
+    job: u128,
+    digest: Option<Digest>,
+    status: PushStatus,
+) -> ExitCode {
+    use lucifer_xfer::{control, sender::StdioError};
+
+    let (code, message) = match status {
+        PushStatus::Complete(shutdown) => {
+            let Some(digest) = digest else {
+                let _ = writeln!(output, "xfer: completed: cannot read saved plan");
+                return ExitCode::from(9);
+            };
             let failure = shutdown
                 .err()
                 .map(|_| "SSH shutdown failed after completion");
             return write_completion(output, job, &digest, failure);
         }
-        Ok(PushStatus::Conflict) => (6, "push destination conflict"),
-        Ok(PushStatus::InsufficientSpace) => (7, "insufficient space"),
-        Ok(PushStatus::RecoveryInsufficientSpace) => {
+        PushStatus::Conflict => (6, "push destination conflict"),
+        PushStatus::InsufficientSpace => (7, "insufficient space"),
+        PushStatus::RecoveryInsufficientSpace => {
             (7, "unknown: insufficient space for push recovery")
         }
-        Err(error) | Ok(PushStatus::Failed(StdioError::OutcomeUnknown(error))) => {
+        PushStatus::Failed(StdioError::OutcomeUnknown(error)) => {
             if control::is_unsupported_hello(&error) {
                 (8, "unknown: unsupported SSH agent protocol")
             } else {
                 (4, "unknown: push completion unconfirmed")
             }
         }
-        Ok(PushStatus::Failed(StdioError::Source(error))) => {
+        PushStatus::Failed(StdioError::Source(error)) => {
             let (code, message) = source_diagnostic(error, "push");
             let _ = writeln!(output, "xfer: {message}");
             return ExitCode::from(code);
@@ -1865,6 +2046,16 @@ fn pull_completion_reports_confirmed_publication_and_returns_other_errors() {
 }
 
 #[cfg(all(windows, test))]
+fn unexpected_pull(_: &WindowsPullDestination, _: &str, _: &str, _: Option<Digest>) -> ExitCode {
+    panic!("unexpected pull")
+}
+
+#[cfg(all(windows, test))]
+fn unexpected_push(_: &WindowsPushSource, _: &str, _: &str, _: Option<Digest>) -> ExitCode {
+    panic!("unexpected push")
+}
+
+#[cfg(all(windows, test))]
 #[test]
 fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
     let remote = "x".repeat(lucifer_xfer::control::MAX_NAME + 1);
@@ -1900,6 +2091,7 @@ fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
                     |_| panic!("unexpected resume"),
                 )
             },
+            unexpected_push,
         );
         assert_eq!(code, ExitCode::from(2));
         assert_eq!(output, b"xfer: pull source name is too long\n");
@@ -1972,6 +2164,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
                     transfer,
                 )
             },
+            unexpected_push,
         )
     }
 
@@ -2160,6 +2353,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
                     |_| panic!("unstarted pull must start"),
                 )
             },
+            unexpected_push,
         );
         let job = job.unwrap_or_else(|| {
             panic!(
@@ -2201,6 +2395,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
                 |_| panic!("unexpected resume"),
             )
         },
+        unexpected_push,
     );
     assert_eq!(
         code,
@@ -2247,9 +2442,11 @@ fn pull_rejects_invalid_arguments_before_opening_the_index() {
         &["pull", "--dry-run", "--hash", &hash, "host:file", "file"],
         &["pull", "host:file", r"..\file"],
     ] {
-        let code = run(args.iter().copied().map(Into::into), |_, _, _, _| {
-            panic!("unexpected pull")
-        });
+        let code = run(
+            args.iter().copied().map(Into::into),
+            unexpected_pull,
+            unexpected_push,
+        );
         assert_eq!(code, ExitCode::from(2), "{args:?}");
     }
 }
@@ -2571,5 +2768,272 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
             format!("xfer: completed: job {id:032x} blake3:{digest}\n{warning}").as_bytes()
         );
     }
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_push_reports_failures_without_claiming_completion() {
+    use std::io::ErrorKind;
+
+    fn check(write: impl FnOnce(&mut Vec<u8>) -> ExitCode, expected: &str, code: u8) {
+        let mut output = Vec::new();
+        let returned = write(&mut output);
+        assert_eq!(
+            (String::from_utf8(output).unwrap(), returned),
+            (expected.to_owned(), ExitCode::from(code))
+        );
+    }
+
+    for (kind, expected, code) in [
+        (
+            ErrorKind::AlreadyExists,
+            "xfer: push conflicts with saved plan\n",
+            6,
+        ),
+        (ErrorKind::QuotaExceeded, "xfer: insufficient space\n", 7),
+        (
+            ErrorKind::PermissionDenied,
+            "xfer: cannot save push to pending copy index\n",
+            9,
+        ),
+    ] {
+        let unplanned = Err(PlanPushError::Index(kind.into()));
+        check(
+            |output| write_new_push(output, unplanned, |_| panic!("unexpected transfer")),
+            expected,
+            code,
+        );
+    }
+    check(
+        |output| write_push_open_error(output, OpenPushError::SavedPushMismatch),
+        "xfer: unknown: push result query failed\n",
+        4,
+    );
+    for (status, digest, expected, code) in [
+        (
+            PushStatus::Conflict,
+            Some([0xab; 32]),
+            "xfer: push destination conflict\n",
+            6,
+        ),
+        (
+            PushStatus::InsufficientSpace,
+            Some([0xab; 32]),
+            "xfer: insufficient space\n",
+            7,
+        ),
+        (
+            PushStatus::Complete(Ok(())),
+            None,
+            "xfer: completed: cannot read saved plan\n",
+            9,
+        ),
+    ] {
+        check(
+            |output| write_push_status(output, 42, digest, status),
+            expected,
+            code,
+        );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
+fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
+    use lucifer_xfer::{
+        chunk,
+        recovery::checkpoint::batch::{Attempt, Request},
+        windows_account::Account,
+        windows_volume::IndexChain,
+    };
+
+    fn frame(replies: &mut Vec<u8>, attempt: Attempt, number: u64, payload: &[u8]) {
+        replies.extend((40 + payload.len() as u32).to_be_bytes());
+        replies.extend(attempt.job.to_be_bytes());
+        replies.extend(attempt.nonce.to_be_bytes());
+        replies.extend(number.to_be_bytes());
+        replies.extend(payload);
+    }
+
+    fn accepted(attempt: Attempt) -> Vec<u8> {
+        let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+        frame(&mut replies, attempt, 1, &[0]);
+        frame(
+            &mut replies,
+            attempt,
+            1,
+            &[b"PRNT".as_slice(), &[7; 16]].concat(),
+        );
+        replies
+    }
+
+    fn run_push(
+        args: &[&str],
+        output: &mut Vec<u8>,
+        start: impl for<'j, 'r> FnOnce(
+            PreparedPush<'j, 'r>,
+        )
+            -> Result<(PendingJob<'j>, PushStatus), TransferPushError>,
+        resume: impl for<'a> FnOnce(StartedPush<'a>) -> std::io::Result<PushStatus>,
+    ) -> ExitCode {
+        run(
+            args.iter().copied().map(Into::into),
+            unexpected_pull,
+            |source, alias, name, expected| {
+                write_push(output, source, alias, name, expected, start, resume)
+            },
+        )
+    }
+
+    fn refuse(args: &[&str]) -> (ExitCode, String) {
+        let mut output = Vec::new();
+        let code = run_push(
+            args,
+            &mut output,
+            |_| panic!("unexpected new push"),
+            |_| panic!("unexpected query"),
+        );
+        (code, String::from_utf8(output).unwrap())
+    }
+
+    assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
+    let account = Account::current()?;
+    let index = account.profile().join(".xfer");
+    let local = index.join("local");
+    let data = std::fs::read(&local)?;
+    assert_eq!(data, b"local");
+    let digest = blake3::hash(&data);
+    let local = local.to_str().unwrap();
+    let source = WindowsPushSource::resolve(local.as_ref(), "".as_ref())?;
+    let job_exists = |alias: &str| -> std::io::Result<bool> {
+        let chain = IndexChain::open(&account).unwrap();
+        let job = chain.lock_job(&account, &source.request(alias, "pushed"))?;
+        Ok(job.is_some())
+    };
+
+    assert_eq!(
+        refuse(&["push", local, "unregistered:pushed"]),
+        (
+            ExitCode::from(8),
+            "xfer: no setup for unregistered; run xfer setup --import unregistered first\n"
+                .to_owned()
+        )
+    );
+    assert!(!job_exists("unregistered")?);
+
+    let absent = index.join("absent");
+    assert_eq!(
+        refuse(&["push", absent.to_str().unwrap(), "lab:pushed"]),
+        (
+            ExitCode::from(9),
+            "xfer: cannot read push source\n".to_owned()
+        )
+    );
+
+    let args = ["push", local, "lab:pushed"];
+    assert!(!job_exists("lab")?);
+    let start = |old_peer: bool| {
+        let mut output = Vec::new();
+        let mut started = None;
+        let mut sent = Vec::new();
+        let code = run_push(
+            &args,
+            &mut output,
+            |prepared| {
+                let attempt = prepared.attempt();
+                started = Some(attempt.job);
+                let replies = if old_peer {
+                    b"\0\0\0\x06XFER\x01\x01".to_vec()
+                } else {
+                    let mut replies = accepted(attempt);
+                    let request = Request {
+                        attempt,
+                        number: 1,
+                        index: 0,
+                    };
+                    chunk::request(&mut replies, request).unwrap();
+                    chunk::finish(&mut replies, attempt, 1).unwrap();
+                    frame(
+                        &mut replies,
+                        attempt,
+                        4,
+                        &[b"DONE".as_slice(), digest.as_bytes()].concat(),
+                    );
+                    replies
+                };
+                let (pending, transfer) =
+                    prepared.transfer_over_stdio(&mut replies.as_slice(), &mut sent)?;
+                transfer.unwrap();
+                Ok((pending, PushStatus::Complete(Ok(()))))
+            },
+            |_| panic!("unstarted push must start"),
+        );
+        let job = started.expect("push did not start");
+        (code, String::from_utf8(output).unwrap(), job, sent)
+    };
+
+    let (code, output, job, _) = start(true);
+    assert_eq!(code, ExitCode::from(8));
+    assert_eq!(
+        output,
+        format!("xfer: job {job:032x}\nxfer: unsupported SSH agent protocol\n")
+    );
+
+    let (code, output, retried, sent) = start(false);
+    assert_eq!(retried, job);
+    assert_eq!(code, ExitCode::SUCCESS);
+    let completed = format!("xfer: completed: job {job:032x} blake3:{digest}\n");
+    assert_eq!(output, format!("xfer: job {job:032x}\n{completed}"));
+    assert_eq!(sent[14..30], job.to_be_bytes());
+    assert_eq!(&sent[54..61], b"\x01pushed");
+
+    let mut output = Vec::new();
+    let mut sent = Vec::new();
+    let code = run_push(
+        &args,
+        &mut output,
+        |_| panic!("started push must query"),
+        |push| {
+            let attempt = push.attempt();
+            let mut replies = accepted(attempt);
+            frame(
+                &mut replies,
+                attempt,
+                3,
+                &[b"DONE".as_slice(), digest.as_bytes()].concat(),
+            );
+            push.resume_over_stdio(&mut replies.as_slice(), &mut sent)
+                .unwrap();
+            Ok(PushStatus::Complete(Ok(())))
+        },
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(String::from_utf8(output).unwrap(), completed);
+    assert_eq!(sent[14..30], job.to_be_bytes());
+    assert_eq!(&sent[54..61], b"\x03pushed");
+
+    let hash = format!("blake3:{digest}");
+    assert_eq!(
+        refuse(&["push", "--hash", &hash, local, "lab:pushed"]),
+        (
+            ExitCode::from(6),
+            "xfer: unknown: --hash conflicts with saved plan\n".to_owned()
+        )
+    );
+
+    let pair = index.join(format!("principals-{}", blake3::hash(b"lab")));
+    let saved = index.join("saved-pair");
+    std::fs::rename(&pair, &saved)?;
+    let unconfigured = refuse(&args);
+    std::fs::rename(&saved, &pair)?;
+    assert_eq!(
+        unconfigured,
+        (
+            ExitCode::from(4),
+            "xfer: unknown: push completion unconfirmed\n".to_owned()
+        )
+    );
     Ok(())
 }

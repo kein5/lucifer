@@ -59,6 +59,12 @@ jobs:
         env:
           XFER_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test --locked --bin xfer -- --ignored --exact push_retry_reports_the_published_job --nocapture
+      - name: Start a push and query the same job with the Windows test binary
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          XFER_TEST_RUNNER: ${{ runner.environment }}
+        run: cargo test --locked --bin xfer -- --ignored --exact push_retry_queries_the_job_it_started --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest
