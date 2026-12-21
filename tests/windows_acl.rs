@@ -552,6 +552,57 @@ fn locked_receiver_rehashes_staging_and_keeps_only_intact_recorded_chunks() -> s
         .map(drop);
     assert!(matches!(failed, Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::StorageFull));
 
+    {
+        use std::time::{Duration, SystemTime};
+
+        let name = format!("job-{:032x}", request.job);
+        let mut torn = bytes.clone();
+        torn.extend(b"LCI1");
+        torn.extend(blake3::hash(&data).as_bytes());
+        torn.extend(&blake3::hash(&torn).as_bytes()[..31]);
+        let mut writer = create_private_file(held.metadata(), &name, &account)?;
+        writer.write_all(&torn)?;
+        let resume = || held.resume_staging(&request);
+        assert!(matches!(resume(), Err(RecoveryError::Io(e)) if e.raw_os_error() == Some(32)));
+        drop(writer);
+        let journal = path.join(".lucifer").join(name);
+        File::options()
+            .write(true)
+            .open(&journal)?
+            .set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60))?;
+        assert!(
+            matches!(resume(), Err(RecoveryError::Io(e)) if e.kind() == ErrorKind::InvalidData)
+        );
+        assert_eq!(held.read_journal(request.job)?, torn);
+        File::options()
+            .write(true)
+            .open(&journal)?
+            .set_modified(SystemTime::now())?;
+        let wrong = Binding {
+            source: b"other",
+            ..request
+        };
+        assert!(matches!(
+            held.resume_staging(&wrong),
+            Err(RecoveryError::Binding(_))
+        ));
+        assert_eq!(held.read_journal(request.job)?, torn);
+
+        let (stage, map, generation) = resume().unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(map.missing().collect::<Vec<_>>(), [1]);
+        drop(stage);
+        let saved = held.read_journal(request.job)?;
+        assert!(saved.starts_with(&bytes));
+        let (_, replay) = held.replay(&saved, &request)?;
+        assert_eq!(replay.valid_end, saved.len());
+        assert_eq!(replay.checkpoints.generation, 2);
+        assert_eq!(replay.checkpoints.recorded, [0]);
+        let (_, map, generation) = resume().unwrap();
+        assert_eq!(generation, 3);
+        assert_eq!(map.resume_bytes_read(), u64::from(CHUNK_SIZE));
+    }
+
     let mut corrected = Vec::new();
     let mut torn = bytes.clone();
     torn.extend(b"LCS");
