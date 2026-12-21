@@ -3411,11 +3411,14 @@ pub(super) mod tests {
     }
 
     fn open_test_agent(path: &Path) -> io::Result<(Account, super::super::ProfileChain)> {
-        let account = Account::current()?;
-        let chain = super::super::ProfilePath::open_path(path)
-            .unwrap()
-            .open_agent(&account)
-            .unwrap();
+        open_test_profile(path).map_err(Into::into)
+    }
+
+    fn open_test_profile(
+        path: &Path,
+    ) -> Result<(Account, super::super::ProfileChain), super::super::ProfileError> {
+        let account = Account::current().map_err(super::super::ProfileError::Setup)?;
+        let chain = super::super::ProfilePath::open_path(path)?.open_agent(&account)?;
         Ok((account, chain))
     }
 
@@ -3435,7 +3438,7 @@ pub(super) mod tests {
         )?;
         let hello = b"\0\0\0\x06XFER\x01\x09";
         let mut output = Vec::new();
-        serve_from(&hello[..], &mut output, || open_test_agent(path))?;
+        serve_from(&hello[..], &mut output, || open_test_profile(path))?;
         let mut expected = hello.to_vec();
         expected.extend([0, 0, 0, 33, 2]);
         expected.extend(config.ids.initiator);
@@ -3444,7 +3447,7 @@ pub(super) mod tests {
 
         set_acl(&path.join(".xfer-agent/access"), "(A;;FR;;;BU)");
         output.clear();
-        let error = serve_from(&hello[..], &mut output, || open_test_agent(path)).unwrap_err();
+        let error = serve_from(&hello[..], &mut output, || open_test_profile(path)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(output, hello);
 
@@ -3455,7 +3458,7 @@ pub(super) mod tests {
         body.extend(config.ids.agent);
         body.extend(b"data");
         let input = [&inspect[..], &(body.len() as u32).to_be_bytes(), &body].concat();
-        serve_from(input.as_slice(), &mut output, || open_test_agent(path))?;
+        serve_from(input.as_slice(), &mut output, || open_test_profile(path))?;
         assert_eq!(
             output,
             [&inspect[..], b"\0\0\0\x12nonce-0123456789\x02\x05"].concat()
@@ -3686,7 +3689,7 @@ pub(super) mod tests {
         let serve = || -> io::Result<_> {
             let mut recorded = Vec::new();
             let result = crate::control::serve_from(exchange.as_slice(), &mut recorded, || {
-                open_test_agent(path)
+                open_test_profile(path)
             });
             let mut records = recorded.strip_prefix(outer).unwrap();
             let mut decoder = crate::control::progress::Decoder::new(attempt);
@@ -3794,7 +3797,7 @@ pub(super) mod tests {
         set_acl(&data, "");
         let serve = |input: &[u8]| {
             let mut output = Vec::new();
-            let result = serve_from(input, &mut output, || open_test_agent(path));
+            let result = serve_from(input, &mut output, || open_test_profile(path));
             (result, output)
         };
         let exchange = |direction: u8, size: &[u8], name: &str| {
