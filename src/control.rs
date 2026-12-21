@@ -34,12 +34,18 @@ pub mod inspect;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod progress;
+#[cfg(windows)]
+mod windows;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::serve_from;
 #[cfg(target_os = "linux")]
 pub use linux::{AgentError, fetch, serve};
 #[cfg(target_os = "linux")]
 use linux::{serve_hello, serve_request};
+#[cfg(windows)]
+pub use windows::serve;
+#[cfg(all(test, windows))]
+pub(crate) use windows::serve_from;
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
@@ -168,22 +174,6 @@ fn answer_import(
     write_frame(output, &frame)
 }
 
-/// Serve setup import for a Windows account. Any hello other than exact import
-/// fails before a reply.
-#[cfg(windows)]
-pub fn serve_import(
-    mut input: impl Read,
-    mut output: impl Write,
-    profile: &crate::windows_volume::ProfileChain,
-    account: &crate::windows_account::Account,
-) -> io::Result<()> {
-    check_hello(&read_frame(&mut input)?, IMPORT)?;
-    answer_import(&mut output, || {
-        let config = profile.inspect(account)?;
-        Ok((config.access, config.ids))
-    })
-}
-
 const NO_ACCOUNT: u8 = 10;
 const INVALID_ROOT: u8 = 11;
 const NO_PARENT: u8 = 12;
@@ -273,7 +263,6 @@ impl<'a> CopyRequest<'a> {
         body
     }
 
-    #[cfg(any(target_os = "linux", test))]
     fn decode(body: &'a [u8], hello: &[u8; 6]) -> Option<Self> {
         let (job, body) = body.split_first_chunk()?;
         let (nonce, body) = body.split_first_chunk()?;
