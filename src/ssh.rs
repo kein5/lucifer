@@ -130,7 +130,7 @@ mod transfer;
 #[cfg(all(windows, test))]
 pub(crate) use transfer::{PULL_DATA, run_pull_agent};
 #[cfg(windows)]
-pub(crate) use transfer::{PushFailure, push};
+pub(crate) use transfer::{PushFailure, connect, push_exchange};
 #[cfg(windows)]
 pub use transfer::{PushStatus, inspect, transfer};
 

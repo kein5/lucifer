@@ -57,7 +57,7 @@ fn inspect_exchange(
     shutdown.map(|()| reply)
 }
 
-fn connect(account: &Account, alias: &str) -> io::Result<(Child, Instant)> {
+pub(crate) fn connect(account: &Account, alias: &str) -> io::Result<(Child, Instant)> {
     if !valid_alias(alias) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -88,18 +88,7 @@ impl From<StdioError> for PushFailure {
     }
 }
 
-pub(crate) fn push<T, E: From<io::Error>, F: Into<PushFailure>>(
-    account: &Account,
-    alias: &str,
-    expected: Option<Digest>,
-    attempt: Attempt,
-    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
-) -> Result<(T, PushStatus), E> {
-    let (child, greeting) = connect(account, alias)?;
-    push_exchange(child, greeting, expected, attempt, operation)
-}
-
-fn push_exchange<T, E: From<io::Error>, F: Into<PushFailure>>(
+pub(crate) fn push_exchange<T, E: From<io::Error>, F: Into<PushFailure>>(
     child: Child,
     greeting: Instant,
     expected: Option<Digest>,
