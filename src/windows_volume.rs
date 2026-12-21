@@ -11,7 +11,7 @@ mod listing;
 #[cfg(windows)]
 pub use native::{
     AgentConfiguration, AgentDirectoryError, ChildKind, IndexChain, InspectError, LockedJob,
-    LockedReceiverParent, OpenPushError, ParentLock, PendingJob, PlanPushError,
+    LockedReceiverParent, OpenPullError, OpenPushError, ParentLock, PendingJob, PlanPushError,
     PrepareInspectError, PreparedPush, ProfileChain, ProfileError, ProfileLocation,
     TransferPushError, VolumeRoot, inspect_local_destination, inspect_over_ssh, open_child,
     open_private_child,
@@ -775,6 +775,12 @@ mod native {
     }
 
     #[derive(Debug)]
+    pub enum OpenPullError {
+        Index(io::Error),
+        HashConflict { started: bool },
+    }
+
+    #[derive(Debug)]
     pub enum PlanPushError {
         Index(io::Error),
         Source(crate::sender::SourceError),
@@ -1231,6 +1237,32 @@ mod native {
                     .check_saved_push(job.id, &source.source_id(), remote, expected, &plan)
                     .map_err(|_| OpenPushError::SavedPushMismatch)?;
             }
+            Ok((job, retry))
+        }
+
+        /// Lock a pull for a validated alias and remote path without opening the destination.
+        /// On Query, check the saved binding against the authenticated request and
+        /// reconcile the local destination before contacting the sender.
+        pub fn open_pull<'a>(
+            &'a self,
+            account: &'a Account,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<(PendingJob<'a>, job_format::Retry), OpenPullError> {
+            let job = self
+                .open_pending_job(account, &destination.request(alias, remote))
+                .map_err(OpenPullError::Index)?;
+            let retry = job.state.retry(expected).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    OpenPullError::HashConflict {
+                        started: matches!(job.state, JobState::Started(_)),
+                    }
+                } else {
+                    OpenPullError::Index(error)
+                }
+            })?;
             Ok((job, retry))
         }
 

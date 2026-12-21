@@ -3063,6 +3063,83 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn open_pull_locks_equivalent_destinations_and_routes_started_jobs_to_query() {
+        use super::super::{OpenPullError, ProfilePath};
+        use crate::{
+            job_format::{JobState, Retry, WindowsPullDestination},
+            layout::Layout,
+            manifest::{self, Digest, Manifest},
+            recovery::reconcile::{Binding, Direction},
+        };
+
+        let scratch = Scratch::new("job-pull");
+        let canonical = scratch.0.canonicalize().unwrap();
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current().unwrap();
+        drop(super::create_metadata_directory(scratch.open().as_handle(), &account).unwrap());
+        fs::rename(path.join(".lucifer"), path.join(".xfer")).unwrap();
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let relative =
+            WindowsPullDestination::resolve(r".\file".as_ref(), path.as_os_str()).unwrap();
+        let absolute =
+            WindowsPullDestination::resolve(path.join("file").as_os_str(), r"Z:\".as_ref())
+                .unwrap();
+        assert_eq!(relative.path(), absolute.path());
+        let hash = Some([7; 32]);
+        let open = |destination: &WindowsPullDestination, expected: Option<Digest>| {
+            chain.open_pull(&account, destination, "host", "out/file", expected)
+        };
+
+        let (job, retry) = open(&relative, hash).unwrap();
+        let id = job.job();
+        assert_eq!(retry, Retry::Transfer);
+        assert!(matches!(job.state(), JobState::Requested));
+        assert!(
+            matches!(open(&absolute, hash), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let encoded = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
+        let binding = Binding {
+            job: id,
+            initiator: b"alice",
+            agent: b"server",
+            direction: Direction::Pull,
+            source: b"out/file",
+            parent: &[7; 16],
+            final_name: "file",
+            manifest_id: Manifest::parse(&encoded, None).unwrap().id(),
+            expected: hash,
+            no_replace: true,
+        };
+        drop(job.save_plan(&binding, &encoded).unwrap());
+        assert!(matches!(
+            open(&absolute, None),
+            Err(OpenPullError::HashConflict { started: false })
+        ));
+        let (planned, retry) = open(&relative, hash).unwrap();
+        assert_eq!((planned.job(), retry), (id, Retry::Transfer));
+        drop(planned.record_start().unwrap());
+
+        let (job, retry) = open(&absolute, hash).unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+        assert!(matches!(job.state(), JobState::Started(_)));
+        assert!(
+            matches!(open(&relative, hash), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(job);
+        for expected in [Some([8; 32]), None] {
+            assert!(matches!(
+                open(&relative, expected),
+                Err(OpenPullError::HashConflict { started: true })
+            ));
+        }
+        let (job, retry) = open(&relative, hash).unwrap();
+        assert_eq!((job.job(), retry), (id, Retry::Query));
+    }
+
+    #[test]
     fn interrupted_push_keeps_the_lock_and_reopens_for_query() {
         use super::super::{PlanPushError, ProfilePath, TransferPushError};
         use crate::sender::{Error::Transport, SourceError::Send, windows::StdioError};
