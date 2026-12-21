@@ -31,6 +31,10 @@ pub(crate) fn serve_from(
     open: impl FnOnce() -> io::Result<(Account, ProfileChain)>,
 ) -> io::Result<()> {
     let hello = read_frame(&mut input)?;
+    #[cfg(test)]
+    if let Some(progress::Transfer::Pull) = progress::Transfer::offered(&hello) {
+        return progress::serve_pull(input, output, open);
+    }
     if hello == IMPORT {
         return answer_import(&mut output, || {
             let (account, chain) = open()?;

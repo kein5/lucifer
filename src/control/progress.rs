@@ -37,7 +37,7 @@ impl Transfer {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn offered(hello: &[u8]) -> Option<Self> {
+    pub(super) fn offered(hello: &[u8]) -> Option<Self> {
         [Self::Pull, Self::Push, Self::HashPush]
             .into_iter()
             .find(|transfer| transfer.hellos().0 == hello)
@@ -147,6 +147,67 @@ pub fn serve_cli() -> Result<(), AgentError> {
     let result = serve_request(input, records, open_account_directory, direction, request);
     METER.set(None);
     result
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn serve_pull(
+    mut input: impl Read,
+    output: impl Write,
+    open: impl FnOnce() -> io::Result<(
+        crate::windows_account::Account,
+        crate::windows_volume::ProfileChain,
+    )>,
+) -> io::Result<()> {
+    use crate::sender::{
+        self, SourceError,
+        windows::{RootedSource, StdioError},
+    };
+    use crate::windows_volume::AgentDirectoryError;
+    use std::os::windows::io::AsHandle;
+
+    let (mut records, inner) = accept(&mut input, output, Transfer::Pull)?;
+    let body = read_frame(&mut input)?;
+    let Some((request, _)) = negotiate_request(&body, inner, &mut records)? else {
+        return Ok(());
+    };
+    let attempt = request.attempt;
+    let (account, chain) = match open() {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            write_frame(&mut records, &reply(attempt, NO_ACCOUNT))?;
+            return Err(error);
+        }
+        result => result?,
+    };
+    let root = match chain.open_pull_root(&account) {
+        Err(AgentDirectoryError::RootAcl(error)) => {
+            write_frame(&mut records, &reply(attempt, INVALID_ROOT))?;
+            return Err(error);
+        }
+        result => result?.ok_or(ErrorKind::PermissionDenied)?,
+    };
+    let mut meter = Meter {
+        attempt,
+        total: 0,
+        last: None,
+    };
+    let source_error = |error| match error {
+        SourceError::Io(error)
+        | SourceError::Plan(crate::plan::Error::Io(error))
+        | SourceError::Send(sender::Error::Io(error) | sender::Error::Transport(error)) => error,
+        SourceError::Unsupported => ErrorKind::Unsupported.into(),
+        _ => invalid("invalid pull source or exchange"),
+    };
+    let source = RootedSource::plan_with_progress(root.as_handle(), request.name, None, |bytes| {
+        meter.worked(bytes, &mut records.0, Instant::now)
+    })
+    .map_err(source_error)?;
+    write_frame(&mut records, &reply(attempt, ACCEPTED))?;
+    source
+        .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut records)
+        .map_err(|error| match error {
+            StdioError::Source(error) => source_error(error),
+            StdioError::OutcomeUnknown(error) => error,
+        })
 }
 
 pub struct Decoder {
