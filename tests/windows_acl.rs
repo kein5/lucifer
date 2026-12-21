@@ -740,14 +740,17 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
         layout::Layout,
         manifest::{self, Manifest},
         recovery::{
-            journal, readback,
-            reconcile::{Binding, Direction},
+            checkpoint::{SourceConfirmation, batch::Attempt, publication::Error},
+            journal::{self, receiver::Publication},
+            readback,
+            reconcile::{Action, Binding, Direction},
         },
         windows_volume::{LockedReceiverParent, StageFile, create_private_file},
     };
     use std::{
         io::{BufRead, BufReader, Read},
         process::{Child, Stdio},
+        time::{Duration, SystemTime},
     };
 
     struct Reap(Child);
@@ -806,13 +809,14 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
     let layout = Layout::new(1).unwrap();
     let digest = *blake3::hash(b"a").as_bytes();
     let canonical = manifest::encode(layout, &digest, &[digest]).unwrap();
+    let parent = *held.parent_id();
     let request = Binding {
         job: 1,
         initiator: b"alice",
         agent: b"bob",
         direction: Direction::Pull,
         source: b"source",
-        parent: held.parent_id(),
+        parent: &parent,
         final_name: "result",
         manifest_id: Manifest::parse(&canonical, None).unwrap().id(),
         expected: Some(digest),
@@ -845,23 +849,102 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
     assert_eq!(stage.identity()?, header.identity);
     drop(stage);
 
+    let attempt = Attempt {
+        job: request.job,
+        nonce: 43,
+    };
+    let confirm = SourceConfirmation {
+        attempt,
+        manifest_id: request.manifest_id,
+    };
+    let commit = |proof| held.commit_intent(&request, attempt.nonce, Some(proof));
     let destination = path.join(request.final_name);
     fs::write(&destination, b"other")?;
     assert!(
         matches!(verify(), Err(readback::Error::Io(e)) if e.kind() == ErrorKind::AlreadyExists)
     );
+    assert!(matches!(
+        held.commit_intent(&request, attempt.nonce, None),
+        Err(Error::Verification(readback::Error::Unconfirmed))
+    ));
+    assert!(matches!(commit(confirm), Err(Error::Conflict(_))));
     assert_eq!(fs::read(&destination)?, b"other");
     fs::remove_file(&destination)?;
 
     let partial = path.join(header.name);
     fs::write(&partial, b"b")?;
     assert!(matches!(verify(), Err(readback::Error::Digest)));
+    assert!(matches!(
+        commit(confirm),
+        Err(Error::Verification(readback::Error::Digest))
+    ));
     fs::rename(&partial, path.join("original"))?;
     let replacement = StageFile::create(held.parent(), 42, &account)?;
     replacement.file().write_all(b"a")?;
     drop(replacement);
     assert!(matches!(verify(), Err(readback::Error::Io(e)) if e.kind() == ErrorKind::InvalidData));
+    assert!(matches!(commit(confirm), Err(Error::Unknown(_))));
     assert_eq!(held.read_journal(request.job)?, intent);
     assert!(!destination.try_exists()?);
+    fs::remove_file(&partial)?;
+    fs::rename(path.join("original"), &partial)?;
+    fs::write(&partial, b"a")?;
+    fs::rename(&partial, &destination)?;
+    assert!(matches!(commit(confirm), Err(Error::Unknown(_))));
+    assert_eq!(held.read_journal(request.job)?, intent);
+    fs::rename(&destination, &partial)?;
+    let journal = path
+        .join(".lucifer")
+        .join(format!("job-{:032x}", request.job));
+    let wrong = Binding {
+        source: b"other",
+        ..request
+    };
+    assert!(
+        held.commit_intent(&wrong, attempt.nonce, Some(confirm))
+            .is_err()
+    );
+    let stamp = |time| {
+        File::options()
+            .write(true)
+            .open(&journal)?
+            .set_modified(time)
+    };
+    stamp(SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60))?;
+    assert!(matches!(commit(confirm), Err(Error::Unknown(_))));
+    assert_eq!(held.read_journal(request.job)?, intent);
+    assert!(!destination.try_exists()?);
+    stamp(SystemTime::now())?;
+    OpenOptions::new()
+        .append(true)
+        .open(journal)?
+        .write_all(b"LCR")?;
+    let mut stale = confirm;
+    stale.attempt.nonce -= 1;
+    assert!(matches!(
+        commit(stale),
+        Err(Error::Verification(readback::Error::Unconfirmed))
+    ));
+    assert_eq!(
+        held.read_journal(request.job)?,
+        [intent.as_slice(), b"LCR"].concat()
+    );
+    assert!(!destination.try_exists()?);
+
+    let done = commit(confirm).unwrap();
+    assert_eq!(
+        done.write(&mut &mut [][..], 1).unwrap_err().kind(),
+        ErrorKind::WriteZero
+    );
+    drop(held);
+    let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+    assert_eq!(fs::read(&destination)?, b"a");
+    assert!(!partial.try_exists()?);
+    let published = held.read_journal(request.job)?;
+    let (_, replay) = held.replay(&published, &request)?;
+    assert_eq!(replay.publication, Publication::Receipt);
+    assert_eq!(replay.valid_end, published.len());
+    assert_eq!(&published[..intent.len()], intent);
+    assert_eq!(held.query_publication(&request).unwrap(), Action::Completed);
     Ok(())
 }

@@ -18,7 +18,7 @@ pub fn is_staging_name(part: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PARTIAL_PREFIX.as_bytes()))
 }
 
-/// Issued only after the coordinator verifies the stage and syncs intent.
+/// Issued only after stage verification and intent sync.
 pub struct RenamePermit(());
 
 /// One locked job, its stage and the destination directory held through commit.
@@ -27,6 +27,7 @@ pub trait PublicationStore: CheckpointStore {
     /// Join workers and close extra handles before returning the bound stage.
     fn finish_writes(&mut self) -> io::Result<&mut File>;
     /// Persist and sync the intent with the stage identity and verified digest.
+    /// Resync an existing matching intent without appending a duplicate.
     fn sync_intent(&mut self, digest: Digest) -> io::Result<()>;
     /// Perform one atomic same-directory rename. Report an existing destination
     /// as AlreadyExists. Return Unknown if the outcome cannot be established.
@@ -119,26 +120,8 @@ impl<S: PublicationStore> Coordinator<S> {
         let digest = self
             .verify(manifest, confirmed, expected, S::finish_writes)
             .map_err(Error::Verification)?;
-        self.store.sync_intent(digest).map_err(Error::Unpublished)?;
-        self.store
-            .rename_noreplace(RenamePermit(()))
-            .map_err(|failure| match failure {
-                RenameError::Unpublished(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    Error::Conflict(e)
-                }
-                RenameError::Unpublished(e) => Error::Unpublished(e),
-                RenameError::Unknown(e) => Error::Unknown(e),
-            })?;
-        self.store
-            .sync_publication()
-            .map_err(Error::PublishedUncertain)?;
-        self.store
-            .sync_receipt()
-            .map_err(Error::PublishedUncertain)?;
-        Ok(Completion {
-            attempt: self.attempt(),
-            digest,
-        })
+        let attempt = self.attempt();
+        publish(&mut self.store, attempt, digest)
     }
 
     /// Read CONF for this attempt and manifest, publish, then reply DONE under
@@ -170,6 +153,45 @@ impl<S: PublicationStore> Coordinator<S> {
             .write(output, number)
             .map_err(StdioError::Published)
     }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn commit_intent<S: PublicationStore>(
+    mut store: S,
+    manifest: &Manifest<'_>,
+    confirmed: SourceConfirmation,
+    expected: Option<&Digest>,
+) -> Result<Completion, Error> {
+    if confirmed.manifest_id != manifest.id() {
+        return Err(Error::Verification(readback::Error::Unconfirmed));
+    }
+    let stage = store
+        .finish_writes()
+        .map_err(|e| Error::Verification(readback::Error::Io(e)))?;
+    let digest = readback::verify_stage(stage, manifest, expected).map_err(Error::Verification)?;
+    publish(&mut store, confirmed.attempt, digest)
+}
+
+fn publish<S: PublicationStore>(
+    store: &mut S,
+    attempt: super::batch::Attempt,
+    digest: Digest,
+) -> Result<Completion, Error> {
+    store.sync_intent(digest).map_err(Error::Unpublished)?;
+    store
+        .rename_noreplace(RenamePermit(()))
+        .map_err(|failure| match failure {
+            RenameError::Unpublished(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                Error::Conflict(e)
+            }
+            RenameError::Unpublished(e) => Error::Unpublished(e),
+            RenameError::Unknown(e) => Error::Unknown(e),
+        })?;
+    store
+        .sync_publication()
+        .map_err(Error::PublishedUncertain)?;
+    store.sync_receipt().map_err(Error::PublishedUncertain)?;
+    Ok(Completion { attempt, digest })
 }
 
 #[cfg(test)]
@@ -308,6 +330,56 @@ mod tests {
                     .unwrap_err();
             assert_eq!(error.kind(), kind);
         }
+    }
+
+    #[test]
+    fn saved_intent_requires_the_confirmed_manifest_and_replies_for_the_new_attempt()
+    -> io::Result<()> {
+        let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let path = std::env::temp_dir().join(format!("lucifer-intent-done-{}", std::process::id()));
+        let mut stage = File::create_new(&path)?;
+        stage.write_all(b"a")?;
+        let mut calls = Vec::new();
+        let mut commit = |proof, expected| {
+            let store = Store {
+                stage: stage.try_clone().unwrap(),
+                fail: "",
+                calls: &mut calls,
+            };
+            commit_intent(store, &manifest, proof, expected)
+        };
+        let attempt = Attempt { job: 17, nonce: 43 };
+        let proof = SourceConfirmation {
+            attempt,
+            manifest_id: manifest.id(),
+        };
+        assert!(matches!(
+            commit(
+                SourceConfirmation {
+                    manifest_id: [0; 32],
+                    ..proof
+                },
+                None
+            ),
+            Err(Error::Verification(readback::Error::Unconfirmed))
+        ));
+        assert!(matches!(
+            commit(proof, Some(&[0; 32])),
+            Err(Error::Verification(readback::Error::Expectation))
+        ));
+        let mut frame = Vec::new();
+        commit(proof, Some(manifest.file_digest()))
+            .unwrap()
+            .write(&mut frame, NUMBER)?;
+        drop(stage);
+        std::fs::remove_file(path)?;
+        confirmation::read_completion(
+            &mut frame.as_slice(),
+            attempt,
+            NUMBER,
+            *manifest.file_digest(),
+        )
     }
 
     #[test]
