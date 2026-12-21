@@ -1357,28 +1357,30 @@ pub(super) mod tests {
         let child = std::env::var(variable)
             .ok()
             .map(|pid| pid.parse::<u32>().unwrap());
-        let scratch = child.is_none().then(|| Scratch::new(label));
-        let anchor = if let Some(pid) = child {
+        if let Some(pid) = child {
             let root = Scratch::path(label, pid);
-            open_with(&root, DIRECTORY_ACCESS)?
-        } else {
-            let scratch = scratch.as_ref().unwrap();
-            let anchor = scratch.open();
-            drop(super::create_metadata_directory(
-                anchor.as_handle(),
-                account,
-            )?);
-            fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
-            let parent = super::open_private_child(
-                anchor.as_handle(),
-                "destination",
-                ChildKind::Directory,
-                account,
-            )?;
-            let metadata = super::create_metadata_directory(parent.as_handle(), account)?;
-            create_private_file(metadata.as_handle(), "lock", account)?;
-            anchor
-        };
+            return Ok((None, open_with(&root, DIRECTORY_ACCESS)?));
+        }
+        let (scratch, anchor) = new_receiver_fixture(label, account)?;
+        Ok((Some(scratch), anchor))
+    }
+
+    fn new_receiver_fixture(label: &str, account: &Account) -> io::Result<(Scratch, File)> {
+        let scratch = Scratch::new(label);
+        let anchor = scratch.open();
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            account,
+        )?);
+        fs::rename(scratch.0.join(".lucifer"), scratch.0.join("destination"))?;
+        let parent = super::open_private_child(
+            anchor.as_handle(),
+            "destination",
+            ChildKind::Directory,
+            account,
+        )?;
+        let metadata = super::create_metadata_directory(parent.as_handle(), account)?;
+        create_private_file(metadata.as_handle(), "lock", account)?;
         Ok((scratch, anchor))
     }
 
@@ -3137,6 +3139,51 @@ pub(super) mod tests {
         }
         let (job, retry) = open(&relative, hash).unwrap();
         assert_eq!((job.job(), retry), (id, Retry::Query));
+    }
+
+    #[test]
+    fn pull_destination_chain_locks_the_nested_parent_until_drop() -> io::Result<()> {
+        use crate::{
+            job_format::WindowsPullDestination,
+            windows_volume::{LockedReceiverParent, PullDestinationChain},
+        };
+
+        fn blocked<T>(result: io::Result<T>) -> bool {
+            matches!(result, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        }
+
+        let account = Account::current()?;
+        let (scratch, anchor) = new_receiver_fixture("pull-chain", &account)?;
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let resolve =
+            |local: &Path| WindowsPullDestination::resolve(local.as_os_str(), r"Z:\".as_ref());
+        let root_level = resolve(&path.ancestors().last().unwrap().join("result"))?;
+        assert!(matches!(
+            PullDestinationChain::open(&root_level),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let chain =
+            PullDestinationChain::open(&resolve(&path.join("destination").join("result"))?)?;
+        assert_eq!(chain.leaf(), "result");
+        let held = chain.lock(&account)?;
+        let parent = *held.parent_id();
+        assert!(blocked(chain.lock(&account)));
+        assert!(blocked(LockedReceiverParent::open(
+            anchor.as_handle(),
+            "destination",
+            &account
+        )));
+        drop(held);
+
+        let direct = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        assert_eq!(direct.parent_id(), &parent);
+        assert!(blocked(chain.lock(&account)));
+        drop(direct);
+        assert_eq!(chain.lock(&account)?.parent_id(), &parent);
+        assert!(!path.join("destination").join("result").try_exists()?);
+        Ok(())
     }
 
     #[test]
