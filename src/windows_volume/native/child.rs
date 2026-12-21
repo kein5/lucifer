@@ -3132,6 +3132,18 @@ pub(super) mod tests {
             query.resume_for_ssh(&mut replies.as_slice(), &mut io::sink()),
             Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
+        let (query, mut replies, _) = peer(None, false);
+        let attempt = query.attempt();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        confirmation::write_staging(&mut replies, attempt, 3, &manifest).unwrap();
+        let mut sent = Vec::new();
+        assert!(matches!(
+            query.resume_for_ssh(&mut replies.as_slice(), &mut sent),
+            Err(PushFailure::Recovery(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        let mut start = Vec::new();
+        confirmation::write_start(&mut start, attempt, 4, binding.manifest_id).unwrap();
+        assert!(sent.ends_with(&start));
         resume(Some(Receipt)).unwrap();
         fs::write(path.join("missing"), b"new").unwrap();
         assert!(matches!(
