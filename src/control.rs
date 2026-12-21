@@ -185,7 +185,9 @@ const REFUSALS: [(u8, &str); 3] = [
     ),
     (
         INVALID_ROOT,
-        "remote .xfer-agent/root must belong to the SSH user with mode 0700",
+        "remote .xfer-agent/root must belong to the SSH user. \
+         On Linux, use mode 0700. On Windows, use a protected DACL with one \
+         non-inheriting entry granting the SSH user full control.",
     ),
     (
         NO_PARENT,
