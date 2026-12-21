@@ -17,6 +17,8 @@ pub use native::{
     inspect_local_destination, inspect_over_ssh, open_child, open_private_child,
 };
 #[cfg(windows)]
+pub use native::{NewPull, NewPullError};
+#[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
 pub use native::{create_metadata_directory, open_metadata_directory};
@@ -72,12 +74,14 @@ mod native {
     #[cfg(test)]
     pub(crate) use child::tests::serve_test_pull;
     mod child;
+    mod new_pull;
     mod staging;
     pub use child::{
         ChildKind, SourceStamp, StageFile, create_private_file, open_child, open_private_child,
         recheck_final,
     };
     pub use child::{create_metadata_directory, open_metadata_directory};
+    pub use new_pull::{NewPull, NewPullError};
 
     use super::capacity::FullSizeInformation;
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
