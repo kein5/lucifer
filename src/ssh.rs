@@ -70,3 +70,29 @@ fn system_ssh_ignores_environment() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(windows)]
+mod import;
+#[cfg(windows)]
+pub use import::fetch;
+
+#[test]
+fn agent_command_disables_interactive_login_and_forwarding() {
+    assert_eq!(
+        args("peer-1"),
+        [
+            "-T",
+            "-oPermitLocalCommand=no",
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oClearAllForwardings=yes",
+            "-oForwardAgent=no",
+            "-oForwardX11=no",
+            "-oControlMaster=no",
+            "-oControlPath=none",
+            "--",
+            "peer-1",
+            "xfer agent --stdio",
+        ]
+    );
+}

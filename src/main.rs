@@ -1,4 +1,3 @@
-use lucifer_xfer::valid_name;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
     control::{self, Operation, progress::Transfer},
@@ -13,6 +12,7 @@ use lucifer_xfer::{
         reconcile::Direction,
     },
 };
+use lucifer_xfer::{valid_alias, valid_name};
 #[cfg(target_os = "linux")]
 mod session;
 use std::{env, ffi::OsStr, io::Write, process::ExitCode};
@@ -266,14 +266,6 @@ fn local(value: &OsStr) -> bool {
     !bytes.is_empty()
         && !bytes.starts_with(b"-")
         && (!bytes.contains(&b':') || bytes.starts_with(b"./") || drive_path(bytes))
-}
-
-fn valid_alias(alias: &str) -> bool {
-    alias.bytes().any(|b| b.is_ascii_alphanumeric())
-        && !alias.starts_with('-')
-        && alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 fn remote(value: &OsStr) -> Option<(&str, &str)> {

@@ -20,23 +20,9 @@ pub fn fetch(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> io::Result<crate::agent::setup::Configuration> {
-    use crate::agent::{Access, setup::Configuration};
-    write_frame(output, IMPORT)?;
-    check_hello(&read_frame(input)?, IMPORT)?;
-    let frame = read_frame(input)?;
-    let Some((&mode, raw)) = frame.split_first() else {
-        return Err(invalid("empty configuration"));
-    };
-    let access = match mode {
-        1 => Access::Read,
-        2 => Access::Create,
-        3 => Access::ReadCreate,
-        _ => return Err(invalid("invalid access")),
-    };
-    Ok(Configuration {
-        access,
-        ids: PushPrincipals::decode(raw)?,
-    })
+    import_hello(input, output)?;
+    let (access, ids) = import_response(input)?;
+    Ok(crate::agent::setup::Configuration { access, ids })
 }
 
 pub fn serve(input: impl Read, output: impl Write) -> Result<(), AgentError> {
