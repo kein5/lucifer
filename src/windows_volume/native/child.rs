@@ -607,10 +607,15 @@ pub(super) fn inspect_final(
 }
 
 pub(super) fn require_absent(parent: BorrowedHandle<'_>, name: &str) -> io::Result<()> {
-    match try_open(parent, name, Operation::ProbeDestination)? {
-        None => Ok(()),
-        Some(_) => Err(io::ErrorKind::AlreadyExists.into()),
+    if absent(parent, name)? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::AlreadyExists.into())
     }
+}
+
+pub(super) fn absent(parent: BorrowedHandle<'_>, name: &str) -> io::Result<bool> {
+    Ok(try_open(parent, name, Operation::ProbeDestination)?.is_none())
 }
 
 fn try_open(
@@ -3107,7 +3112,7 @@ pub(super) mod tests {
 
     #[test]
     fn open_pull_locks_equivalent_destinations_and_routes_started_jobs_to_query() {
-        use super::super::{OpenPullError, ProfilePath, PullDestinationChain};
+        use super::super::{OpenPullError, ProfilePath, PullDestinationChain, StartedPull};
         use crate::{
             job_format::{JobState, Retry, WindowsPullDestination},
             layout::Layout,
@@ -3183,8 +3188,26 @@ pub(super) mod tests {
             planned.query_started_pull(&relative, "host", principals, "out/file", hash),
             Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
         ));
-        drop(planned.record_start().unwrap());
+        let started = planned.record_start().unwrap();
+        drop(held);
+        assert_eq!(
+            started
+                .classify_started_pull(&relative, "host", principals, "out/file", hash)
+                .unwrap(),
+            StartedPull::NoJournal
+        );
+        let final_path = path.join("destination/file");
+        fs::write(&final_path, b"abc").unwrap();
+        assert_eq!(
+            started
+                .classify_started_pull(&absolute, "host", principals, "out/file", hash)
+                .unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        fs::remove_file(&final_path).unwrap();
+        let held = destination.lock(&account).unwrap();
         drop(held.create_receiver(&binding, &encoded, 42).unwrap());
+        drop(started);
         drop(held);
 
         let (job, retry) = open(&absolute, hash).unwrap();
@@ -3210,6 +3233,42 @@ pub(super) mod tests {
                 .unwrap(),
             Action::Unknown
         );
+        let classify = |who| job.classify_started_pull(&relative, "host", who, "out/file", hash);
+        assert_eq!(classify(principals).unwrap(), StartedPull::Staging);
+        assert!(matches!(
+            classify(changed),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        let held = destination.lock(&account).unwrap();
+        let bytes = held.read_journal(id).unwrap();
+        let name = super::stage_record::decode(&bytes).unwrap().name;
+        let stage = path.join("destination").join(name);
+        let saved = path.join("destination/saved");
+        let other = path.join("destination/other");
+        drop(create_private_file(held.parent(), "other", &account).unwrap());
+        drop(held);
+        fs::rename(&stage, &saved).unwrap();
+        fs::rename(&other, &stage).unwrap();
+        assert_eq!(
+            classify(principals).unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        fs::remove_file(&stage).unwrap();
+        fs::rename(&saved, &stage).unwrap();
+        let moved = path.join("moved");
+        fs::rename(path.join("destination"), &moved).unwrap();
+        assert!(matches!(
+            classify(principals),
+            Err(readback::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        fs::rename(&moved, path.join("destination")).unwrap();
+        fs::write(&final_path, b"abc").unwrap();
+        assert_eq!(
+            classify(principals).unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        fs::remove_file(&final_path).unwrap();
+        assert_eq!(classify(principals).unwrap(), StartedPull::Staging);
         drop(job);
         for expected in [Some([8; 32]), None] {
             assert!(matches!(
@@ -3276,6 +3335,24 @@ pub(super) mod tests {
             assert_eq!(finish(principals).unwrap(), Action::Completed);
             assert_eq!(fs::read(&journal).unwrap(), receipt);
         }
+        let classify =
+            || job.classify_started_pull(&absolute, "host", principals, "out/file", hash);
+        assert_eq!(
+            classify().unwrap(),
+            StartedPull::Publication(Action::Completed)
+        );
+        let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
+        assert_eq!(
+            classify().unwrap(),
+            StartedPull::Publication(Action::Unknown)
+        );
+        assert_eq!(fs::read(&journal).unwrap(), receipt);
     }
 
     #[test]

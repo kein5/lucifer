@@ -13,7 +13,7 @@ pub use native::{
     AgentConfiguration, AgentDirectoryError, ChildKind, IndexChain, InspectError, LockedJob,
     LockedReceiverParent, OpenPullError, OpenPushError, ParentLock, PendingJob, PlanPushError,
     PrepareInspectError, PreparedPush, ProfileChain, ProfileError, ProfileLocation,
-    PullDestinationChain, TransferPushError, VolumeRoot, inspect_local_destination,
+    PullDestinationChain, StartedPull, TransferPushError, VolumeRoot, inspect_local_destination,
     inspect_over_ssh, open_child, open_private_child,
 };
 #[cfg(windows)]
@@ -603,6 +603,48 @@ mod native {
             Ok(true)
         }
 
+        fn classify_pull(&self, request: &Binding<'_>) -> Result<StartedPull, readback::Error> {
+            use readback::Error::Io;
+            self.recheck().map_err(Io)?;
+            let name = format!("job-{:032x}", request.job);
+            if child::absent(self.metadata(), &name).map_err(Io)? {
+                let empty = child::absent(self.parent(), request.final_name).map_err(Io)?;
+                self.recheck().map_err(Io)?;
+                return Ok(if empty {
+                    StartedPull::NoJournal
+                } else {
+                    StartedPull::Publication(Action::Unknown)
+                });
+            }
+            let (bytes, file) = self.read_job(request.job).map_err(Io)?;
+            if !journal_io::current_journal(&file).map_err(Io)? {
+                return Ok(StartedPull::Publication(Action::Unknown));
+            }
+            let (header, replay) = self.replay(&bytes, request).map_err(Io)?;
+            if replay.publication == receiver::Publication::Staging {
+                let stage =
+                    child::inspect_stage(self.parent(), header.name, self.account).map_err(Io)?;
+                let stage_id = stage
+                    .as_ref()
+                    .map(child::ntfs_identity)
+                    .transpose()
+                    .map_err(Io)?;
+                if stage_id == Some(header.identity)
+                    && child::absent(self.parent(), request.final_name).map_err(Io)?
+                {
+                    self.recheck().map_err(Io)?;
+                    return Ok(StartedPull::Staging);
+                }
+            }
+            self.inspect_publication(
+                &header,
+                replay.publication,
+                request,
+                PublicationCheck::Recovery,
+            )
+            .map(|(action, _)| StartedPull::Publication(action))
+        }
+
         fn inspect_publication(
             &self,
             header: &ReceiverHeader<'_>,
@@ -862,6 +904,20 @@ mod native {
         account: &'a Account,
         name: String,
         file: File,
+    }
+
+    /// The parent lock is released after inspection. Reopen and recheck
+    /// under that lock before applying any recovery action.
+    #[derive(Debug, PartialEq, Eq)]
+    #[must_use]
+    pub enum StartedPull {
+        /// Neither the job journal nor the final name exists. This never authorizes resend.
+        NoJournal,
+        /// The current bound journal is still staging, its stage matches the
+        /// saved identity, and the final name does not exist.
+        Staging,
+        /// Anything else, as recovery inspection reads it. An expired journal is `Unknown`.
+        Publication(Action),
     }
 
     #[must_use = "dropping the pending job releases the index lock"]
@@ -1126,6 +1182,28 @@ mod native {
                 |held, request| held.finish_pull(request),
             )
             .map_err(publication::Error::Unknown)?
+        }
+
+        /// Classify a started pull for retry under the held index lock and a
+        /// destination parent lock taken for this call, with the same request
+        /// checks as `query_started_pull`. The job retains the index lock.
+        pub fn classify_started_pull(
+            &self,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            principals: crate::push_binding::Principals<'_>,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<StartedPull, readback::Error> {
+            self.with_started_pull(
+                destination,
+                alias,
+                principals,
+                remote,
+                expected,
+                |held, request| held.classify_pull(request),
+            )
+            .map_err(readback::Error::Io)?
         }
 
         fn with_started_pull<T>(
