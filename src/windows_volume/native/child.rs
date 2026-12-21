@@ -1349,6 +1349,47 @@ pub(super) mod tests {
         assert_eq!(fs::read(scratch.0.join("saved")).unwrap(), b"original");
     }
 
+    #[test]
+    fn fresh_receiver_initializes_only_missing_metadata_and_keeps_one_lock() -> io::Result<()> {
+        use crate::windows_volume::LockedReceiverParent;
+
+        let account = Account::current()?;
+        let scratch = Scratch::new("fresh-receiver");
+        let anchor = scratch.open();
+        let destination = scratch.0.join("destination");
+        drop(super::create_metadata_directory(
+            anchor.as_handle(),
+            &account,
+        )?);
+        fs::rename(scratch.0.join(".lucifer"), &destination)?;
+        let metadata = destination.join(".lucifer");
+        let lock = metadata.join("lock");
+        let query = || LockedReceiverParent::open(anchor.as_handle(), "destination", &account);
+        let fresh =
+            || LockedReceiverParent::open_or_create(anchor.as_handle(), "destination", &account);
+
+        assert!(matches!(query(), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(!metadata.try_exists()?);
+        let held = fresh()?;
+        assert_eq!(fs::metadata(&lock)?.len(), 0);
+        assert!(matches!(fresh(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert!(matches!(query(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(held);
+        drop(query()?);
+
+        fs::remove_file(&lock)?;
+        assert!(matches!(query(), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(!lock.try_exists()?);
+        drop(fresh()?);
+        let id = super::ntfs_identity(&File::open(&lock)?)?;
+        drop(fresh()?);
+        assert_eq!(super::ntfs_identity(&File::open(&lock)?)?, id);
+        fs::write(&lock, b"keep")?;
+        assert!(matches!(fresh(), Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(fs::read(lock)?, b"keep");
+        Ok(())
+    }
+
     fn receiver_fixture(
         label: &str,
         variable: &str,
