@@ -226,6 +226,14 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     use lucifer_xfer::account_format::Access;
     #[cfg(target_os = "linux")]
     use lucifer_xfer::agent::setup::{self, owner};
+    #[cfg(windows)]
+    use {
+        lucifer_xfer::{
+            windows_account::Account,
+            windows_volume::{IndexChain, ProfileChain, ProfileError},
+        },
+        std::io::Error,
+    };
 
     fn confirm() -> std::io::Result<()> {
         eprintln!("Type yes to confirm, or press Enter to cancel.");
@@ -233,16 +241,26 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     }
 
     #[cfg(windows)]
+    fn profile_error(directory: &str, error: ProfileError) -> Error {
+        match error {
+            ProfileError::Setup(e) => Error::new(e.kind(), format!("{directory}: {e}")),
+            ProfileError::Path(e) => Error::other(format!("invalid profile path: {e}")),
+            ProfileError::Open(location, e) => {
+                Error::other(format!("cannot open {location:?}: {e}"))
+            }
+            ProfileError::Acl(location, e) => {
+                Error::other(format!("cannot verify ACL at {location:?}: {e}"))
+            }
+            ProfileError::MissingAgentDirectory => Error::other(".xfer-agent missing"),
+            ProfileError::MissingIndexDirectory => Error::other(".xfer missing"),
+        }
+    }
+
+    #[cfg(windows)]
     fn owner(
         request: Option<Access>,
         confirm: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        use lucifer_xfer::{
-            windows_account::Account,
-            windows_volume::{ProfileChain, ProfileError},
-        };
-        use std::io::Error;
-
         let account = Account::current()
             .map_err(|e| Error::other(format!("cannot identify current account: {e}")))?;
         eprintln!(
@@ -258,15 +276,38 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
             }
             confirm()
         })
-        .map_err(|error| match error {
-            ProfileError::Setup(e) => Error::new(e.kind(), format!(".xfer-agent: {e}")),
-            ProfileError::Path(e) => Error::other(format!("invalid profile path: {e}")),
-            ProfileError::Open(location, e) => Error::other(format!("cannot open {location:?}: {e}")),
-            ProfileError::Acl(location, e) => Error::other(format!("cannot verify ACL at {location:?}: {e}")),
-            ProfileError::MissingAgentDirectory => Error::other(".xfer-agent missing"),
-            ProfileError::MissingIndexDirectory => Error::other(".xfer missing"),
-        })?;
+        .map_err(|e| profile_error(".xfer-agent", e))?;
         eprintln!("Access: {}", config.access.label());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn import(alias: &str) -> std::io::Result<()> {
+        let account = Account::current()
+            .map_err(|e| Error::other(format!("cannot identify current account: {e}")))?;
+        let config = lucifer_xfer::ssh::fetch(&account, alias).map_err(|e| {
+            Error::other(format!(
+                "{alias}: cannot import, check SSH and remote xfer setup --check ({e})"
+            ))
+        })?;
+        eprintln!(
+            "SSH alias {alias}, remote access {}, local target {:?}",
+            config.access.label(),
+            account
+                .profile()
+                .join(".xfer")
+                .join(format!("principals-{}", blake3::hash(alias.as_bytes())))
+        );
+        let mut asked = false;
+        IndexChain::import(&account, alias, &config.ids, || {
+            asked = true;
+            eprintln!("No local pair. Import IDs for {alias}?");
+            confirm()
+        })
+        .map_err(|e| profile_error(".xfer", e))?;
+        if !asked {
+            eprintln!("Already imported, unchanged.");
+        }
         Ok(())
     }
 
@@ -296,7 +337,6 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
             }),
             confirm,
         ),
-        #[cfg(target_os = "linux")]
         (Some("--import"), Some(alias)) if valid_alias(alias) => import(alias),
         _ => return usage(),
     };
@@ -324,7 +364,7 @@ fn usage() -> ExitCode {
         #[cfg(not(any(target_os = "linux", windows)))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(windows)]
-        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull --dry-run HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check)",
+        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull --dry-run HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
         #[cfg(target_os = "linux")]
         "usage: xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
