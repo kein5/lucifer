@@ -2,6 +2,8 @@ use super::*;
 use crate::layout::Layout;
 #[cfg(target_os = "linux")]
 use crate::{agent::Inspection, sender::linux::Error as SenderError};
+#[cfg(windows)]
+use crate::{windows_account::Account, windows_volume::ProfileChain};
 #[cfg(target_os = "linux")]
 use std::fs::File;
 
@@ -128,6 +130,32 @@ pub(super) fn serve(
     output: &mut impl Write,
     account: impl FnOnce() -> io::Result<File>,
 ) -> io::Result<()> {
+    answer(body, output, |ids, remote, name| {
+        inspect(&account().map_err(|_| Refusal::Setup)?, ids, remote, name)
+    })
+}
+
+#[cfg(windows)]
+pub fn serve(
+    mut input: impl Read,
+    mut output: impl Write,
+    profile: &ProfileChain,
+    account: &Account,
+) -> io::Result<()> {
+    check_hello(&read_frame(&mut input)?, HELLO)?;
+    write_frame(&mut output, HELLO)?;
+    answer(
+        &read_frame(&mut input)?,
+        &mut output,
+        |ids, remote, name| profile.inspect_remote(account, ids, remote, name),
+    )
+}
+
+fn answer(
+    body: &[u8],
+    output: &mut impl Write,
+    inspect: impl FnOnce(&PushPrincipals, Remote, &str) -> Result<Layout, Refusal>,
+) -> io::Result<()> {
     let (prefix, rest) = body
         .split_first_chunk::<PREFIX>()
         .ok_or_else(|| invalid("short inspection"))?;
@@ -150,10 +178,7 @@ pub(super) fn serve(
         .filter(|name| crate::valid_name(name))
         .ok_or_else(|| invalid("invalid remote name"))?;
     let mut reply = prefix.to_vec();
-    match account()
-        .map_err(|_| Refusal::Setup)
-        .and_then(|directory| inspect(&directory, ids, remote, name))
-    {
+    match inspect(&ids, remote, name) {
         Ok(layout) => {
             reply.push(ACCEPTED);
             reply.extend(layout.size().to_be_bytes());
@@ -166,7 +191,7 @@ pub(super) fn serve(
 #[cfg(target_os = "linux")]
 fn inspect(
     directory: &File,
-    ids: PushPrincipals,
+    ids: &PushPrincipals,
     remote: Remote,
     name: &str,
 ) -> Result<Layout, Refusal> {

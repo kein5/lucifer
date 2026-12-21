@@ -3529,6 +3529,74 @@ mod tests {
     }
 
     #[test]
+    fn inspect_wire_answers_one_exact_hello_from_the_profile() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{account_format::Access, control::inspect};
+
+        const HELLO: &[u8] = b"\0\0\0\x06XFER\x01\x41";
+        let scratch = Scratch::new("agent-inspect-wire");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&account, Some(Access::ReadCreate), || Ok(()))?
+            .ids;
+        let data = path.join(".xfer-agent").join("root").join("data");
+        fs::write(&data, b"abc")?;
+        set_acl(&data, "");
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_agent(&account)
+            .unwrap();
+        let serve = |input: &[u8]| {
+            let mut output = Vec::new();
+            let result = inspect::serve(input, &mut output, &chain, &account);
+            (result, output)
+        };
+        let exchange = |direction: u8, size: &[u8], name: &str| {
+            let mut body = b"nonce-0123456789".to_vec();
+            body.push(direction);
+            body.extend(ids.initiator);
+            body.extend(ids.agent);
+            body.extend(size);
+            body.extend(name.as_bytes());
+            let mut input = HELLO.to_vec();
+            input.extend((body.len() as u32).to_be_bytes());
+            input.extend(body);
+            let (result, output) = serve(&input);
+            result.map(|()| output)
+        };
+        let five = 5u64.to_be_bytes();
+
+        assert_eq!(
+            exchange(1, &five, "new")?,
+            [HELLO, b"\0\0\0\x1anonce-0123456789\x01\0\0\0\0\0\0\0\0\x05"].concat()
+        );
+        assert_eq!(
+            exchange(2, &[], "data")?,
+            [HELLO, b"\0\0\0\x1anonce-0123456789\x02\0\0\0\0\0\0\0\0\x03"].concat()
+        );
+        assert_eq!(
+            exchange(1, &five, "data")?,
+            [HELLO, b"\0\0\0\x12nonce-0123456789\x01\x02"].concat()
+        );
+
+        for (hello, kind) in [
+            (&b"\0\0\0\x06XFER\x01\x05"[..], io::ErrorKind::Unsupported),
+            (b"\0\0\0\x07XFER\x01\x41\0", io::ErrorKind::InvalidData),
+        ] {
+            let (result, output) = serve(hello);
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert!(output.is_empty());
+        }
+        let (result, output) = serve(&[HELLO, b"\0\x01\0\x01"].concat());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(output, HELLO);
+        Ok(())
+    }
+
+    #[test]
     fn agent_and_index_directories_must_exist_and_be_private_independently() {
         use super::super::{ProfileError, ProfileLocation, ProfilePath};
 
