@@ -3641,6 +3641,24 @@ pub(super) mod tests {
         };
         let digest = *blake3::hash(b"abc").as_bytes();
         let hash = Some(digest);
+        let invalid = || chain.open_pull(&account, &destination, "bad alias", "out/file", hash);
+        let pull = invalid()
+            .unwrap()
+            .0
+            .new_pull(&destination, "bad alias", principals, "out/file", hash)
+            .unwrap();
+        let (lock, result) = pull.transfer_over_ssh();
+        assert!(matches!(
+            result,
+            Err(NewPullError::Handshake(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(
+            matches!(invalid(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(lock);
+        assert_eq!(invalid().unwrap().1, Retry::Transfer);
+        assert!(!metadata.try_exists().unwrap());
+
         let open = || chain.open_pull(&account, &destination, "host", "out/file", hash);
 
         let (job, retry) = open().unwrap();
@@ -3713,6 +3731,9 @@ pub(super) mod tests {
         ));
         assert_eq!(output, request(pull.attempt()));
         assert!(!metadata.try_exists().unwrap());
+        assert!(
+            matches!(open(), Err(OpenPullError::Index(e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
         drop(pull);
         output.clear();
 
