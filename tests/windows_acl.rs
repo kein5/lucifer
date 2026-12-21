@@ -745,8 +745,21 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
         },
         windows_volume::{LockedReceiverParent, StageFile, create_private_file},
     };
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::{Child, Stdio},
+    };
+
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     const CHILD: &str = "LUCIFER_TEST_INTENT_ROOT";
+    const READY: &str = "lucifer-intent-synced";
     let account = Account::current()?;
     let (_scratch, anchor, path) = if let Some(root) = std::env::var_os(CHILD) {
         let anchor = OpenOptions::new()
@@ -757,11 +770,36 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
         (None, anchor, None)
     } else {
         let (scratch, anchor, path) = receiver_directory("intent", &account)?;
-        let status = Command::new(std::env::current_exe()?)
-            .args(["--exact", "reverify_intent_after_exit_before_rename"])
-            .env(CHILD, &scratch.0)
-            .status()?;
-        assert_eq!(status.code(), Some(74));
+        let mut child = Reap(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "reverify_intent_after_exit_before_rename",
+                    "--nocapture",
+                ])
+                .env(CHILD, &scratch.0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        let stdout = child.0.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            match lines.next().transpose()? {
+                Some(line) if line == READY => break,
+                Some(_) => {}
+                None => return Err(ErrorKind::UnexpectedEof.into()),
+            }
+        }
+        assert!(child.0.try_wait()?.is_none());
+        assert!(matches!(
+            LockedReceiverParent::open(anchor.as_handle(), "destination", &account),
+            Err(e) if e.kind() == ErrorKind::WouldBlock
+        ));
+        child.0.kill()?;
+        let status = child.0.wait()?;
+        assert!(!status.success());
+        assert_ne!(status.code(), Some(74));
         (Some(scratch), anchor, Some(path))
     };
     let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
@@ -793,6 +831,11 @@ fn reverify_intent_after_exit_before_rename() -> std::io::Result<()> {
         let mut file = create_private_file(held.metadata(), &name, &account)?;
         file.write_all(&intent)?;
         file.sync_all()?;
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "\n{READY}")?;
+        stdout.flush()?;
+        drop(stdout);
+        let _ = std::io::stdin().read(&mut [0]);
         std::process::exit(74);
     };
     let intent = held.read_journal(request.job)?;
