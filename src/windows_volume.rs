@@ -1351,7 +1351,7 @@ mod native {
 
             match self.resume_started_pull(destination, alias, principals, remote, expected) {
                 Ok(resume) => return Ok(RecoveredPull::Resume(resume)),
-                Err(NotStaging(Publication(_))) => {}
+                Err(NotStaging(Publication(Action::Completed | Action::FinishSync))) => {}
                 Err(error) => return Err(RecoverPullError::Resume(error)),
             }
             let (action, digest) = self

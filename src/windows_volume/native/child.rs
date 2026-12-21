@@ -3220,6 +3220,12 @@ pub(super) mod tests {
                 .unwrap(),
             StartedPull::Publication(Action::Unknown)
         );
+        assert!(matches!(
+            started.recover_started_pull(&absolute, "host", principals, "out/file", hash),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Unknown)
+            )))
+        ));
         fs::remove_file(&final_path).unwrap();
         let held = destination.lock(&account).unwrap();
         drop(held.create_receiver(&binding, &encoded, 42).unwrap());
@@ -3411,6 +3417,24 @@ pub(super) mod tests {
                 .unwrap(),
             Action::FinishSync
         );
+        fs::rename(&final_path, &stage).unwrap();
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::ReverifyStage)
+            )))
+        ));
+        let held = destination.lock(&account).unwrap();
+        drop(create_private_file(held.parent(), "file", &account).unwrap());
+        drop(held);
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::Conflict)
+            )))
+        ));
+        fs::remove_file(&final_path).unwrap();
+        fs::rename(&stage, &final_path).unwrap();
         let finish = |who| job.finish_started_pull(&relative, "host", who, "out/file", hash);
         let held = destination.lock(&account).unwrap();
         assert!(
