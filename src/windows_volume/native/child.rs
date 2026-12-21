@@ -3269,7 +3269,12 @@ pub(super) mod tests {
         let chain =
             PullDestinationChain::open(&resolve(&path.join("destination").join("result"))?)?;
         assert_eq!(chain.leaf(), "result");
-        let held = chain.lock(&account)?;
+        let metadata = path.join("destination").join(".lucifer");
+        fs::remove_file(metadata.join("lock"))?;
+        fs::remove_dir(&metadata)?;
+        assert!(matches!(chain.lock(&account), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(!metadata.try_exists()?);
+        let held = chain.lock_for_new_pull(&account)?;
         let parent = *held.parent_id();
         assert!(blocked(chain.lock(&account)));
         assert!(blocked(LockedReceiverParent::open(
