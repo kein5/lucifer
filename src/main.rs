@@ -526,20 +526,7 @@ fn ssh(alias: &str) -> std::io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
 
     Command::new("ssh")
-        .args([
-            "-T",
-            "-oPermitLocalCommand=no",
-            "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes",
-            "-oClearAllForwardings=yes",
-            "-oForwardAgent=no",
-            "-oForwardX11=no",
-            "-oControlMaster=no",
-            "-oControlPath=none",
-            "--",
-            alias,
-            "xfer agent --stdio",
-        ])
+        .args(lucifer_xfer::ssh::args(alias))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

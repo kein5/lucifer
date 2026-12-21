@@ -18,6 +18,8 @@ pub mod plan;
 pub mod push_binding;
 pub mod recovery;
 pub mod sender;
+#[cfg(any(target_os = "linux", windows))]
+pub mod ssh;
 #[cfg(windows)]
 pub mod windows_account;
 #[cfg(windows)]

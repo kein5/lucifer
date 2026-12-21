@@ -1,0 +1,72 @@
+pub fn args(alias: &str) -> [&str; 12] {
+    [
+        "-T",
+        "-oPermitLocalCommand=no",
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        "-oClearAllForwardings=yes",
+        "-oForwardAgent=no",
+        "-oForwardX11=no",
+        "-oControlMaster=no",
+        "-oControlPath=none",
+        "--",
+        alias,
+        "xfer agent --stdio",
+    ]
+}
+
+#[cfg(windows)]
+pub fn system_ssh() -> std::io::Result<std::path::PathBuf> {
+    use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    let mut buffer = [0u16; 260];
+    // SAFETY: The buffer holds the supplied number of writable UTF-16 units.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buffer.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let system = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    Ok(system.join(r"OpenSSH\ssh.exe"))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn system_ssh_ignores_environment() -> std::io::Result<()> {
+    use std::{env, path::PathBuf, process::Command};
+
+    const EXPECTED: &str = "XFER_TEST_SYSTEM_SSH";
+    if let Some(expected) = env::var_os(EXPECTED) {
+        let actual = system_ssh()?;
+        assert!(
+            actual.as_os_str().eq_ignore_ascii_case(&expected),
+            "{actual:?}"
+        );
+        eprintln!("system SSH path verified");
+        return Ok(());
+    }
+
+    let expected =
+        PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh.exe");
+    let output = Command::new(env::current_exe()?)
+        .args(["--nocapture", "--exact"])
+        .arg(std::thread::current().name().unwrap())
+        .env(EXPECTED, expected)
+        .env("SystemRoot", r"Z:\untrusted")
+        .env("WINDIR", r"Z:\untrusted")
+        .env("PATH", r"Z:\untrusted")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("system SSH path verified"),
+        "{output:?}"
+    );
+    Ok(())
+}
