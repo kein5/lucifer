@@ -28,16 +28,36 @@ use {
 };
 
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
+    run(
+        env::args_os().skip(1),
+        #[cfg(all(windows, test))]
+        |destination, alias, name, expected| {
+            write_pull(&mut std::io::stderr(), destination, alias, name, expected)
+        },
+    )
+}
+
+fn run(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    #[cfg(all(windows, test))] pull: impl FnOnce(
+        &WindowsPullDestination,
+        &str,
+        &str,
+        Option<Digest>,
+    ) -> ExitCode,
+) -> ExitCode {
     let command = args.next();
     let first = args.next();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(windows, test)))]
     let (first, mode) = {
         let copy = matches!(
             command.as_deref().and_then(OsStr::to_str),
             Some("push" | "pull")
         );
-        if copy && first.as_deref() == Some(OsStr::new("--hash")) {
+        if copy
+            && (cfg!(target_os = "linux") || command.as_deref() == Some(OsStr::new("pull")))
+            && first.as_deref() == Some(OsStr::new("--hash"))
+        {
             let Some(digest) = args.next().as_deref().and_then(parse_hash) else {
                 return usage();
             };
@@ -48,7 +68,7 @@ fn main() -> ExitCode {
             (first, Mode::Copy(None))
         }
     };
-    #[cfg(windows)]
+    #[cfg(all(windows, not(test)))]
     let (first, dry_run) = match command.as_deref().and_then(OsStr::to_str) {
         Some("push" | "pull") if first.as_deref() == Some(OsStr::new("--dry-run")) => {
             (args.next(), true)
@@ -98,9 +118,22 @@ fn main() -> ExitCode {
                 } else {
                     (Direction::Pull, &destination)
                 };
+                #[cfg(all(windows, test))]
+                let dry_run = matches!(mode, Mode::Inspect);
                 #[cfg(windows)]
                 if dry_run {
                     return inspect(direction, path.as_ref(), alias, name);
+                }
+                #[cfg(all(windows, test))]
+                if let (Direction::Pull, Mode::Copy(expected)) = (direction, mode) {
+                    let Ok(cwd) = env::current_dir() else {
+                        return diagnostic(9, "cannot read the current directory");
+                    };
+                    let Ok(destination) = WindowsPullDestination::resolve(path, cwd.as_os_str())
+                    else {
+                        return usage();
+                    };
+                    return pull(&destination, alias, name, expected);
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -197,7 +230,7 @@ fn main() -> ExitCode {
     usage()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, test)))]
 #[derive(Clone, Copy)]
 enum Mode {
     Copy(Option<Digest>),
@@ -355,7 +388,7 @@ fn setup(flag: Option<&str>, value: Option<&str>, has_value: bool) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, test)))]
 fn parse_hash(value: &OsStr) -> Option<Digest> {
     let hex = value.to_str()?.strip_prefix("blake3:")?;
     if hex.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -1727,16 +1760,50 @@ fn pull_completion_reports_confirmed_publication_and_returns_other_errors() {
 
 #[cfg(all(windows, test))]
 #[test]
-fn pull_rejects_an_oversized_remote_name_as_usage_error() {
-    let destination =
-        WindowsPullDestination::resolve(r"destination\file".as_ref(), r"C:\".as_ref()).unwrap();
-    let name = "x".repeat(lucifer_xfer::control::MAX_NAME + 1);
-    let mut output = Vec::new();
-    assert_eq!(
-        write_pull(&mut output, &destination, "host", &name, None),
-        ExitCode::from(2)
-    );
-    assert_eq!(output, b"xfer: pull source name is too long\n");
+fn pull_arguments_forward_the_expected_hash_and_absolute_destination() {
+    let remote = "x".repeat(lucifer_xfer::control::MAX_NAME + 1);
+    let source = format!("host:{remote}");
+    let hash = format!("blake3:{}", "ab".repeat(32));
+    let local = r".\destination\file";
+    for (args, digest) in [
+        (&["pull", &source, local][..], None),
+        (&["pull", "--hash", &hash, &source, local], Some([0xab; 32])),
+    ] {
+        let mut output = Vec::new();
+        let code = run(
+            args.iter().copied().map(Into::into),
+            |destination, alias, name, expected| {
+                assert_eq!(expected, digest);
+                assert_eq!(
+                    destination.path(),
+                    env::current_dir().unwrap().join(r"destination\file")
+                );
+                assert_eq!(alias, "host");
+                assert_eq!(name, remote);
+                write_pull(&mut output, destination, alias, name, expected)
+            },
+        );
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(output, b"xfer: pull source name is too long\n");
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pull_rejects_invalid_arguments_before_opening_the_index() {
+    let hash = format!("blake3:{}", "ab".repeat(32));
+    let uppercase = format!("blake3:{}", "AB".repeat(32));
+    for args in [
+        &["pull", "--hash", &uppercase, "host:file", "file"][..],
+        &["pull", "--hash", &hash, "--dry-run", "host:file", "file"],
+        &["pull", "--dry-run", "--hash", &hash, "host:file", "file"],
+        &["pull", "host:file", r"..\file"],
+    ] {
+        let code = run(args.iter().copied().map(Into::into), |_, _, _, _| {
+            panic!("unexpected pull")
+        });
+        assert_eq!(code, ExitCode::from(2), "{args:?}");
+    }
 }
 
 #[cfg(all(windows, test))]
