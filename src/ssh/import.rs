@@ -1,3 +1,4 @@
+use super::Stage;
 use crate::{
     control, valid_alias,
     windows_account::Account,
@@ -6,18 +7,23 @@ use crate::{
 };
 use std::{
     io::{self, Read, Write},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-const RESPONSE: Duration = Duration::from_secs(30);
-const SHUTDOWN: Duration = Duration::from_secs(5);
+fn label_timeout(stage: Stage, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::TimedOut {
+        stage.timeout()
+    } else {
+        error
+    }
+}
 
 /// Fetch the remote configuration for setup without saving it.
 pub fn fetch(account: &Account, alias: &str) -> io::Result<AgentConfiguration> {
     if !valid_alias(alias) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let greeting = Instant::now() + RESPONSE;
+    let greeting = Stage::Greeting.deadline();
     let child = Child::spawn(account, &super::system_ssh()?, &super::args(alias))?;
     exchange(child, greeting)
 }
@@ -46,12 +52,19 @@ fn exchange(mut child: Child, greeting: Instant) -> io::Result<AgentConfiguratio
         control::import_hello(
             &mut Input(&mut child.stdout, greeting),
             &mut Output(child.stdin.as_mut().unwrap(), greeting),
-        )?;
+        )
+        .map_err(|e| label_timeout(Stage::Greeting, e))?;
         let (access, ids) =
-            control::import_response(&mut Input(&mut child.stdout, Instant::now() + RESPONSE))?;
+            control::import_response(&mut Input(&mut child.stdout, Stage::Response.deadline()))
+                .map_err(|e| label_timeout(Stage::Response, e))?;
         child.stdin = None;
-        let shutdown = Instant::now() + SHUTDOWN;
-        if child.stdout.read(&mut [0], shutdown)? != 0 {
+        let shutdown = Stage::Shutdown.deadline();
+        if child
+            .stdout
+            .read(&mut [0], shutdown)
+            .map_err(|e| label_timeout(Stage::Shutdown, e))?
+            != 0
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok((AgentConfiguration { access, ids }, shutdown))
@@ -63,7 +76,11 @@ fn exchange(mut child: Child, greeting: Instant) -> io::Result<AgentConfiguratio
             return Err(error);
         }
     };
-    if child.wait(shutdown)? != 0 {
+    if child
+        .wait(shutdown)
+        .map_err(|e| label_timeout(Stage::Shutdown, e))?
+        != 0
+    {
         return Err(io::Error::other("SSH agent failed"));
     }
     Ok(config)
@@ -77,6 +94,7 @@ mod tests {
         env,
         os::windows::io::{AsHandle, AsRawHandle, RawHandle},
         process, thread,
+        time::Duration,
     };
 
     const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x09";
@@ -163,7 +181,9 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert_eq!(run("fail").err().unwrap().kind(), io::ErrorKind::Other);
-        assert_eq!(run("stall").err().unwrap().kind(), io::ErrorKind::TimedOut);
+        let error = run("stall").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
         Ok(())
     }
 }

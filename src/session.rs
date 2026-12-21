@@ -1,6 +1,7 @@
 //! Initiator-side deadlines. Nonblocking pipes keep a large write from
 //! blocking past poll readiness. Local disk work is outside the I/O wait.
 use super::{Attempt, control};
+use lucifer_xfer::ssh::Stage;
 use std::{
     cell::Cell,
     io::{self, Read, Write},
@@ -10,36 +11,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Stage {
-    Greeting,
-    Response,
-    Transfer,
-    Shutdown,
+fn timeout(stage: Stage) -> io::Error {
+    let error = stage.timeout();
+    let _ = writeln!(io::stderr(), "xfer: {error}");
+    error
 }
-impl Stage {
-    fn seconds(self) -> u64 {
-        match self {
-            Self::Greeting | Self::Response => 30,
-            Self::Transfer => 120,
-            Self::Shutdown => 5,
-        }
-    }
-    fn timeout(self) -> io::Error {
-        let label = match self {
-            Self::Greeting => "SSH greeting",
-            Self::Response => "response or progress",
-            Self::Transfer => "transfer progress",
-            Self::Shutdown => "SSH shutdown",
-        };
-        let message = format!("{label} timeout after {}s", self.seconds());
-        let _ = writeln!(io::stderr(), "xfer: {message}");
-        io::Error::new(io::ErrorKind::TimedOut, message)
-    }
-}
+
 type Clock = Rc<Cell<(Stage, Instant)>>;
 fn begin(clock: &Clock, stage: Stage) {
-    clock.set((stage, Instant::now() + Duration::from_secs(stage.seconds())))
+    clock.set((stage, stage.deadline()))
 }
 
 struct Pipe<T> {
@@ -66,7 +46,7 @@ impl<T: AsRawFd> Pipe<T> {
             let (stage, end) = self.clock.get();
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(stage.timeout());
+                return Err(timeout(stage));
             }
             match op(&mut self.inner) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -198,7 +178,7 @@ pub fn finish(mut child: Child, mut input: Input, success: bool) -> io::Result<(
                 .1
                 .saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Stage::Shutdown.timeout());
+                return Err(timeout(Stage::Shutdown));
             }
             std::thread::sleep(remaining.min(Duration::from_millis(5)));
         }

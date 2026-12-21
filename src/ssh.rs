@@ -1,3 +1,40 @@
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    Greeting,
+    Response,
+    Transfer,
+    Shutdown,
+}
+impl Stage {
+    fn seconds(self) -> u64 {
+        match self {
+            Self::Greeting | Self::Response => 30,
+            Self::Transfer => 120,
+            Self::Shutdown => 5,
+        }
+    }
+
+    pub fn deadline(self) -> Instant {
+        Instant::now() + Duration::from_secs(self.seconds())
+    }
+
+    pub fn timeout(self) -> io::Error {
+        let label = match self {
+            Self::Greeting => "SSH greeting",
+            Self::Response => "response or progress",
+            Self::Transfer => "transfer progress",
+            Self::Shutdown => "SSH shutdown",
+        };
+        let message = format!("{label} timeout after {}s", self.seconds());
+        io::Error::new(io::ErrorKind::TimedOut, message)
+    }
+}
+
 pub fn args(alias: &str) -> [&str; 12] {
     [
         "-T",
@@ -17,7 +54,7 @@ pub fn args(alias: &str) -> [&str; 12] {
 
 #[cfg(windows)]
 pub fn system_ssh() -> std::io::Result<std::path::PathBuf> {
-    use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf};
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
