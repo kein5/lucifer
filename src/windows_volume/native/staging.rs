@@ -245,10 +245,22 @@ impl StageStore for ResumedStore<'_> {
     }
 }
 
+#[cfg(test)]
+pub(super) static CHECKPOINT_SYNC: std::sync::OnceLock<fn(&File) -> io::Result<()>> =
+    std::sync::OnceLock::new();
+
+fn sync_checkpoint(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(sync) = CHECKPOINT_SYNC.get() {
+        return sync(file);
+    }
+    file.sync_all()
+}
+
 impl CheckpointStore for ResumedStore<'_> {
     fn sync_data(&mut self) -> io::Result<()> {
         self.recheck()?;
-        self.stage.file().sync_all()
+        sync_checkpoint(self.stage.file())
     }
 
     fn append(&mut self, generation: u64, indices: &[u32]) -> io::Result<()> {
@@ -260,7 +272,7 @@ impl CheckpointStore for ResumedStore<'_> {
     }
 
     fn sync_journal(&mut self) -> io::Result<()> {
-        self.journal.sync_all()?;
+        sync_checkpoint(&self.journal)?;
         self.recheck()
     }
 }
