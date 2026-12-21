@@ -8,9 +8,9 @@ mod listing;
 #[cfg(windows)]
 pub use native::{
     AgentConfiguration, ChildKind, IndexChain, LockedJob, LockedReceiverParent, OpenPushError,
-    ParentLock, PendingJob, PlanPushError, PreparedPush, ProfileChain, ProfileError,
-    ProfileLocation, TransferPushError, VolumeRoot, inspect_local_destination, open_child,
-    open_private_child,
+    ParentLock, PendingJob, PlanPushError, PrepareInspectError, PreparedPush, ProfileChain,
+    ProfileError, ProfileLocation, TransferPushError, VolumeRoot, inspect_local_destination,
+    open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -77,6 +77,7 @@ mod native {
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
         account_format::{Access, PushPrincipals},
+        control::inspect::Remote,
         job_format::{self, JobState},
         layout::Layout,
         recovery::{
@@ -661,6 +662,14 @@ mod native {
         Source(crate::sender::SourceError),
     }
 
+    #[derive(Debug)]
+    pub enum PrepareInspectError {
+        Index(io::Error),
+        MissingPrincipals,
+        Source(crate::sender::SourceError),
+        Destination(io::Error),
+    }
+
     /// A fresh push planned under its job lock, with the attempt for request 1.
     #[must_use = "dropping the prepared push releases the index lock"]
     pub struct PreparedPush<'a, 'r> {
@@ -1081,6 +1090,33 @@ mod native {
             child::try_open_private_file(self.index.as_handle(), &name, account)?
                 .map(PushPrincipals::read)
                 .transpose()
+        }
+
+        /// Read the pair for exactly `alias`, then check the local push source
+        /// or pull destination. Neither step creates a job or receiver record.
+        /// Check both again before transferring.
+        pub fn prepare_inspect(
+            &self,
+            account: &Account,
+            alias: &str,
+            direction: Direction,
+            path: &Path,
+        ) -> Result<(PushPrincipals, Remote), PrepareInspectError> {
+            let ids = self
+                .push_principals(account, alias)
+                .map_err(PrepareInspectError::Index)?
+                .ok_or(PrepareInspectError::MissingPrincipals)?;
+            let remote = match direction {
+                Direction::Push => Remote::Push(
+                    RootedSource::inspect_local(path).map_err(PrepareInspectError::Source)?,
+                ),
+                Direction::Pull => {
+                    inspect_local_destination(path, account)
+                        .map_err(PrepareInspectError::Destination)?;
+                    Remote::Pull
+                }
+            };
+            Ok((ids, remote))
         }
     }
 

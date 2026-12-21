@@ -991,6 +991,63 @@ mod tests {
     }
 
     #[test]
+    fn inspect_preparation_reads_the_exact_alias_then_checks_the_local_side() -> io::Result<()> {
+        use super::super::{PrepareInspectError, ProfilePath};
+        use crate::{
+            control::inspect::Remote, recovery::reconcile::Direction, sender::SourceError,
+        };
+
+        let scratch = Scratch::new("prepare-inspect");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let account = Account::current()?;
+        let profile = ProfilePath::open_path(path).unwrap();
+        let pair = crate::account_format::PushPrincipals {
+            initiator: [1; 16],
+            agent: [2; 16],
+        };
+        profile.import(&account, "lab", &pair, || Ok(()))?;
+        let chain = profile.open_index(&account).unwrap();
+        let index = path.join(".xfer");
+        let parent = path.join("dir");
+        let file = parent.join("file.txt");
+        set_acl(&file, "");
+        set_acl(&parent, "");
+        let records = |directory: &Path| -> io::Result<Vec<_>> {
+            fs::read_dir(directory)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect()
+        };
+        let before = (records(&index)?, records(&parent)?);
+        let prepare = |alias: &str, direction, local: &Path| {
+            chain.prepare_inspect(&account, alias, direction, local)
+        };
+
+        assert!(matches!(
+            prepare("Lab", Direction::Pull, &parent.join("FILE.txt")),
+            Err(PrepareInspectError::MissingPrincipals)
+        ));
+        let (ids, remote) = prepare("lab", Direction::Push, &file).unwrap();
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+        assert!(matches!(remote, Remote::Push(layout) if layout.size() == 8));
+        assert!(matches!(
+            prepare("lab", Direction::Push, &parent.join("missing")),
+            Err(PrepareInspectError::Source(SourceError::Io(e)))
+                if e.kind() == io::ErrorKind::NotFound
+        ));
+        let (ids, remote) = prepare("lab", Direction::Pull, &parent.join("new")).unwrap();
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+        assert!(matches!(remote, Remote::Pull));
+        assert!(matches!(
+            prepare("lab", Direction::Pull, &parent.join("FILE.txt")),
+            Err(PrepareInspectError::Destination(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!((records(&index)?, records(&parent)?), before);
+        assert_eq!(fs::read(&file)?, b"contents");
+        Ok(())
+    }
+
+    #[test]
     fn sender_inspection_checks_names_and_size_without_reading_contents() {
         use crate::sender::windows::{Error, RootedSource};
 
