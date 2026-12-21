@@ -7,7 +7,10 @@ use super::{
     FILE_SHARE_WRITE, FILE_TRAVERSE, IoStatusBlock, RtlNtStatusToDosError, SYNCHRONIZE,
     device_information, local_disk,
 };
-use crate::{windows_path::single_component, windows_volume::listing::lists};
+use crate::{
+    windows_path::single_component,
+    windows_volume::{file_identity, listing::lists},
+};
 use std::{
     ffi::c_void,
     fs::File,
@@ -24,6 +27,7 @@ use crate::{
 };
 
 const DELETE: u32 = 0x0001_0000;
+const FILE_INTERNAL_INFORMATION: i32 = 6;
 const FILE_RENAME_INFORMATION: i32 = 10;
 pub(super) const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_READ_DATA: u32 = 0x0001;
@@ -159,6 +163,13 @@ impl HandleInfo for CaseSensitiveInfo {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtQueryInformationFile(
+        handle: RawHandle,
+        status: *mut IoStatusBlock,
+        information: *mut u64,
+        len: u32,
+        class: i32,
+    ) -> i32;
     fn NtSetInformationFile(
         handle: RawHandle,
         status: *mut IoStatusBlock,
@@ -327,6 +338,39 @@ impl<'a> StageFile<'a> {
 
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Return the volume serial and NTFS file reference as two big-endian
+    /// u64s for LST1. Fail with `InvalidData` unless FileIdInfo holds a
+    /// 64-bit reference equal to FileInternalInformation.
+    pub fn identity(&self) -> io::Result<[u8; 16]> {
+        let id: IdInfo = query(self.file.as_handle())?;
+        let mut internal = 0;
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: the stage handle stays open, and status and internal are
+        // live writable buffers of their declared sizes for this synchronous call.
+        let code = unsafe {
+            NtQueryInformationFile(
+                self.file.as_raw_handle(),
+                &mut status,
+                &mut internal,
+                size_of::<u64>() as u32,
+                FILE_INTERNAL_INFORMATION,
+            )
+        };
+        if code != 0 {
+            // SAFETY: RtlNtStatusToDosError only reads its integer argument.
+            let error = unsafe { RtlNtStatusToDosError(code) };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        if status.information != size_of::<u64>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        file_identity(id.volume_serial, id.file_id, internal)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
     /// Check that the generated name still holds this stage, as
@@ -827,6 +871,22 @@ mod tests {
         );
         let short = String::from_utf16(&short[..len as usize]).unwrap();
         short.rsplit('\\').next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn stage_identity_matches_an_independent_open() {
+        let scratch = Scratch::new("identity");
+        let parent = scratch.open();
+        let account = Account::current().unwrap();
+        let stage = StageFile::create(parent.as_handle(), 0xab, &account).unwrap();
+        let identity = stage.identity().unwrap();
+        let reopened = File::open(scratch.0.join(STAGE_NAME)).unwrap();
+        let serial = super::query::<super::IdInfo>(parent.as_handle()).unwrap();
+        assert_eq!(identity[..8], serial.volume_serial.to_be_bytes());
+        assert_eq!(
+            identity[8..],
+            super::file_index(&reopened).unwrap().to_be_bytes()
+        );
     }
 
     #[test]
@@ -1338,28 +1398,43 @@ mod tests {
             job.started_push(&source, "host", principals, "out/file", None),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
-        let query = job
-            .started_push(&source, "host", principals, "in/file", None)
-            .unwrap();
-        let attempt = query.attempt();
-        assert_eq!(attempt.job, id);
-        let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
-        for (number, payload) in [
-            (1u64, vec![0]),
-            (1, [b"PRNT".as_slice(), &[7; 16]].concat()),
-            (3, [b"DONE".as_slice(), &[7; 32]].concat()),
-        ] {
-            replies.extend((40 + payload.len() as u32).to_be_bytes());
-            replies.extend(id.to_be_bytes());
-            replies.extend(attempt.nonce.to_be_bytes());
-            replies.extend(number.to_be_bytes());
-            replies.extend(payload);
-        }
-        let mut sent = Vec::new();
-        query
-            .resume_over_stdio(&mut replies.as_slice(), &mut sent, || source.plan(None))
-            .unwrap();
-        assert_eq!(&sent[54..62], b"\x03in/file");
+        let resume = |staged: bool| {
+            let query = job
+                .started_push(&source, "host", principals, "in/file", None)
+                .unwrap();
+            let attempt = query.attempt();
+            assert_eq!(attempt.job, id);
+            let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+            let mut frame = |number: u64, payload: Vec<u8>| {
+                replies.extend((40 + payload.len() as u32).to_be_bytes());
+                replies.extend(id.to_be_bytes());
+                replies.extend(attempt.nonce.to_be_bytes());
+                replies.extend(number.to_be_bytes());
+                replies.extend(payload);
+            };
+            frame(1, vec![0]);
+            frame(1, [b"PRNT".as_slice(), &[7; 16]].concat());
+            if staged {
+                for number in [3, 4] {
+                    frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+                }
+            } else {
+                frame(3, [b"DONE".as_slice(), &[7; 32]].concat());
+            }
+
+            let mut sent = Vec::new();
+            let result = query.resume_over_stdio(&mut replies.as_slice(), &mut sent);
+            assert_eq!(&sent[54..62], b"\x03in/file");
+            result
+        };
+        resume(false).unwrap();
+        fs::write(path.join("missing"), b"new").unwrap();
+        assert!(matches!(
+            resume(true),
+            Err(crate::sender::windows::StdioError::Source(
+                crate::sender::SourceError::Changed
+            ))
+        ));
         drop(job);
 
         let changed = Principals {
@@ -1380,7 +1455,7 @@ mod tests {
 
     #[test]
     fn interrupted_push_keeps_the_lock_and_reopens_for_query() {
-        use super::super::{PlanPushError, ProfilePath};
+        use super::super::{PlanPushError, ProfilePath, TransferPushError};
         use crate::sender::{Error::Transport, SourceError::Send, windows::StdioError};
         use crate::{
             job_format::{JobState, Retry, WindowsPushSource},
@@ -1441,16 +1516,60 @@ mod tests {
         assert!(matches!(rejected, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
         assert!(output.is_empty());
 
+        let prepared = open()
+            .unwrap()
+            .0
+            .prepare_push(&source, "host", principals, "in/file", None)
+            .unwrap();
+        assert!(matches!(
+            prepared.transfer_over_stdio(&mut io::empty(), &mut output),
+            Err(TransferPushError::Handshake(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        output.clear();
+
         let (job, _) = open().unwrap();
         assert!(matches!(job.state(), JobState::Requested));
-        let file = job.plan_push(&source, "host", "in/file", None).unwrap();
-        let (locked, transfer) = job
-            .push_over_stdio(&binding, attempt, file, &mut io::empty(), &mut output)
+        let prepared = job
+            .prepare_push(&source, "host", principals, "in/file", None)
+            .unwrap();
+        let attempt = prepared.attempt();
+        assert_eq!(attempt.job, binding.job);
+        let hello = b"\0\0\0\x06XFER\x01\x05";
+        let mut identity = attempt.job.to_be_bytes().to_vec();
+        identity.extend(attempt.nonce.to_be_bytes());
+        identity.extend(1u64.to_be_bytes());
+        let mut replies = hello.to_vec();
+        replies.extend(41u32.to_be_bytes());
+        replies.extend(&identity);
+        replies.push(0);
+        replies.extend(60u32.to_be_bytes());
+        replies.extend(&identity);
+        replies.extend(b"PRNT");
+        replies.extend([7; 16]);
+        let (locked, transfer) = prepared
+            .transfer_over_stdio(&mut replies.as_slice(), &mut output)
             .unwrap();
         assert!(
             matches!(transfer, Err(StdioError::Source(Send(Transport(e)))) if e.kind() == io::ErrorKind::UnexpectedEof)
         );
-        let mut frames = output.as_slice();
+        let mut request = hello.to_vec();
+        request.extend(48u32.to_be_bytes());
+        request.extend(&identity);
+        request.extend(b"\x01in/file");
+        request.extend(108u32.to_be_bytes());
+        request.extend(&identity);
+        request.extend(b"SRCE");
+        request.extend(source.source_id());
+        let mut material = identity[..32].to_vec();
+        for principal in [principals.initiator, principals.agent] {
+            material.extend((principal.len() as u64).to_be_bytes());
+            material.extend(principal);
+        }
+        request.extend(blake3::derive_key(
+            "lucifer xfer push principals v1",
+            &material,
+        ));
+        let mut frames = output.strip_prefix(request.as_slice()).unwrap();
         let bytes = wire::read(&mut frames, attempt, 2, None).unwrap();
         confirmation::read_start(&mut frames, attempt, 3, binding.manifest_id).unwrap();
         assert!(frames.is_empty());

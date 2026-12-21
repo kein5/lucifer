@@ -8,7 +8,8 @@ mod listing;
 #[cfg(windows)]
 pub use native::{
     ChildKind, IndexChain, LockedJob, OpenPushError, ParentLock, PendingJob, PlanPushError,
-    ProfileChain, ProfileError, ProfileLocation, VolumeRoot, open_child, open_private_child,
+    PreparedPush, ProfileChain, ProfileError, ProfileLocation, TransferPushError, VolumeRoot,
+    open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -53,6 +54,12 @@ fn local_disk(device_type: u32, characteristics: u32) -> bool {
 
 fn ntfs(name: &[u16]) -> bool {
     name.iter().copied().eq("NTFS".encode_utf16())
+}
+
+fn file_identity(volume_serial: u64, file_id: [u8; 16], internal: u64) -> Option<[u8; 16]> {
+    let reference = u64::try_from(u128::from_le_bytes(file_id)).ok()?;
+    (reference == internal)
+        .then(|| ((u128::from(volume_serial) << 64) | u128::from(reference)).to_be_bytes())
 }
 
 #[cfg(windows)]
@@ -271,7 +278,69 @@ mod native {
         Source(crate::sender::SourceError),
     }
 
-    impl PendingJob<'_> {
+    /// A fresh push planned under its job lock, with the attempt for request 1.
+    #[must_use = "dropping the prepared push releases the index lock"]
+    pub struct PreparedPush<'a, 'r> {
+        job: PendingJob<'a>,
+        file: RootedSource<'static>,
+        attempt: Attempt,
+        source: &'r job_format::WindowsPushSource,
+        principals: crate::push_binding::Principals<'r>,
+        remote: &'r str,
+        expected: Option<crate::manifest::Digest>,
+    }
+
+    /// Either error releases the lock. Reopen the job before retrying.
+    #[derive(Debug)]
+    pub enum TransferPushError {
+        /// Request 1, SRCE or PRNT failed. Nothing was saved or started.
+        Handshake(io::Error),
+        /// The plan or the locked job failed before manifest 2.
+        Index(io::Error),
+    }
+
+    impl<'a> PreparedPush<'a, '_> {
+        pub fn attempt(&self) -> Attempt {
+            self.attempt
+        }
+
+        /// Supply fresh SSH streams. Request 1 negotiates push before SRCE and
+        /// PRNT, then the binding and start record are saved before manifest 2
+        /// and start 3. The returned job holds the lock even if the transfer
+        /// fails. Query it before retrying.
+        pub fn transfer_over_stdio(
+            self,
+            input: &mut impl io::Read,
+            output: &mut impl Write,
+        ) -> Result<(PendingJob<'a>, Result<(), StdioError>), TransferPushError> {
+            let manifest =
+                crate::manifest::Manifest::parse(self.file.canonical(), self.expected.as_ref())
+                    .map_err(|_| TransferPushError::Index(io::ErrorKind::InvalidInput.into()))?;
+            let push = self
+                .source
+                .initiate_transfer(
+                    self.attempt,
+                    self.principals,
+                    self.remote,
+                    self.expected,
+                    input,
+                    output,
+                )
+                .map_err(TransferPushError::Handshake)?;
+            let binding = push.binding(
+                self.attempt.job,
+                self.principals,
+                self.remote,
+                &manifest,
+                self.expected,
+            );
+            self.job
+                .push_over_stdio(&binding, self.attempt, self.file, input, output)
+                .map_err(TransferPushError::Index)
+        }
+    }
+
+    impl<'j> PendingJob<'j> {
         pub fn job(&self) -> u128 {
             self.id
         }
@@ -289,7 +358,7 @@ mod native {
 
         pub fn started_push<'a>(
             &'a self,
-            source: &job_format::WindowsPushSource,
+            source: &'a job_format::WindowsPushSource,
             alias: &str,
             principals: crate::push_binding::Principals<'_>,
             remote: &'a str,
@@ -308,6 +377,7 @@ mod native {
                 attempt: self.new_attempt()?,
                 plan,
                 remote,
+                source,
             })
         }
 
@@ -347,6 +417,29 @@ mod native {
             source
                 .plan(expected.as_ref())
                 .map_err(PlanPushError::Source)
+        }
+
+        /// Plan a fresh push and draw its attempt before connecting. Supply a
+        /// validated alias and remote path and the authenticated principals.
+        pub fn prepare_push<'r>(
+            self,
+            source: &'r job_format::WindowsPushSource,
+            alias: &str,
+            principals: crate::push_binding::Principals<'r>,
+            remote: &'r str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<PreparedPush<'j, 'r>, PlanPushError> {
+            let file = self.plan_push(source, alias, remote, expected)?;
+            let attempt = self.new_attempt().map_err(PlanPushError::Index)?;
+            Ok(PreparedPush {
+                job: self,
+                file,
+                attempt,
+                source,
+                principals,
+                remote,
+                expected,
+            })
         }
 
         /// Supply the authenticated binding and attempt from request 1.
@@ -907,6 +1000,32 @@ mod tests {
             assert!(
                 !local_disk(device_type, characteristics),
                 "{device_type:#x} {characteristics:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_file_identity_as_big_endian_serial_and_reference() {
+        let serial = 0x0123_4567_89ab_cdef;
+        let file_id = [0x34, 0x12, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let reference = 0x0001_0000_0000_1234;
+        assert_eq!(
+            file_identity(serial, file_id, reference),
+            Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x12, 0x34
+            ])
+        );
+        for byte in 8..16 {
+            let mut wide_id = file_id;
+            wide_id[byte] = 1;
+            assert_eq!(file_identity(serial, wide_id, reference), None, "{byte}");
+        }
+        for internal in [0, reference + 1, reference.swap_bytes()] {
+            assert_eq!(
+                file_identity(serial, file_id, internal),
+                None,
+                "{internal:#x}"
             );
         }
     }
