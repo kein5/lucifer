@@ -154,11 +154,8 @@ pub(super) fn serve_pull(
     mut input: impl Read,
     output: impl Write,
     open: impl FnOnce() -> windows::OpenProfile,
-) -> io::Result<()> {
-    use crate::sender::{
-        self, SourceError,
-        windows::{RootedSource, StdioError},
-    };
+) -> Result<(), AgentError> {
+    use crate::sender::windows::RootedSource;
     use crate::windows_volume::{AgentDirectoryError, ProfileError};
     use std::os::windows::io::AsHandle;
 
@@ -171,40 +168,32 @@ pub(super) fn serve_pull(
     let (account, chain) = match open() {
         Err(error @ ProfileError::MissingAgentDirectory) => {
             write_frame(&mut records, &reply(attempt, NO_ACCOUNT))?;
-            return Err(error.into());
+            return Err(AgentError::Exchange(error.into()));
         }
-        result => result?,
+        result => result.map_err(io::Error::from)?,
     };
     let root = match chain.open_pull_root(&account) {
         Err(AgentDirectoryError::RootAcl(error)) => {
             write_frame(&mut records, &reply(attempt, INVALID_ROOT))?;
-            return Err(error);
+            return Err(error.into());
         }
-        result => result?.ok_or(ErrorKind::PermissionDenied)?,
+        result => result
+            .map_err(io::Error::from)?
+            .ok_or_else(|| io::Error::from(ErrorKind::PermissionDenied))?,
     };
     let mut meter = Meter {
         attempt,
         total: 0,
         last: None,
     };
-    let source_error = |error| match error {
-        SourceError::Io(error)
-        | SourceError::Plan(crate::plan::Error::Io(error))
-        | SourceError::Send(sender::Error::Io(error) | sender::Error::Transport(error)) => error,
-        SourceError::Unsupported => ErrorKind::Unsupported.into(),
-        _ => invalid("invalid pull source or exchange"),
-    };
     let source = RootedSource::plan_with_progress(root.as_handle(), request.name, None, |bytes| {
         meter.worked(bytes, &mut records.0, Instant::now)
     })
-    .map_err(source_error)?;
+    .map_err(AgentError::Plan)?;
     write_frame(&mut records, &reply(attempt, ACCEPTED))?;
     source
         .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut records)
-        .map_err(|error| match error {
-            StdioError::Source(error) => source_error(error),
-            StdioError::OutcomeUnknown(error) => error,
-        })
+        .map_err(AgentError::Transfer)
 }
 
 pub struct Decoder {
@@ -424,7 +413,7 @@ mod tests {
         let serve = |failure| {
             let mut wire = Vec::new();
             let error = serve_pull(input.as_slice(), &mut wire, || Err(failure)).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::NotFound);
+            assert_eq!(error.into_exchange().kind(), ErrorKind::NotFound);
             wire
         };
         let mut expected = Vec::new();

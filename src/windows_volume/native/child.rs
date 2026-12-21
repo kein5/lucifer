@@ -3407,7 +3407,8 @@ pub(super) mod tests {
         create_private_file(root.as_handle(), "data", &account)?.write_all(payload)?;
         drop(root);
         let (input, output) = crate::windows_pipe::agent_stdio()?;
-        crate::control::serve_from(input, output, || Ok((account, chain)))
+        crate::control::serve_from(input, output, || Ok((account, chain))).unwrap();
+        Ok(())
     }
 
     fn open_test_agent(path: &Path) -> io::Result<(Account, super::super::ProfileChain)> {
@@ -3438,7 +3439,8 @@ pub(super) mod tests {
         )?;
         let hello = b"\0\0\0\x06XFER\x01\x09";
         let mut output = Vec::new();
-        serve_from(&hello[..], &mut output, || open_test_profile(path))?;
+        serve_from(&hello[..], &mut output, || open_test_profile(path))
+            .map_err(crate::control::AgentError::into_exchange)?;
         let mut expected = hello.to_vec();
         expected.extend([0, 0, 0, 33, 2]);
         expected.extend(config.ids.initiator);
@@ -3447,7 +3449,9 @@ pub(super) mod tests {
 
         set_acl(&path.join(".xfer-agent/access"), "(A;;FR;;;BU)");
         output.clear();
-        let error = serve_from(&hello[..], &mut output, || open_test_profile(path)).unwrap_err();
+        let error = serve_from(&hello[..], &mut output, || open_test_profile(path))
+            .unwrap_err()
+            .into_exchange();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(output, hello);
 
@@ -3458,7 +3462,8 @@ pub(super) mod tests {
         body.extend(config.ids.agent);
         body.extend(b"data");
         let input = [&inspect[..], &(body.len() as u32).to_be_bytes(), &body].concat();
-        serve_from(input.as_slice(), &mut output, || open_test_profile(path))?;
+        serve_from(input.as_slice(), &mut output, || open_test_profile(path))
+            .map_err(crate::control::AgentError::into_exchange)?;
         assert_eq!(
             output,
             [&inspect[..], b"\0\0\0\x12nonce-0123456789\x02\x05"].concat()
@@ -3633,12 +3638,13 @@ pub(super) mod tests {
         use crate::{
             account_format::Access,
             chunk,
+            control::AgentError,
             manifest::{Manifest, wire},
             recovery::checkpoint::{
                 batch::{Attempt, Request},
                 confirmation,
             },
-            sender::windows::RootedSource,
+            sender::windows::{Error as SourceError, RootedSource, StdioError},
         };
 
         let scratch = Scratch::new("agent-pull-root");
@@ -3666,6 +3672,7 @@ pub(super) mod tests {
         let mut input = Vec::new();
         chunk::request(&mut input, request)?;
         chunk::finish(&mut input, attempt, 1)?;
+        let before_done = input.len();
         input.extend(76u32.to_be_bytes());
         input.extend(attempt.job.to_be_bytes());
         input.extend(attempt.nonce.to_be_bytes());
@@ -3685,12 +3692,12 @@ pub(super) mod tests {
             b"\x02data",
         ]
         .concat();
+        let request_end = exchange.len();
         exchange.extend(&input);
-        let serve = || -> io::Result<_> {
+        let serve = |exchange: &[u8]| -> io::Result<_> {
             let mut recorded = Vec::new();
-            let result = crate::control::serve_from(exchange.as_slice(), &mut recorded, || {
-                open_test_profile(path)
-            });
+            let result =
+                crate::control::serve_from(exchange, &mut recorded, || open_test_profile(path));
             let mut records = recorded.strip_prefix(outer).unwrap();
             let mut decoder = crate::control::progress::Decoder::new(attempt);
             let mut progress = Vec::new();
@@ -3704,8 +3711,11 @@ pub(super) mod tests {
             assert!(decoder.at_boundary());
             Ok((result, decoded, progress))
         };
-        let (denied, bytes, progress) = serve()?;
-        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let (denied, bytes, progress) = serve(&exchange)?;
+        assert_eq!(
+            denied.unwrap_err().into_exchange().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(bytes, inner);
         assert!(progress.is_empty());
 
@@ -3716,8 +3726,11 @@ pub(super) mod tests {
             chain.open_pull_root(&account),
             Err(AgentDirectoryError::RootOpen(error)) if error.kind() == io::ErrorKind::NotFound
         ));
-        let (missing, bytes, progress) = serve()?;
-        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let (missing, bytes, progress) = serve(&exchange)?;
+        assert_eq!(
+            missing.unwrap_err().into_exchange().kind(),
+            io::ErrorKind::NotFound
+        );
         assert_eq!(bytes, inner);
         assert!(progress.is_empty());
         fs::rename(&away, &root)?;
@@ -3726,8 +3739,11 @@ pub(super) mod tests {
             chain.open_pull_root(&account),
             Err(AgentDirectoryError::RootAcl(error)) if error.kind() == io::ErrorKind::PermissionDenied
         ));
-        let (invalid, bytes, progress) = serve()?;
-        assert_eq!(invalid.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let (invalid, bytes, progress) = serve(&exchange)?;
+        assert_eq!(
+            invalid.unwrap_err().into_exchange().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(
             bytes,
             [inner.as_slice(), &41u32.to_be_bytes(), &id, &[11]].concat()
@@ -3769,12 +3785,25 @@ pub(super) mod tests {
             );
             confirmation::read(&mut replies, attempt, 3, manifest.id())?;
             assert!(replies.is_empty());
-            let (result, decoded, progress) = serve()?;
-            result?;
+            let (result, decoded, progress) = serve(&exchange)?;
+            result.unwrap();
             assert_eq!(progress, [inner.len()]);
             let expected = [inner.as_slice(), &41u32.to_be_bytes(), &id, &[0], &output].concat();
             assert_eq!(decoded, expected);
+            let (lost, decoded, _) = serve(&exchange[..request_end + before_done])?;
+            assert!(matches!(
+                lost,
+                Err(AgentError::Transfer(StdioError::OutcomeUnknown(_)))
+            ));
+            assert_eq!(decoded, expected);
         }
+
+        fs::remove_file(&data)?;
+        let (missing, decoded, _) = serve(&exchange)?;
+        assert!(
+            matches!(missing, Err(AgentError::Plan(SourceError::Io(error))) if error.kind() == io::ErrorKind::NotFound)
+        );
+        assert_eq!(decoded, inner);
         Ok(())
     }
 
@@ -3797,7 +3826,8 @@ pub(super) mod tests {
         set_acl(&data, "");
         let serve = |input: &[u8]| {
             let mut output = Vec::new();
-            let result = serve_from(input, &mut output, || open_test_profile(path));
+            let result = serve_from(input, &mut output, || open_test_profile(path))
+                .map_err(crate::control::AgentError::into_exchange);
             (result, output)
         };
         let exchange = |direction: u8, size: &[u8], name: &str| {
