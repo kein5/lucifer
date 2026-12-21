@@ -7,9 +7,9 @@ mod listing;
 
 #[cfg(windows)]
 pub use native::{
-    ChildKind, IndexChain, LockedJob, LockedReceiverParent, OpenPushError, ParentLock, PendingJob,
-    PlanPushError, PreparedPush, ProfileChain, ProfileError, ProfileLocation, TransferPushError,
-    VolumeRoot, open_child, open_private_child,
+    AgentConfiguration, ChildKind, IndexChain, LockedJob, LockedReceiverParent, OpenPushError,
+    ParentLock, PendingJob, PlanPushError, PreparedPush, ProfileChain, ProfileError,
+    ProfileLocation, TransferPushError, VolumeRoot, open_child, open_private_child,
 };
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
@@ -75,7 +75,7 @@ mod native {
     use super::capacity::FullSizeInformation;
     use super::{drive_letter, local_disk, ntfs, same_device, until_nul, volume_name};
     use crate::{
-        account_format::PushPrincipals,
+        account_format::{Access, PushPrincipals},
         job_format::{self, JobState},
         layout::Layout,
         recovery::{
@@ -551,6 +551,11 @@ mod native {
         agent: File,
     }
 
+    pub struct AgentConfiguration {
+        pub access: Access,
+        pub ids: PushPrincipals,
+    }
+
     impl ProfileChain {
         /// Check every ancestor before looking for an existing agent directory.
         pub fn open(account: &Account) -> Result<Self, ProfileError> {
@@ -559,6 +564,19 @@ mod native {
 
         pub fn agent_directory(&self) -> BorrowedHandle<'_> {
             self.agent.as_handle()
+        }
+
+        /// Read the current setup without creating or repairing missing entries.
+        pub fn inspect(&self, account: &Account) -> io::Result<AgentConfiguration> {
+            let dir = self.agent_directory();
+            require_private_acl(dir, account)?;
+            let _root = open_private_child(dir, "root", ChildKind::Directory, account)?;
+            let principals = open_private_child(dir, "principals", ChildKind::Source, account)?;
+            let policy = open_private_child(dir, "access", ChildKind::Source, account)?;
+            Ok(AgentConfiguration {
+                ids: PushPrincipals::read(&principals)?,
+                access: Access::read(&policy)?,
+            })
         }
 
         /// Includes the volume root and the profile.
