@@ -20,9 +20,8 @@ fn check(args: &[impl AsRef<OsStr> + Debug], code: i32) {
 }
 
 fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code: i32) {
-    let pull = args.first().is_some_and(|arg| arg.as_ref() == "pull");
     #[cfg(windows)]
-    if pull && code == 8 {
+    if code == 8 {
         use lucifer_xfer::{
             windows_account::Account,
             windows_volume::{IndexChain, ProfileError},
@@ -33,7 +32,7 @@ fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code
                 IndexChain::open(&Account::current().unwrap()),
                 Err(ProfileError::MissingIndexDirectory)
             ),
-            "run Windows pull argument tests in a clean profile without .xfer"
+            "run Windows copy argument tests in a clean profile without .xfer"
         );
     }
     let output = command.args(args).output().unwrap();
@@ -44,7 +43,7 @@ fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code
         2 => "xfer: usage:",
         4 => "xfer: SSH",
         8 => {
-            if cfg!(target_os = "linux") || (cfg!(windows) && pull) {
+            if cfg!(any(target_os = "linux", windows)) {
                 "xfer: no setup for "
             } else {
                 "xfer: file transfer is unavailable"
@@ -715,16 +714,16 @@ fn windows_dry_run_without_setup_stops_before_ssh() {
 #[cfg(windows)]
 #[test]
 fn windows_dry_run_rejects_hash_and_invalid_forms_before_setup() {
-    use lucifer_xfer::control::inspect::{MAX_PULL_NAME, MAX_PUSH_NAME};
+    use lucifer_xfer::control::{
+        MAX_HASH_NAME, MAX_NAME,
+        inspect::{MAX_PULL_NAME, MAX_PUSH_NAME},
+    };
 
     let alias = format!("xfer-cli-dry-run-{}", std::process::id());
     let remote = format!("{alias}:file");
     let hash = format!("blake3:{}", "0".repeat(64));
     for (command, from, to) in [("push", "file", &*remote), ("pull", &*remote, "file")] {
-        check(
-            &[command, "--hash", &hash, from, to],
-            if command == "pull" { 8 } else { 2 },
-        );
+        check(&[command, "--hash", &hash, from, to], 8);
         check(&[command, "--dry-run", "--hash", &hash, from, to], 2);
         check(&[command, "--hash", &hash, "--dry-run", from, to], 2);
         check(&[command, "--dry-run", "--dry-run", from, to], 2);
@@ -742,7 +741,7 @@ fn windows_dry_run_rejects_hash_and_invalid_forms_before_setup() {
             "a".repeat(bytes % 3)
         )
     };
-    let mut source = remote_at_limit(lucifer_xfer::control::MAX_NAME);
+    let mut source = remote_at_limit(MAX_NAME);
     check(&["pull", &source, "file"], 8);
     source.push('a');
     expect(
@@ -750,6 +749,16 @@ fn windows_dry_run_rejects_hash_and_invalid_forms_before_setup() {
         2,
         "xfer: pull source name is too long\n",
     );
+    for (flags, limit) in [(&[][..], MAX_NAME), (&["--hash", &hash], MAX_HASH_NAME)] {
+        let mut destination = remote_at_limit(limit);
+        check(&[&["push"][..], flags, &["file", &destination]].concat(), 8);
+        destination.push('a');
+        expect(
+            &[&["push"][..], flags, &["file", &destination]].concat(),
+            2,
+            "xfer: push destination name is too long\n",
+        );
+    }
     let push = remote_at_limit(MAX_PUSH_NAME);
     let pull = remote_at_limit(MAX_PULL_NAME);
     expect(&["push", "--dry-run", "file", &push], code, &message);
@@ -758,9 +767,8 @@ fn windows_dry_run_rejects_hash_and_invalid_forms_before_setup() {
     check(&["pull", "--dry-run", &format!("{pull}a"), "file"], 2);
     let usage = xfer().arg("push").output().unwrap();
     let usage = String::from_utf8(usage.stderr).unwrap();
-    assert!(usage.contains("xfer push --dry-run LOCAL HOST:FILE"));
+    assert!(usage.contains("xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE"));
     assert!(usage.contains("xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL"));
-    assert!(!usage.contains("xfer push [--hash"));
 }
 
 #[cfg(windows)]

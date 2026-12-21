@@ -11,20 +11,15 @@ use lucifer_xfer::{
         publication::linux::{FinishError, receiver::ReceiveNewError as PullReceiveError},
     },
 };
-#[cfg(all(windows, test))]
-use lucifer_xfer::{
-    job_format::WindowsPushSource,
-    sender::StartedPush,
-    ssh::PushStatus,
-    windows_volume::{OpenPushError, PendingJob, PlanPushError, PreparedPush, TransferPushError},
-};
 #[cfg(windows)]
 use lucifer_xfer::{
-    job_format::{Retry, WindowsPullDestination},
+    job_format::{Retry, WindowsPullDestination, WindowsPushSource},
     manifest::Digest,
+    sender::StartedPush,
+    ssh::PushStatus,
     windows_volume::{
-        LockedJob, NewPull, NewPullError, OpenPullError, ResumePull,
-        ResumePullError as PullReceiveError,
+        LockedJob, NewPull, NewPullError, OpenPullError, OpenPushError, PendingJob, PlanPushError,
+        PreparedPush, ResumePull, ResumePullError as PullReceiveError, TransferPushError,
     },
 };
 use lucifer_xfer::{valid_alias, valid_name};
@@ -52,7 +47,7 @@ fn main() -> ExitCode {
                 |resume| resume.transfer_over_ssh(),
             )
         },
-        #[cfg(all(windows, test))]
+        #[cfg(windows)]
         |source, alias, name, expected| {
             write_push(
                 &mut std::io::stderr(),
@@ -70,12 +65,7 @@ fn main() -> ExitCode {
 fn run(
     mut args: impl Iterator<Item = std::ffi::OsString>,
     #[cfg(windows)] pull: impl FnOnce(&WindowsPullDestination, &str, &str, Option<Digest>) -> ExitCode,
-    #[cfg(all(windows, test))] push: impl FnOnce(
-        &WindowsPushSource,
-        &str,
-        &str,
-        Option<Digest>,
-    ) -> ExitCode,
+    #[cfg(windows)] push: impl FnOnce(&WindowsPushSource, &str, &str, Option<Digest>) -> ExitCode,
 ) -> ExitCode {
     let command = args.next();
     let first = args.next();
@@ -85,11 +75,7 @@ fn run(
             command.as_deref().and_then(OsStr::to_str),
             Some("push" | "pull")
         );
-        if copy
-            && (cfg!(any(target_os = "linux", test))
-                || command.as_deref() == Some(OsStr::new("pull")))
-            && first.as_deref() == Some(OsStr::new("--hash"))
-        {
+        if copy && first.as_deref() == Some(OsStr::new("--hash")) {
             let Some(digest) = args.next().as_deref().and_then(parse_hash) else {
                 return usage();
             };
@@ -144,29 +130,25 @@ fn run(
                     (Direction::Pull, &destination)
                 };
                 #[cfg(windows)]
-                if matches!(mode, Mode::Inspect) {
-                    return inspect(direction, path.as_ref(), alias, name);
-                }
-                #[cfg(windows)]
-                if let (Direction::Pull, Mode::Copy(expected)) = (direction, mode) {
+                {
+                    let expected = match mode {
+                        Mode::Copy(expected) => expected,
+                        Mode::Inspect => return inspect(direction, path.as_ref(), alias, name),
+                    };
                     let Ok(cwd) = working_directory(path) else {
                         return diagnostic(9, "cannot read the current directory");
                     };
-                    let Ok(destination) = WindowsPullDestination::resolve(path, cwd.as_os_str())
-                    else {
-                        return diagnostic(9, "cannot open pull destination");
+                    let cwd = cwd.as_os_str();
+                    return match direction {
+                        Direction::Pull => match WindowsPullDestination::resolve(path, cwd) {
+                            Ok(destination) => pull(&destination, alias, name, expected),
+                            Err(_) => diagnostic(9, "cannot open pull destination"),
+                        },
+                        Direction::Push => match WindowsPushSource::resolve(path, cwd) {
+                            Ok(source) => push(&source, alias, name, expected),
+                            Err(_) => diagnostic(9, "cannot read push source"),
+                        },
                     };
-                    return pull(&destination, alias, name, expected);
-                }
-                #[cfg(all(windows, test))]
-                if let (Direction::Push, Mode::Copy(expected)) = (direction, mode) {
-                    let Ok(cwd) = working_directory(path) else {
-                        return diagnostic(9, "cannot read the current directory");
-                    };
-                    let Ok(source) = WindowsPushSource::resolve(path, cwd.as_os_str()) else {
-                        return diagnostic(9, "cannot read push source");
-                    };
-                    return push(&source, alias, name, expected);
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -254,7 +236,7 @@ fn run(
                         &format!("no setup for {alias}; run xfer setup --import {alias} first"),
                     );
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 return diagnostic(8, "file transfer is unavailable in this build");
             }
         }
@@ -444,9 +426,7 @@ fn usage() -> ExitCode {
         2,
         #[cfg(not(any(target_os = "linux", windows)))]
         "usage: xfer push LOCAL HOST:FILE | xfer pull HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
-        #[cfg(windows)]
-        "usage: xfer push --dry-run LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "usage: xfer push [--hash blake3:HEX | --dry-run] LOCAL HOST:FILE | xfer pull [--hash blake3:HEX | --dry-run] HOST:FILE LOCAL | xfer setup (--access read|create|read-create | --check | --import HOST)",
     )
 }
@@ -1728,7 +1708,7 @@ fn write_new_pull_completion(
     Ok(write_completion(output, job, &digest, failure))
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_push(
     output: &mut impl Write,
     source: &WindowsPushSource,
@@ -1794,7 +1774,7 @@ fn write_push(
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_push_open_error(output: &mut impl Write, error: OpenPushError) -> ExitCode {
     let shared = match error {
         OpenPushError::Index(error) => OpenPullError::Index(error),
@@ -1807,7 +1787,7 @@ fn write_push_open_error(output: &mut impl Write, error: OpenPushError) -> ExitC
     write_pull_open_error(output, shared)
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_new_push<'j, 'r>(
     output: &mut impl Write,
     prepared: Result<PreparedPush<'j, 'r>, PlanPushError>,
@@ -1844,7 +1824,7 @@ fn write_new_push<'j, 'r>(
     ExitCode::from(code)
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_new_push_outcome(
     output: &mut impl Write,
     job: u128,
@@ -1861,7 +1841,7 @@ fn write_new_push_outcome(
     ExitCode::from(code)
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn push_index_diagnostic(kind: std::io::ErrorKind) -> (u8, &'static str) {
     use std::io::ErrorKind;
 
@@ -1872,7 +1852,7 @@ fn push_index_diagnostic(kind: std::io::ErrorKind) -> (u8, &'static str) {
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_recovered_push<'a>(
     output: &mut impl Write,
     push: StartedPush<'a>,
@@ -1889,7 +1869,7 @@ fn write_recovered_push<'a>(
     write_push_status(output, job, Some(digest), status)
 }
 
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 fn write_push_status(
     output: &mut impl Write,
     job: u128,
