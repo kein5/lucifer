@@ -41,7 +41,6 @@ pub(crate) use linux::serve_from;
 pub use linux::{AgentError, fetch, serve};
 #[cfg(target_os = "linux")]
 use linux::{serve_hello, serve_request};
-#[cfg(target_os = "linux")]
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 #[cfg(target_os = "linux")]
@@ -128,6 +127,31 @@ pub fn initiate_push(
         PUSH_HELLO
     };
     negotiate(input, output, hello, request, ACCEPTED)
+}
+
+pub(crate) fn import_hello(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    write_frame(output, IMPORT)?;
+    check_hello(&read_frame(input)?, IMPORT)
+}
+
+pub(crate) fn import_response(
+    input: &mut impl Read,
+) -> io::Result<(
+    crate::account_format::Access,
+    crate::account_format::PushPrincipals,
+)> {
+    use crate::account_format::{Access, PushPrincipals};
+    let frame = read_frame(input)?;
+    let Some((&mode, raw)) = frame.split_first() else {
+        return Err(invalid("empty configuration"));
+    };
+    let access = match mode {
+        1 => Access::Read,
+        2 => Access::Create,
+        3 => Access::ReadCreate,
+        _ => return Err(invalid("invalid access")),
+    };
+    Ok((access, PushPrincipals::decode(raw)?))
 }
 
 const NO_ACCOUNT: u8 = 10;
@@ -302,6 +326,40 @@ fn write_frame(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::account_format::{Access, PushPrincipals};
+
+    fn response(body: &[u8]) -> io::Result<(Access, PushPrincipals)> {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, body)?;
+        import_response(&mut frame.as_slice())
+    }
+
+    #[test]
+    fn import_response_rejects_malformed_configuration() {
+        let ids = [[1; 16], [2; 16]].concat();
+        for body in [
+            vec![],
+            [&[0][..], &ids].concat(),
+            [&[4][..], &ids].concat(),
+            [&[1][..], &ids[..16]].concat(),
+            [&[1][..], &ids, &[0]].concat(),
+            [&[1][..], &[0; 16], &[2; 16]].concat(),
+            [&[1][..], &[1; 16], &[1; 16]].concat(),
+        ] {
+            let Err(error) = response(&body) else {
+                panic!("accepted {body:?}");
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{body:?}");
+        }
+        let (access, ids) = response(&[&[3][..], &ids].concat()).unwrap();
+        assert_eq!(access, Access::ReadCreate);
+        assert_eq!((ids.initiator, ids.agent), ([1; 16], [2; 16]));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
