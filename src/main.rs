@@ -1,7 +1,5 @@
 #[cfg(any(target_os = "linux", windows))]
 use lucifer_xfer::recovery::reconcile::Direction;
-#[cfg(all(windows, test))]
-use lucifer_xfer::windows_volume::ResumePullError as PullReceiveError;
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
     control::{self, Operation, progress::Transfer},
@@ -12,6 +10,11 @@ use lucifer_xfer::{
         batch::Attempt,
         publication::linux::{FinishError, receiver::ReceiveNewError as PullReceiveError},
     },
+};
+#[cfg(all(windows, test))]
+use lucifer_xfer::{
+    manifest::Digest,
+    windows_volume::{NewPullError, ResumePullError as PullReceiveError},
 };
 use lucifer_xfer::{valid_alias, valid_name};
 #[cfg(target_os = "linux")]
@@ -1066,6 +1069,23 @@ fn complete(pending: &PendingJob, failure: Option<&str>) -> ExitCode {
     )
 }
 
+#[cfg(all(windows, test))]
+fn write_new_pull_completion(
+    output: &mut impl Write,
+    job: u128,
+    result: Result<(Digest, std::io::Result<()>), NewPullError>,
+) -> Result<ExitCode, NewPullError> {
+    let (digest, failure) = match result {
+        Ok((digest, Ok(()))) => (digest, None),
+        Ok((digest, Err(_))) => (digest, Some("SSH shutdown failed after completion")),
+        Err(NewPullError::Published { digest, .. }) => {
+            (digest, Some("cannot send pull completion"))
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(write_completion(output, job, &digest, failure))
+}
+
 #[cfg(any(target_os = "linux", all(windows, test)))]
 fn write_completion(
     output: &mut impl Write,
@@ -1150,4 +1170,55 @@ fn pull_completion_reports_confirmed_publication_and_returns_other_errors() {
         let returned = pull_completion(Err(result)).expect_err("not completed");
         assert_eq!(format!("{returned:?}"), expected);
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn new_pull_reports_the_verified_digest_only_after_publication() {
+    use lucifer_xfer::recovery::checkpoint::publication::{Error, StdioError};
+    use std::io::ErrorKind;
+
+    for (result, hex, warning, code) in [
+        (Ok(([0xab; 32], Ok(()))), "ab", "", 0),
+        (
+            Ok(([0xcd; 32], Err(ErrorKind::BrokenPipe.into()))),
+            "cd",
+            "xfer: SSH shutdown failed after completion\n",
+            4,
+        ),
+        (
+            Err(NewPullError::Published {
+                digest: [0xef; 32],
+                source: ErrorKind::WriteZero.into(),
+            }),
+            "ef",
+            "xfer: cannot send pull completion\n",
+            4,
+        ),
+    ] {
+        let mut output = Vec::new();
+        assert_eq!(
+            write_new_pull_completion(&mut output, 42, result).unwrap(),
+            ExitCode::from(code)
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "xfer: completed: job {:032x} blake3:{}\n{warning}",
+                42,
+                hex.repeat(32)
+            )
+        );
+    }
+
+    let mut output = Vec::new();
+    let error = NewPullError::Commit(StdioError::Publication(Error::PublishedUncertain(
+        ErrorKind::StorageFull.into(),
+    )));
+    assert!(matches!(
+        write_new_pull_completion(&mut output, 42, Err(error)),
+        Err(NewPullError::Commit(StdioError::Publication(Error::PublishedUncertain(source))))
+            if source.kind() == ErrorKind::StorageFull
+    ));
+    assert!(output.is_empty());
 }
