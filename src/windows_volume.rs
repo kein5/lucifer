@@ -739,7 +739,7 @@ mod native {
         pub fn started_push<'a>(
             &'a self,
             source: &'a job_format::WindowsPushSource,
-            alias: &str,
+            alias: &'a str,
             principals: crate::push_binding::Principals<'_>,
             remote: &'a str,
             expected: Option<crate::manifest::Digest>,
@@ -758,6 +758,8 @@ mod native {
                 plan,
                 remote,
                 source,
+                account: self.index.account,
+                alias,
             })
         }
 

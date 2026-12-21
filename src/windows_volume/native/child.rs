@@ -2788,7 +2788,8 @@ mod tests {
             job.started_push(&source, "host", principals, "out/file", None),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
-        let resume = |staged: bool| {
+        use crate::recovery::checkpoint::confirmation::QueryResult::{Receipt, Staging};
+        let resume = |reply| {
             let query = job
                 .started_push(&source, "host", principals, "in/file", None)
                 .unwrap();
@@ -2804,12 +2805,14 @@ mod tests {
             };
             frame(1, vec![0]);
             frame(1, [b"PRNT".as_slice(), &[7; 16]].concat());
-            if staged {
-                for number in [3, 4] {
-                    frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+            match reply {
+                Some(Staging) => {
+                    for number in [3, 4] {
+                        frame(number, [b"STAG".as_slice(), &binding.manifest_id].concat());
+                    }
                 }
-            } else {
-                frame(3, [b"DONE".as_slice(), &[7; 32]].concat());
+                Some(Receipt) => frame(3, [b"DONE".as_slice(), &[7; 32]].concat()),
+                None => {}
             }
 
             let mut sent = Vec::new();
@@ -2817,10 +2820,14 @@ mod tests {
             assert_eq!(&sent[54..62], b"\x03in/file");
             result
         };
-        resume(false).unwrap();
+        assert!(matches!(
+            resume(None),
+            Err(crate::sender::windows::StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        resume(Some(Receipt)).unwrap();
         fs::write(path.join("missing"), b"new").unwrap();
         assert!(matches!(
-            resume(true),
+            resume(Some(Staging)),
             Err(crate::sender::windows::StdioError::Source(
                 crate::sender::SourceError::Changed
             ))
