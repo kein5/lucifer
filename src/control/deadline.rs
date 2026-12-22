@@ -27,7 +27,7 @@
 
 use crate::{layout::Layout, ssh::Stage};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{self, Read, Write},
     rc::Rc,
     sync::mpsc,
@@ -149,6 +149,7 @@ impl AgentClock {
         let mut output = output;
         let reader = Helper::spawn("agent stdin", move |buffer| input.read(buffer))?;
         let writer = Helper::spawn("agent stdout", move |buffer| output.write(buffer))?;
+        let writer = Rc::new(RefCell::new(writer));
         Ok((Input(reader, self.clone()), Output(writer, self.clone())))
     }
 }
@@ -182,7 +183,9 @@ impl Read for Input {
     }
 }
 
-pub(super) struct Output(Helper, AgentClock);
+/// Clones write to the same pipe, one whole call at a time.
+#[derive(Clone)]
+pub(super) struct Output(Rc<RefCell<Helper>>, AgentClock);
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -192,6 +195,7 @@ impl Write for Output {
         let (stage, deadline) = self.1.next();
         let len = buf.len().min(STEP);
         self.0
+            .borrow_mut()
             .run(len, |bytes| bytes.copy_from_slice(&buf[..len]), deadline)
             .map(|(_, written)| written)
             .map_err(|error| label(stage, error))

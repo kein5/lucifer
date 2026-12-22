@@ -140,7 +140,7 @@ fn revalidate_ranges(
         let intact = read as u64 == len
             && Some(blake3::hash(&buffer).as_bytes()) == manifest.chunk_digest(index);
         map.set(index, intact);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         crate::control::progress::worked(read as u64)?;
     }
     persist(&mut (0..layout.count()).filter(|&index| map.has(index)))?;

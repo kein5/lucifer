@@ -3,7 +3,6 @@
 //! A nonzero u32 BE length prefixes data. Zero introduces the 40-byte
 //! request identity and cumulative u64 BE work count, never a heartbeat.
 use super::*;
-#[cfg(target_os = "linux")]
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
@@ -119,6 +118,17 @@ pub(crate) fn worked(bytes: u64) -> io::Result<()> {
     })
 }
 
+#[cfg(windows)]
+thread_local! {static METER:RefCell<Option<(Meter,deadline::Output)>>=const {RefCell::new(None)};}
+
+#[cfg(windows)]
+pub(crate) fn worked(bytes: u64) -> io::Result<()> {
+    METER.with_borrow_mut(|slot| match slot {
+        Some((meter, output)) => meter.worked(bytes, output, Instant::now),
+        None => Ok(()),
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub fn serve_cli() -> Result<(), AgentError> {
     let mut input = io::stdin().lock();
@@ -157,6 +167,9 @@ pub fn serve_cli() -> Result<(), AgentError> {
 /// After the CONF of a pull only the wait for DONE remains. A
 /// push stays in the transfer stage, except that a resumed push waits for
 /// its source after STAG 4.
+///
+/// `work` must be a clone of the timed output behind `output`. Only a push
+/// uses it, for the work records of the bytes it rehashes or reads back.
 #[cfg(windows)]
 pub(super) fn serve_transfer(
     mut input: impl Read,
@@ -164,6 +177,7 @@ pub(super) fn serve_transfer(
     open: impl FnOnce() -> windows::OpenProfile,
     transfer: Transfer,
     clock: &deadline::AgentClock,
+    work: Option<deadline::Output>,
 ) -> Result<(), AgentError> {
     use crate::sender::{Sent, windows::RootedSource};
     use crate::ssh::Stage;
@@ -209,7 +223,13 @@ pub(super) fn serve_transfer(
         };
         write_frame(&mut records, &reply(attempt, ACCEPTED))?;
         let expected = request.expected;
-        return match request.operation {
+        let meter = Meter {
+            attempt,
+            total: 0,
+            last: None,
+        };
+        METER.set(work.map(|output| (meter, output)));
+        let result = match request.operation {
             Operation::QueryPush => destination
                 .answer_query_then(expected, attempt, &mut input, &mut records, |layout| {
                     clock.await_source(layout)
@@ -219,6 +239,8 @@ pub(super) fn serve_transfer(
                 .receive_over_stdio(expected, attempt, &mut input, &mut records)
                 .map_err(AgentError::Push),
         };
+        METER.set(None);
+        return result;
     }
     let root = match chain.open_pull_root(&account) {
         Ok(Some(root)) => root,
@@ -467,6 +489,7 @@ mod tests {
                 || Err(failure),
                 Transfer::Pull,
                 &clock,
+                None,
             )
             .unwrap_err();
             assert!(matches!(error, AgentError::Prepare(e) if e.kind() == ErrorKind::NotFound));
@@ -489,6 +512,7 @@ mod tests {
             || Err(ProfileError::MissingAgentDirectory),
             Transfer::Pull,
             &clock,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.into_exchange().kind(), ErrorKind::WriteZero);

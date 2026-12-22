@@ -4586,13 +4586,13 @@ pub(super) mod tests {
         create_private_file(root.as_handle(), "data", &account)?.write_all(payload)?;
         drop(root);
         let (input, output) = crate::windows_pipe::agent_stdio()?;
-        crate::control::serve_from(input, output, || Ok((account, chain))).unwrap();
+        crate::control::serve_like_cli(input, output, || Ok((account, chain))).unwrap();
         Ok(())
     }
 
     pub(crate) fn serve_test_push(profile: &Path) -> io::Result<()> {
         let (input, output) = crate::windows_pipe::agent_stdio()?;
-        crate::control::serve_from(input, output, || open_test_profile(profile)).unwrap();
+        crate::control::serve_like_cli(input, output, || open_test_profile(profile)).unwrap();
         Ok(())
     }
 
@@ -6078,6 +6078,143 @@ pub(super) mod tests {
             );
         }
         assert_eq!(names(&root)?, [".lucifer", "hashed", "new"]);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_reports_work_before_each_result_of_verifying_a_push() -> io::Result<()> {
+        use super::super::{ProfilePath, ReceivePushError};
+        use crate::{
+            account_format::Access,
+            control::{AgentError, progress::Decoder, serve_like_cli},
+            manifest::{Manifest, wire},
+            push_binding::{self, Principals},
+            recovery::checkpoint::batch::Attempt,
+            sender::windows::RootedSource,
+        };
+
+        let scratch = Scratch::new("agent-push-work");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::Create), || Ok(()))?
+            .ids;
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let root = path.join(".xfer-agent").join("root");
+        let local = scratch.open();
+        let planned = RootedSource::plan(local.as_handle(), "dir/file.txt", None)
+            .unwrap()
+            .canonical()
+            .to_vec();
+        let manifest = Manifest::parse(&planned, None).unwrap();
+        let digest = *blake3::hash(b"contents").as_bytes();
+        let control = |attempt: Attempt, number: u64, tag: &[u8; 4], value: [u8; 32]| {
+            let mut frame = 76u32.to_be_bytes().to_vec();
+            frame.extend(attempt.job.to_be_bytes());
+            frame.extend(attempt.nonce.to_be_bytes());
+            frame.extend(number.to_be_bytes());
+            frame.extend(tag);
+            frame.extend(value);
+            frame
+        };
+        let outer = b"\0\0\0\x06XFER\x01\x15";
+        let wire_file = scratch.0.join("wire");
+        let serve = |attempt: Attempt, operation: u8, name: &str, frames: &[&[u8]]| {
+            let mut request = attempt.job.to_be_bytes().to_vec();
+            request.extend(attempt.nonce.to_be_bytes());
+            request.extend(1u64.to_be_bytes());
+            request.push(operation);
+            request.extend(name.as_bytes());
+            let mut input = [outer.as_slice(), b"\0\0\0\x06XFER\x01\x05"].concat();
+            input.extend((request.len() as u32).to_be_bytes());
+            input.extend(request);
+            let unanswered = push_binding::initiate(
+                attempt,
+                principals,
+                b"D:/source",
+                &mut io::empty(),
+                &mut input,
+            );
+            assert!(unanswered.is_err());
+            wire::write(&mut input, attempt, 2, &manifest)?;
+            input.extend(frames.concat());
+
+            let output = File::create(&wire_file)?;
+            let result = serve_like_cli(io::Cursor::new(input), output, || open_test_profile(path));
+            let recorded = fs::read(&wire_file)?;
+            let mut records = recorded.strip_prefix(outer).unwrap();
+            let mut decoder = Decoder::new(attempt);
+            let mut work = Vec::new();
+            let mut decoded = Vec::new();
+            while !records.is_empty() {
+                let mut buf = [0; 256];
+                let n = decoder.read(&mut records, &mut buf, || work.push(decoded.len()))?;
+                assert_ne!(n, 0);
+                decoded.extend_from_slice(&buf[..n]);
+            }
+            assert!(decoder.at_boundary());
+            let after_work = work
+                .iter()
+                .map(|&at| decoded[at..].to_vec())
+                .collect::<Vec<_>>();
+            Ok::<_, io::Error>((result, after_work))
+        };
+        let chunk = |attempt: Attempt| {
+            let mut reply = attempt.job.to_be_bytes().to_vec();
+            reply.extend(attempt.nonce.to_be_bytes());
+            reply.extend(1u64.to_be_bytes());
+            reply.extend(0u32.to_be_bytes());
+            reply.extend(8u32.to_be_bytes());
+            reply.extend(b"contents");
+            reply
+        };
+        let start = |attempt, number| control(attempt, number, b"STRT", manifest.id());
+        let confirm = |attempt, number| control(attempt, number, b"CONF", manifest.id());
+        let done = |attempt, number| control(attempt, number, b"DONE", digest);
+
+        let new = Attempt { job: 1, nonce: 2 };
+        let (received, after_work): (_, Vec<Vec<u8>>) = serve(
+            new,
+            1,
+            "new",
+            &[&start(new, 3), &chunk(new), &confirm(new, 4)],
+        )?;
+        received.unwrap();
+        assert_eq!(after_work, [done(new, 4)]);
+        assert_eq!(fs::read(root.join("new"))?, b"contents");
+
+        let query = Attempt { job: 1, nonce: 3 };
+        let (answered, after_work) = serve(query, 3, "new", &[])?;
+        answered.unwrap();
+        assert_eq!(after_work, [done(query, 3)]);
+
+        let stopped = Attempt { job: 2, nonce: 4 };
+        let (received, after_work) =
+            serve(stopped, 1, "staged", &[&start(stopped, 3), &chunk(stopped)])?;
+        assert!(matches!(
+            received,
+            Err(AgentError::Push(ReceivePushError::Commit(_)))
+        ));
+        assert!(after_work.is_empty());
+        assert!(!root.join("staged").try_exists()?);
+
+        let resume = Attempt { job: 2, nonce: 5 };
+        let (resumed, after_work) = serve(
+            resume,
+            3,
+            "staged",
+            &[&start(resume, 4), &confirm(resume, 5)],
+        )?;
+        resumed.unwrap();
+        let staged = control(resume, 4, b"STAG", manifest.id());
+        assert!(after_work[0].starts_with(&staged));
+        assert!(after_work[0].ends_with(&done(resume, 5)));
+        assert!(after_work[1..].iter().all(|rest| *rest == done(resume, 5)));
+        assert_eq!(fs::read(root.join("staged"))?, b"contents");
         Ok(())
     }
 
