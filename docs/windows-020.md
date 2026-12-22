@@ -33,12 +33,16 @@ feature in the inner greeting without sending another greeting.
 The Windows agent gives every read and write of its pipes a deadline. A
 helper thread for each pipe makes the blocking call. The agent allows 30
 seconds for the first greeting. Import, inspect and base requests must
-then finish within another 30 seconds. A pull or a push gets those 30 seconds until
-its request arrives. After that each read or write gets 120 seconds. Once
-the agent has sent CONF, it waits for DONE for 120 seconds plus one second
-for each chunk, because the receiver reads the file back before it answers
-and sends nothing meanwhile. A timeout fails like any other pipe error and
-keeps the existing exit codes. The Linux agent sets no deadlines.
+then finish within another 30 seconds. A pull or a push gets those 30
+seconds until its request arrives. After that each read or write gets 120
+seconds. Once the agent has sent the CONF of a pull, it waits for DONE for
+120 seconds plus one second for each chunk, because the receiver reads the
+file back before it answers and sends nothing meanwhile. The sender of a
+resumed push is silent in the same way. After STAG 4 it plans its source
+again, which reads the whole file. The agent waits for its next bytes for
+120 seconds plus one second for each chunk. Then each read or write gets
+120 seconds again. A timeout fails like any other pipe error and keeps the
+existing exit codes. The Linux agent sets no deadlines.
 Linux and Windows share progress negotiation and record decoding.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.

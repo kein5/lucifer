@@ -85,6 +85,21 @@ pub(crate) fn serve_with_short_stage(
     serve_pipes(input, output, open, &AgentClock::short(stage, limit))
 }
 
+/// Serve over pipes like the CLI agent, but let the transfer stage last
+/// only `limit`. Each chunk adds `per_chunk` to a wait in which the peer
+/// reads the whole file.
+#[cfg(test)]
+pub(crate) fn serve_with_short_transfer(
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    open: impl FnOnce() -> OpenProfile,
+    limit: std::time::Duration,
+    per_chunk: std::time::Duration,
+) -> Result<(), AgentError> {
+    let clock = AgentClock::short(Stage::Transfer, limit).with_per_chunk(per_chunk);
+    serve_pipes(input, output, open, &clock)
+}
+
 /// Serve one exchange and tell `clock` where it stands. The greeting stage
 /// ends with the first frame. Import, inspect and base requests finish in
 /// the response stage. The caller times `input` and `output` with `clock`.

@@ -152,8 +152,10 @@ pub fn serve_cli() -> Result<(), AgentError> {
 }
 
 /// The response stage ends when the request has been read. The transfer
-/// stage then covers planning records, the reply, the manifest and chunks.
-/// After CONF only the wait for DONE remains.
+/// stage then covers planning records, the reply, the manifest and chunks
+/// of a pull. After CONF only the wait for DONE remains. A push stays in
+/// the transfer stage, except that a resumed push waits for its source
+/// after STAG 4.
 #[cfg(windows)]
 pub(super) fn serve_transfer(
     mut input: impl Read,
@@ -208,7 +210,9 @@ pub(super) fn serve_transfer(
         let expected = request.expected;
         return match request.operation {
             Operation::QueryPush => destination
-                .answer_query_over_stdio(expected, attempt, &mut input, &mut records)
+                .answer_query_then(expected, attempt, &mut input, &mut records, |layout| {
+                    clock.await_source(layout)
+                })
                 .map_err(AgentError::Query),
             _ => destination
                 .receive_over_stdio(expected, attempt, &mut input, &mut records)
