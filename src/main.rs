@@ -447,7 +447,7 @@ fn remote(value: &OsStr) -> Option<(&str, &str)> {
 
 #[cfg(windows)]
 fn agent_failure(error: control::AgentError) -> ExitCode {
-    use control::AgentError::{Denied, Exchange, Plan, Prepare, Transfer};
+    use control::AgentError::{Denied, Exchange, Plan, Prepare, Push, Query, Transfer};
     match error {
         Exchange(error) if control::is_unsupported_hello(&error) => {
             diagnostic(8, "unsupported SSH agent protocol")
@@ -457,6 +457,52 @@ fn agent_failure(error: control::AgentError) -> ExitCode {
         Prepare(_) => diagnostic(9, "cannot prepare transfer"),
         Plan(error) => source_failure(error, "pull"),
         Transfer(error) => sender_failure(error, "pull"),
+        Push(error) => {
+            let (code, message) = agent_push_diagnostic(&error);
+            diagnostic(code, message)
+        }
+        Query(error) => {
+            let (code, message) = agent_query_diagnostic(&error);
+            diagnostic(code, message)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn agent_push_diagnostic(
+    error: &lucifer_xfer::windows_volume::ReceivePushError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::{manifest::wire::ReadError, windows_volume::ReceivePushError::*};
+
+    match error {
+        Binding(_) | Start(_) | Manifest(ReadError::Io(_)) => (4, PUSH.exchange),
+        Manifest(_) => (5, "invalid push manifest"),
+        Create(e) => local_diagnostic(&PUSH, e.kind(), PUSH.store),
+        Receive(e) => receive_diagnostic(&PUSH, e),
+        Commit(e) => commit_diagnostic(&PUSH, e),
+    }
+}
+
+#[cfg(windows)]
+fn agent_query_diagnostic(
+    error: &lucifer_xfer::windows_volume::QueryPushError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::{
+        manifest::wire::ReadError, recovery::RecoveryError, windows_volume::QueryPushError::*,
+    };
+    use std::io::ErrorKind;
+
+    match error {
+        Binding(_) | Manifest(ReadError::Io(_)) => (4, PUSH.exchange),
+        Manifest(_) => (5, "invalid push manifest"),
+        Resume(RecoveryError::Io(e))
+            if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) =>
+        {
+            (7, "unknown: insufficient space for push recovery")
+        }
+        Query(_) | Exchange(_) | Resume(_) => (4, "unknown: push result unconfirmed"),
+        Receive(e) => receive_diagnostic(&PUSH, e),
+        Commit(e) => commit_diagnostic(&PUSH, e),
     }
 }
 
@@ -671,6 +717,17 @@ const PULL: Wording = Wording {
 };
 
 #[cfg(windows)]
+const PUSH: Wording = Wording {
+    exchange: "push exchange failed",
+    store: "cannot store push",
+    verification: "push verification failed",
+    conflict: "push destination conflict",
+    unconfirmed: "unknown: push completion unconfirmed",
+    uncertain: "push published with uncertain durability",
+    unsent: "push published but cannot send completion",
+};
+
+#[cfg(windows)]
 fn receive_diagnostic(
     words: &Wording,
     error: &lucifer_xfer::recovery::checkpoint::batch::ReceiveError,
@@ -770,6 +827,74 @@ fn pull_handshake_keeps_refusals_and_separates_unsupported_hello() {
             new_pull_diagnostic(&Handshake(error)),
             (4, "SSH agent exchange failed")
         );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn agent_exits_with_the_codes_a_push_sender_reads() {
+    use lucifer_xfer::{
+        recovery::{
+            RecoveryError,
+            checkpoint::{
+                batch::ReceiveError,
+                publication::{Error, StdioError},
+            },
+        },
+        windows_volume::{QueryPushError, ReceivePushError},
+    };
+    use std::io::ErrorKind;
+
+    let full = || std::io::Error::from(ErrorKind::StorageFull);
+    let taken = || std::io::Error::from(ErrorKind::AlreadyExists);
+    for (error, expected) in [
+        (
+            ReceivePushError::Create(taken()),
+            (6, "push destination conflict"),
+        ),
+        (
+            ReceivePushError::Create(ErrorKind::WouldBlock.into()),
+            (6, "push destination conflict"),
+        ),
+        (ReceivePushError::Create(full()), (7, "insufficient space")),
+        (
+            ReceivePushError::Receive(ReceiveError::Checkpoint(ErrorKind::QuotaExceeded.into())),
+            (7, "insufficient space"),
+        ),
+        (
+            ReceivePushError::Commit(StdioError::Publication(Error::Conflict(taken()))),
+            (6, "push destination conflict"),
+        ),
+        (
+            ReceivePushError::Commit(StdioError::Published(ErrorKind::BrokenPipe.into())),
+            (4, "push published but cannot send completion"),
+        ),
+        (
+            ReceivePushError::Start(ErrorKind::UnexpectedEof.into()),
+            (4, "push exchange failed"),
+        ),
+    ] {
+        assert_eq!(agent_push_diagnostic(&error), expected, "{error:?}");
+    }
+    for (error, expected) in [
+        (
+            QueryPushError::Resume(RecoveryError::Io(full())),
+            (7, "unknown: insufficient space for push recovery"),
+        ),
+        (
+            QueryPushError::Resume(RecoveryError::Io(taken())),
+            (4, "unknown: push result unconfirmed"),
+        ),
+        (
+            QueryPushError::Query(Error::Conflict(taken())),
+            (4, "unknown: push result unconfirmed"),
+        ),
+        (
+            QueryPushError::Receive(ReceiveError::Checkpoint(full())),
+            (7, "insufficient space"),
+        ),
+    ] {
+        assert_eq!(agent_query_diagnostic(&error), expected, "{error:?}");
     }
 }
 

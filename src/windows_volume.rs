@@ -3,7 +3,7 @@
 //! before using a child for transfer (docs/windows-020.md, Resolve steps 1, 3 and 4).
 
 #[cfg(all(windows, test))]
-pub(crate) use native::serve_test_pull;
+pub(crate) use native::{serve_test_pull, serve_test_push};
 
 mod capacity;
 mod listing;
@@ -75,7 +75,7 @@ fn file_identity(volume_serial: u64, file_id: [u8; 16], internal: u64) -> Option
 #[cfg(windows)]
 mod native {
     #[cfg(test)]
-    pub(crate) use child::tests::serve_test_pull;
+    pub(crate) use child::tests::{serve_test_pull, serve_test_push};
     mod agent_push;
     mod child;
     mod new_pull;
