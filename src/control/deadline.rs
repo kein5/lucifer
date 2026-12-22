@@ -27,7 +27,7 @@
 
 use crate::{layout::Layout, ssh::Stage};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{self, Read, Write},
     rc::Rc,
     sync::mpsc,
@@ -149,6 +149,7 @@ impl AgentClock {
         let mut output = output;
         let reader = Helper::spawn("agent stdin", move |buffer| input.read(buffer))?;
         let writer = Helper::spawn("agent stdout", move |buffer| output.write(buffer))?;
+        let writer = Rc::new(RefCell::new(writer));
         Ok((Input(reader, self.clone()), Output(writer, self.clone())))
     }
 }
@@ -182,7 +183,8 @@ impl Read for Input {
     }
 }
 
-pub(super) struct Output(Helper, AgentClock);
+#[derive(Clone)]
+pub(super) struct Output(Rc<RefCell<Helper>>, AgentClock);
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -192,6 +194,7 @@ impl Write for Output {
         let (stage, deadline) = self.1.next();
         let len = buf.len().min(STEP);
         self.0
+            .borrow_mut()
             .run(len, |bytes| bytes.copy_from_slice(&buf[..len]), deadline)
             .map(|(_, written)| written)
             .map_err(|error| label(stage, error))
@@ -370,15 +373,18 @@ mod tests {
         let error = within_watchdog(move || {
             let clock = AgentClock::short(Stage::Transfer, SOON);
             let (_input, mut output) = clock.open(agent_input, agent_output).unwrap();
+            let mut clone = output.clone();
             clock.begin(Stage::Transfer);
             // The peer never reads, so the pipe fills and a write blocks.
             let bytes = vec![7; 4 * STEP];
-            loop {
+            let error = loop {
                 match output.write(&bytes) {
                     Ok(written) => assert!(written != 0 && written <= STEP),
                     Err(error) => break error,
                 }
-            }
+            };
+            assert_eq!(clone.write(b"w").unwrap_err().kind(), ErrorKind::TimedOut);
+            error
         });
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "transfer progress timeout after 120s");
@@ -524,10 +530,16 @@ mod tests {
         assert_eq!(later, *b"later");
         assert_eq!(input.read(&mut [0])?, 0);
 
+        let mut clone = output.clone();
         output.write_all(&bytes)?;
+        clone.write_all(b"clone")?;
+        output.write_all(b"output")?;
         output.flush()?;
-        drop(output);
-        assert_eq!(peer.join().unwrap()?, bytes);
+        drop((output, clone));
+        assert_eq!(
+            peer.join().unwrap()?,
+            [&bytes[..], b"clone", b"output"].concat()
+        );
         Ok(())
     }
 }

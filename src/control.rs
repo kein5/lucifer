@@ -47,7 +47,9 @@ use linux::{serve_hello, serve_request};
 #[cfg(windows)]
 pub use windows::{AgentError, serve};
 #[cfg(all(test, windows))]
-pub(crate) use windows::{serve_from, serve_with_short_stage, serve_with_short_transfer};
+pub(crate) use windows::{
+    serve_from, serve_like_cli, serve_with_short_stage, serve_with_short_transfer,
+};
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";

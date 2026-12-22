@@ -46,7 +46,7 @@ pub(super) fn readback(
         let len = (size + 1 - before).min(u64::from(crate::layout::CHUNK_SIZE));
         hash.update_reader(stage.take(len)).map_err(Error::Io)?;
         let read = hash.count() - before;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         crate::control::progress::worked(read).map_err(Error::Io)?;
         if read < len {
             break;

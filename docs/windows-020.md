@@ -52,8 +52,12 @@ Linux and Windows share progress negotiation and record decoding.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
 For a push request, the Windows agent refuses a missing destination parent
-with status 12 before it accepts request 1. It sends no progress records
-while it receives or verifies a push.
+with status 12 before it accepts request 1. While it serves a push, it
+sends progress records for the bytes that it reads to verify. It reads the
+final file before DONE 3, rehashes the recorded chunks before STAG 4 and
+reads back the stage before DONE 4 or DONE 5. It writes these records
+through the helper thread of its output pipe, under the same deadlines as
+its other writes. It sends none while it waits for chunks.
 `PushDestination::receive_over_stdio` receives a new
 push beneath the Windows agent root. It answers SRCE with PRNT for the
 configured principals and waits for STRT 3 before it locks the parent.
