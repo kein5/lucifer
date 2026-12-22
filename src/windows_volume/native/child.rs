@@ -5539,6 +5539,87 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn agent_checks_manifest_2_against_the_hash_in_the_push_request() -> io::Result<()> {
+        use super::super::{ProfilePath, QueryPushError, ReceivePushError};
+        use crate::{
+            account_format::Access,
+            control::{AgentError, serve_from},
+            manifest::{Manifest, wire},
+            push_binding::{self, Principals},
+            recovery::checkpoint::{batch::Attempt, publication},
+            sender::windows::RootedSource,
+        };
+
+        let scratch = Scratch::new("agent-push-hash");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::Create), || Ok(()))?
+            .ids;
+        let root = path.join(".xfer-agent").join("root");
+        let local = scratch.open();
+        let planned = RootedSource::plan(local.as_handle(), "dir/file.txt", None)
+            .unwrap()
+            .canonical()
+            .to_vec();
+        let manifest = Manifest::parse(&planned, None).unwrap();
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let serve = |operation: u8, expected: [u8; 32]| -> io::Result<_> {
+            let mut request = attempt.job.to_be_bytes().to_vec();
+            request.extend(attempt.nonce.to_be_bytes());
+            request.extend(1u64.to_be_bytes());
+            request.push(operation);
+            request.extend(expected);
+            request.extend(b"new");
+            let mut input = b"\0\0\0\x06XFER\x01\x35\0\0\0\x06XFER\x01\x25".to_vec();
+            input.extend((request.len() as u32).to_be_bytes());
+            input.extend(request);
+            let unanswered = push_binding::initiate(
+                attempt,
+                Principals {
+                    initiator: &ids.initiator,
+                    agent: &ids.agent,
+                },
+                b"D:/source",
+                &mut io::empty(),
+                &mut input,
+            );
+            assert!(unanswered.is_err());
+            wire::write(&mut input, attempt, 2, &manifest)?;
+            Ok(serve_from(input.as_slice(), io::sink(), || {
+                open_test_profile(path)
+            }))
+        };
+        let digest = *blake3::hash(b"contents").as_bytes();
+
+        assert!(matches!(
+            serve(1, [9; 32])?,
+            Err(AgentError::Push(ReceivePushError::Manifest(
+                wire::ReadError::Manifest(_)
+            )))
+        ));
+        assert!(matches!(
+            serve(1, digest)?,
+            Err(AgentError::Push(ReceivePushError::Start(e)))
+                if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            serve(3, [9; 32])?,
+            Err(AgentError::Query(QueryPushError::Manifest(
+                wire::ReadError::Manifest(_)
+            )))
+        ));
+        assert!(matches!(
+            serve(3, digest)?,
+            Err(AgentError::Query(QueryPushError::Query(publication::Error::Unknown(e))))
+                if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(names(&root)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn push_and_its_result_query_complete_over_agent_pipes() -> io::Result<()> {
         use super::super::ProfilePath;
         use crate::{
