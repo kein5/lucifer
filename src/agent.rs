@@ -164,22 +164,11 @@ impl AuthenticatedPush<'_> {
             return receipt.write(output, 3).map_err(query_error);
         }
         confirmation::write_staging(output, attempt, 3, &manifest).map_err(query_error)?;
-        let mut first = [0];
-        loop {
-            match input.read(&mut first) {
-                Ok(0) => return Ok(()),
-                Ok(_) => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(query_error(error)),
-            }
+        if !confirmation::read_start_or_eof(input, attempt, 4, manifest.id())
+            .map_err(query_error)?
+        {
+            return Ok(());
         }
-        confirmation::read_start(
-            &mut first.as_slice().chain(&mut *input),
-            attempt,
-            4,
-            manifest.id(),
-        )
-        .map_err(query_error)?;
         let receiver =
             recover_staging(destination, binding, &manifest, attempt.nonce).map_err(|error| {
                 match error {
