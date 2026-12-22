@@ -6219,6 +6219,155 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn agent_gives_up_on_a_sender_that_stops_reading_work_records() -> io::Result<()> {
+        use super::super::{ProfilePath, QueryPushError};
+        use crate::{
+            account_format::Access,
+            control::{AgentError, serve_with_short_transfer},
+            manifest::{Manifest, wire},
+            push_binding::{self, Principals},
+            recovery::{
+                checkpoint::{batch::Attempt, publication},
+                readback,
+            },
+            sender::windows::RootedSource,
+        };
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        // Long enough that only the stalled write can outlast it.
+        const LIMIT: Duration = Duration::from_secs(1);
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        /// The agent's output when the sender stops reading and the pipe is
+        /// full. Every record passes until a zero length introduces a work
+        /// record. That write blocks until the test drops the other end of
+        /// `stopped`.
+        struct StopsAtWork {
+            length: Vec<u8>,
+            data: usize,
+            stopped: mpsc::Receiver<()>,
+        }
+        impl Write for StopsAtWork {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                for &byte in bytes {
+                    if self.data != 0 {
+                        self.data -= 1;
+                        continue;
+                    }
+                    self.length.push(byte);
+                    if let Ok(length) = <[u8; 4]>::try_from(&self.length[..]) {
+                        self.length.clear();
+                        self.data = u32::from_be_bytes(length) as usize;
+                        if self.data == 0 {
+                            let _ = self.stopped.recv();
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                    }
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let scratch = Scratch::new("agent-push-work-stall");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::Create), || Ok(()))?
+            .ids;
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let root = path.join(".xfer-agent").join("root");
+        let local = scratch.open();
+        let source = RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
+        let planned = source.canonical().to_vec();
+        {
+            let (account, chain) = open_test_agent(path)?;
+            let destination = chain
+                .open_push_root(&account)?
+                .unwrap()
+                .destination("new")?;
+            let new = Attempt { job: 1, nonce: 2 };
+            let (received, sent) = push_to_agent(destination, source, principals, None, new)?;
+            received.unwrap();
+            sent?.1.unwrap();
+        }
+
+        // A result query makes the agent read the published file again. Its
+        // first work record comes before DONE 3.
+        let query = Attempt { job: 1, nonce: 3 };
+        let mut request = query.job.to_be_bytes().to_vec();
+        request.extend(query.nonce.to_be_bytes());
+        request.extend(1u64.to_be_bytes());
+        request.push(3);
+        request.extend(b"new");
+        let mut input = b"\0\0\0\x06XFER\x01\x15\0\0\0\x06XFER\x01\x05".to_vec();
+        input.extend((request.len() as u32).to_be_bytes());
+        input.extend(request);
+        let unanswered = push_binding::initiate(
+            query,
+            principals,
+            b"D:/source",
+            &mut io::empty(),
+            &mut input,
+        );
+        assert!(unanswered.is_err());
+        wire::write(
+            &mut input,
+            query,
+            2,
+            &Manifest::parse(&planned, None).unwrap(),
+        )?;
+
+        let (resume, stopped) = mpsc::channel();
+        let output = StopsAtWork {
+            length: Vec::new(),
+            data: 0,
+            stopped,
+        };
+        let profile = path.to_path_buf();
+        let (send, recv) = mpsc::channel();
+        let started = Instant::now();
+        thread::spawn(move || {
+            let open = || open_test_profile(&profile);
+            send.send(serve_with_short_transfer(
+                io::Cursor::new(input),
+                output,
+                open,
+                LIMIT,
+                Duration::ZERO,
+            ))
+        });
+        let error = recv
+            .recv_timeout(WATCHDOG)
+            .expect("the agent kept writing to a sender that stopped reading")
+            .unwrap_err();
+        assert!(started.elapsed() >= LIMIT, "{error:?}");
+        drop(resume);
+        assert!(
+            matches!(
+                &error,
+                AgentError::Query(QueryPushError::Query(publication::Error::Verification(
+                    readback::Error::Io(e)
+                ))) if e.kind() == io::ErrorKind::TimedOut
+                    && e.to_string() == "transfer progress timeout after 120s"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(root.join("new"))?, b"contents");
+        Ok(())
+    }
+
+    #[test]
     fn inspect_wire_answers_one_exact_hello_from_the_profile() -> io::Result<()> {
         use super::super::ProfilePath;
         use crate::{account_format::Access, control::serve_from};

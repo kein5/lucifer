@@ -374,15 +374,19 @@ mod tests {
         let error = within_watchdog(move || {
             let clock = AgentClock::short(Stage::Transfer, SOON);
             let (_input, mut output) = clock.open(agent_input, agent_output).unwrap();
+            let mut clone = output.clone();
             clock.begin(Stage::Transfer);
             // The peer never reads, so the pipe fills and a write blocks.
             let bytes = vec![7; 4 * STEP];
-            loop {
+            let error = loop {
                 match output.write(&bytes) {
                     Ok(written) => assert!(written != 0 && written <= STEP),
                     Err(error) => break error,
                 }
-            }
+            };
+            // The pipe is abandoned for a clone of the output too.
+            assert_eq!(clone.write(b"w").unwrap_err().kind(), ErrorKind::TimedOut);
+            error
         });
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "transfer progress timeout after 120s");
@@ -528,10 +532,16 @@ mod tests {
         assert_eq!(later, *b"later");
         assert_eq!(input.read(&mut [0])?, 0);
 
+        let mut clone = output.clone();
         output.write_all(&bytes)?;
+        clone.write_all(b"clone")?;
+        output.write_all(b"output")?;
         output.flush()?;
-        drop(output);
-        assert_eq!(peer.join().unwrap()?, bytes);
+        drop((output, clone));
+        assert_eq!(
+            peer.join().unwrap()?,
+            [&bytes[..], b"clone", b"output"].concat()
+        );
         Ok(())
     }
 }
