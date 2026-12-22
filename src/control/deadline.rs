@@ -80,8 +80,6 @@ impl AgentClock {
         Self::with(limits, Duration::ZERO)
     }
 
-    /// The same clock, except that each chunk adds `per_chunk` to a wait
-    /// in which the peer reads the whole file.
     #[cfg(test)]
     pub(super) fn with_per_chunk(mut self, per_chunk: Duration) -> Self {
         self.per_chunk = per_chunk;
