@@ -84,7 +84,7 @@ untested.
 4. Check out the same commit on both machines and run
    `cargo build --locked --release`. Put `target/release/xfer` on the
    `PATH` that a noninteractive SSH session gets. Do the same for `b3sum`.
-5. Keep 16 GiB free in each account. Step 12 needs up to 2 GiB more on the
+5. Keep 16 GiB free in each account. Step 12 needs up to 4 GiB more on the
    system drive of W.
 6. Keep one terminal open on each machine. Use bash on L. Use a Windows
    PowerShell console on W, not the ISE. Run `script hw-linux.log` on L and
@@ -709,32 +709,42 @@ $copy = 'mid'; $limit = 192MB; $filler = 96MB
        'create partition primary',
        'format quick fs=ntfs label=xfer-quota',
        'assign letter=Q' | Set-Content -Encoding ascii $commands
-   diskpart /s $commands
-   fsutil quota enforce Q:
-   fsutil quota modify Q: ($limit / 2) $limit "$env:COMPUTERNAME\$name"
-   fsutil quota query Q:
+   if ($limit -and -not [System.IO.Directory]::Exists('Q:\')) {
+       diskpart /s $commands
+       if ([System.IO.Directory]::Exists('Q:\')) {
+           fsutil quota enforce Q:
+           fsutil quota modify Q: ($limit / 2) $limit "$env:COMPUTERNAME\$name"
+           fsutil quota query Q:
+       }
+   }
    ```
 
-   The query must show that quotas are enforced, and it must list the
-   account with the limit in bytes, which is 201326592 for `192MB`.
+   The block runs `diskpart` only if `$limit` is set in this console and
+   `Q:` is free. It sets the quota only if `diskpart` made `Q:`. If the
+   query does not print, stop and find the cause. The query must show that
+   quotas are enforced, and it must list the account with the limit in
+   bytes. That is 201326592 for `192MB` and 1610612736 for `1536MB`. If
+   `fsutil` prints hexadecimal numbers, these are 0xc000000 and 0x60000000.
 2. Go back to the console of the disposable account. Make a private
-   directory on the volume, as in step 4, and read the free space that the
-   account sees. `$user` comes from step 4.
+   directory on the volume and read the free space that the account sees.
+   `$user` comes from step 4. Unlike step 4, this block writes only the
+   access list. The account owns a directory that it creates, and it may
+   lack the right to write the owner on a new volume.
 
    ```powershell
    $quotaDir = 'Q:\xfer-hw'
    New-Item -ItemType Directory $quotaDir | Out-Null
    $acl = Get-Acl -LiteralPath $quotaDir
-   $acl.SetOwner($user)
    $acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$user)", 'Access')
-   Set-Acl -LiteralPath $quotaDir -AclObject $acl
+   (Get-Item -LiteralPath $quotaDir).SetAccessControl($acl)
    Set-Location $quotaDir
    New-Object System.IO.DriveInfo 'Q' | Select-Object AvailableFreeSpace, TotalFreeSpace
    ```
 
    `AvailableFreeSpace` must not exceed the limit. `TotalFreeSpace` must be
    above 3 GiB, which is 3221225472. If the two are equal, the quota does
-   not hold for this account. Record that as a failure and end this step.
+   not hold for this account. Record that as a failure, run
+   `Set-Location $dir` and end this step.
 3. Pull a file that fits.
 
    ```powershell
@@ -773,17 +783,24 @@ $copy = 'mid'; $limit = 192MB; $filler = 96MB
    Expect exit code 7 after `xfer: job JOB` and `xfer: insufficient space`.
    `wl-quota-cut.bin` must be absent. One `.lucifer-partial-` file must
    remain. Record its size. If the list shows no `.lucifer-partial-` file,
-   compare the last line of the copy with this table. A row that matches
-   means that the filler missed the copy.
+   compare the last line of the copy with this table. A row matches only
+   with its sign. A row that matches means that the filler missed the
+   copy.
 
-   | Line | Exit | Miss | Next delay |
-   | --- | --- | --- | --- |
-   | `xfer: insufficient space` | 7 | the filler came before staging | longer |
-   | `xfer: completed: job JOB blake3:DIGEST` | 0 | the filler came too late, and `Add-Filler` can print an error | shorter |
+   | Line | Exit | Sign | Miss | Next delay |
+   | --- | --- | --- | --- | --- |
+   | `xfer: insufficient space` | 7 | `Get-ChildItem -Force .lucifer` lists no `job-JOB` for this job | the filler came before staging | longer |
+   | `xfer: completed: job JOB blake3:DIGEST` | 0 | `Add-Filler` printed an error and `filler.bin` has 0 bytes | the filler came too late | shorter |
 
-   After a miss, remove `filler.bin` and the completed copy. Start again
+   Record a row without its sign as a failure. A copy that completes
+   although the filler fit shows that the quota did not stop the copy. A
+   missing stage file with `job-JOB` present shows that the stage was lost.
+
+   After a miss, remove `filler.bin` and any completed copy. Start again
    with a fresh name and the delay of that row. Use the fresh name in items
-   6 and 7 too.
+   6 and 7 too. If the first row matches three times in a row although the
+   delay grew each time, record a failure. `xfer` may then fail before the
+   filler runs.
 6. Leave the filler in place and repeat the copy.
 
    ```powershell
@@ -819,7 +836,11 @@ $copy = 'mid'; $limit = 192MB; $filler = 96MB
 
 Record any other line as a failure. The line `xfer: cannot store pull` with
 exit code 9 means that Windows reported the quota with an error that `xfer`
-does not count as missing space.
+does not count as missing space. In item 6 that error shows as
+`xfer: unknown: pull completion unconfirmed` with exit code 4.
+
+If this step ends before the `Set-Location $dir` of item 7, run that
+command in the console of the disposable account before step 13.
 
 ## Step 13: read-only policy
 
