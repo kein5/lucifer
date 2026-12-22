@@ -124,7 +124,7 @@ fn resume_requires_fresh_staging_before_reopening_and_rejects_a_changed_source()
 }
 
 #[test]
-fn pull_gives_notice_after_conf_and_before_reading_done() -> io::Result<()> {
+fn pull_gives_notice_after_the_manifest_and_again_after_conf() -> io::Result<()> {
     use crate::{chunk, manifest::wire, recovery::checkpoint::batch::Request};
     use std::cell::{Cell, RefCell};
 
@@ -178,12 +178,17 @@ fn pull_gives_notice_after_conf_and_before_reading_done() -> io::Result<()> {
             3,
             &mut Counted(&input, &consumed),
             &mut Shared(&sent),
-            || notices.push((consumed.get(), sent.borrow().len())),
+            |point| notices.push((point, consumed.get(), sent.borrow().len())),
         );
         let sent = sent.into_inner();
+        // The first notice, with the manifest as the only bytes sent and no
+        // request read.
+        let mut after_manifest = &sent[..];
+        wire::read(&mut after_manifest, attempt, 2, None).unwrap();
+        let manifest_sent = (Sent::Manifest, 0, sent.len() - after_manifest.len());
         if input.is_empty() {
             // No end frame arrived, so CONF was never sent.
-            assert!(notices.is_empty());
+            assert_eq!(notices, [manifest_sent]);
             assert!(matches!(
                 result,
                 Err(StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))
@@ -191,8 +196,9 @@ fn pull_gives_notice_after_conf_and_before_reading_done() -> io::Result<()> {
             ));
             continue;
         }
-        // One notice, with CONF as the last bytes sent and DONE still unread.
-        assert_eq!(notices, [(requests.len(), sent.len())]);
+        // The second notice, with CONF as the last bytes sent and DONE still unread.
+        let conf_sent = (Sent::Conf, requests.len(), sent.len());
+        assert_eq!(notices, [manifest_sent, conf_sent]);
         let mut replies = &sent[..];
         let canonical = wire::read(&mut replies, attempt, 2, None).unwrap();
         let manifest = Manifest::parse(&canonical, None).unwrap();

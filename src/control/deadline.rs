@@ -19,6 +19,11 @@
 //! plans its source again, which reads the whole file, before it sends
 //! anything. That wait gets the same limit and ends with the sender's
 //! next bytes.
+//!
+//! So is the Windows receiver of a resumed pull. After manifest 2 it
+//! rehashes the chunks that its stage holds before it requests one. The
+//! agent cannot tell a resumed pull from a new one, so the first request of
+//! every pull gets that wait.
 
 use crate::{layout::Layout, ssh::Stage};
 use std::{
@@ -45,8 +50,8 @@ enum Wait {
     Call,
     /// One deadline for DONE.
     Completion(Instant),
-    /// One deadline until the sender of a resumed push sends again.
-    Source(Instant),
+    /// One deadline until a peer that reads the whole file sends again.
+    NextBytes(Instant),
 }
 
 #[derive(Clone)]
@@ -101,7 +106,13 @@ impl AgentClock {
     /// Call once STAG 4 is sent, when the sender plans its source again
     /// before it sends anything.
     pub(super) fn await_source(&self, layout: Layout) {
-        self.wait.set(Wait::Source(self.whole_file(layout)));
+        self.wait.set(Wait::NextBytes(self.whole_file(layout)));
+    }
+
+    /// Call once the manifest of a pull is sent, when the Windows receiver
+    /// of a resumed pull rehashes its stage before it requests a chunk.
+    pub(super) fn await_request(&self, layout: Layout) {
+        self.wait.set(Wait::NextBytes(self.whole_file(layout)));
     }
 
     /// The deadline of a wait that starts now and lasts while the peer
@@ -110,9 +121,9 @@ impl AgentClock {
         Instant::now() + (self.limit)(Stage::Transfer) + self.per_chunk * layout.count()
     }
 
-    /// The peer sent bytes, so a wait for the source is over.
+    /// The peer sent bytes, so a wait for its next bytes is over.
     fn received(&self) {
-        if let Wait::Source(_) = self.wait.get() {
+        if let Wait::NextBytes(_) = self.wait.get() {
             self.wait.set(Wait::Call);
         }
     }
@@ -126,7 +137,7 @@ impl AgentClock {
                 let stage = Stage::Transfer;
                 (Some(stage), Instant::now() + (self.limit)(stage))
             }
-            Wait::Completion(deadline) | Wait::Source(deadline) => (None, deadline),
+            Wait::Completion(deadline) | Wait::NextBytes(deadline) => (None, deadline),
         }
     }
 
@@ -400,6 +411,18 @@ mod tests {
     #[test]
     fn the_wait_for_the_source_outlasts_the_transfer_limit_until_the_sender_sends() -> io::Result<()>
     {
+        outlasts_the_transfer_limit_until_the_peer_sends(AgentClock::await_source)
+    }
+
+    #[test]
+    fn the_wait_for_the_first_request_outlasts_the_transfer_limit_until_the_receiver_sends()
+    -> io::Result<()> {
+        outlasts_the_transfer_limit_until_the_peer_sends(AgentClock::await_request)
+    }
+
+    fn outlasts_the_transfer_limit_until_the_peer_sends(
+        begin: fn(&AgentClock, Layout),
+    ) -> io::Result<()> {
         let (agent_input, mut peer_output) = io::pipe()?;
         let (mut peer_input, agent_output) = io::pipe()?;
         let clock = AgentClock::short(Stage::Transfer, SOON).with_per_chunk(WATCHDOG);
@@ -407,20 +430,20 @@ mod tests {
         clock.begin(Stage::Transfer);
 
         let before = Instant::now();
-        clock.await_source(Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap());
+        begin(&clock, Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap());
         let (label, deadline) = clock.next();
         assert_eq!(label, None);
         assert!(deadline >= before + SOON + 2 * WATCHDOG);
         assert!(deadline <= Instant::now() + SOON + 2 * WATCHDOG);
 
-        // The agent's chunk request does not end the wait.
+        // What the agent writes does not end the wait.
         output.write_all(b"request")?;
         let mut request = [0; 7];
         peer_input.read_exact(&mut request)?;
         assert_eq!(clock.next(), (None, deadline));
 
-        // The sender plans for longer than the transfer limit, then sends.
-        let sender = thread::spawn(move || {
+        // The peer reads for longer than the transfer limit, then sends.
+        let peer = thread::spawn(move || {
             thread::sleep(3 * SOON);
             peer_output.write_all(b"a").map(|()| peer_output)
         });
@@ -429,12 +452,12 @@ mod tests {
         assert!(before.elapsed() >= 3 * SOON);
 
         // Its first byte ends the wait. Each operation then gets the limit,
-        // so a sender that stops now is caught.
+        // so a peer that stops now is caught.
         assert_eq!(clock.next().0, Some(Stage::Transfer));
         let error = input.read(&mut byte).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "transfer progress timeout after 120s");
-        drop(sender.join().unwrap()?);
+        drop(peer.join().unwrap()?);
         Ok(())
     }
 

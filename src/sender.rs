@@ -2,6 +2,8 @@
 pub mod linux;
 #[cfg(any(target_os = "linux", windows))]
 mod stdio;
+#[cfg(windows)]
+pub(crate) use stdio::Sent;
 #[cfg(any(target_os = "linux", windows))]
 pub use stdio::{StartedPush, StdioError};
 #[cfg(windows)]

@@ -5124,19 +5124,30 @@ pub(super) mod tests {
             );
         }
 
-        // The agent has sent the manifest, then the chunk. No end frame follows.
-        for sent in [&exchange[..after_request], &exchange[..after_chunk]] {
-            let error = stall(sent, Stage::Transfer)?;
-            assert!(
-                matches!(
-                    &error,
-                    AgentError::Transfer(StdioError::Source(SourceError::Send(
-                        crate::sender::Error::Transport(e)
-                    ))) if timed_out(e, "transfer progress timeout after 120s")
-                ),
-                "{error:?}"
-            );
-        }
+        // The agent has sent the manifest. How long it waits for the first
+        // request depends on the file, so no stage names the timeout.
+        let error = stall(&exchange[..after_request], Stage::Transfer)?;
+        assert!(
+            matches!(
+                &error,
+                AgentError::Transfer(StdioError::Source(SourceError::Send(
+                    crate::sender::Error::Transport(e)
+                ))) if e.kind() == io::ErrorKind::TimedOut && e.get_ref().is_none()
+            ),
+            "{error:?}"
+        );
+
+        // The agent has sent the chunk. No end frame follows.
+        let error = stall(&exchange[..after_chunk], Stage::Transfer)?;
+        assert!(
+            matches!(
+                &error,
+                AgentError::Transfer(StdioError::Source(SourceError::Send(
+                    crate::sender::Error::Transport(e)
+                ))) if timed_out(e, "transfer progress timeout after 120s")
+            ),
+            "{error:?}"
+        );
 
         // CONF is sent. A receiver that never answers leaves the outcome unknown.
         let error = stall(&exchange, Stage::Transfer)?;
