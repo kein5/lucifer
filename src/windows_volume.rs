@@ -1120,7 +1120,9 @@ mod native {
             self.transfer_over_child(child, greeting)
         }
 
-        fn transfer_over_child(
+        /// Transfer like [`Self::transfer_over_ssh`] over a child that the
+        /// caller started. The child must answer the greeting by `greeting`.
+        pub fn transfer_over_child(
             self,
             child: crate::windows_pipe::Child,
             greeting: std::time::Instant,
