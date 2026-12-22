@@ -149,18 +149,19 @@ pub fn serve_cli() -> Result<(), AgentError> {
 }
 
 #[cfg(windows)]
-pub(super) fn serve_pull(
+pub(super) fn serve_transfer(
     mut input: impl Read,
     output: impl Write,
     open: impl FnOnce() -> windows::OpenProfile,
+    transfer: Transfer,
 ) -> Result<(), AgentError> {
     use crate::sender::windows::RootedSource;
     use crate::windows_volume::{AgentDirectoryError, ProfileError};
     use std::os::windows::io::AsHandle;
 
-    let (mut records, inner) = accept(&mut input, output, Transfer::Pull)?;
+    let (mut records, inner) = accept(&mut input, output, transfer)?;
     let body = read_frame(&mut input)?;
-    let Some((request, _)) = negotiate_request(&body, inner, &mut records)? else {
+    let Some((request, direction)) = negotiate_request(&body, inner, &mut records)? else {
         return Ok(());
     };
     let attempt = request.attempt;
@@ -173,15 +174,42 @@ pub(super) fn serve_pull(
             return Err(AgentError::Prepare(error.into()));
         }
     };
+    let unusable = |error: AgentDirectoryError, records: &mut Records<_>| {
+        if matches!(error, AgentDirectoryError::RootAcl(_)) {
+            write_frame(records, &reply(attempt, INVALID_ROOT))?;
+        }
+        Err(AgentError::Prepare(error.into()))
+    };
+    if direction == Direction::Push {
+        let root = match chain.open_push_root(&account) {
+            Ok(Some(root)) => root,
+            Ok(None) => return Err(AgentError::Denied),
+            Err(error) => return unusable(error, &mut records),
+        };
+        let destination = match root.destination(request.name) {
+            Ok(destination) => destination,
+            Err(error) => {
+                if error.kind() == ErrorKind::NotFound {
+                    write_frame(&mut records, &reply(attempt, NO_PARENT))?;
+                }
+                return Err(AgentError::Prepare(error));
+            }
+        };
+        write_frame(&mut records, &reply(attempt, ACCEPTED))?;
+        let expected = request.expected;
+        return match request.operation {
+            Operation::QueryPush => destination
+                .answer_query_over_stdio(expected, attempt, &mut input, &mut records)
+                .map_err(AgentError::Query),
+            _ => destination
+                .receive_over_stdio(expected, attempt, &mut input, &mut records)
+                .map_err(AgentError::Push),
+        };
+    }
     let root = match chain.open_pull_root(&account) {
         Ok(Some(root)) => root,
         Ok(None) => return Err(AgentError::Denied),
-        Err(error) => {
-            if matches!(error, AgentDirectoryError::RootAcl(_)) {
-                write_frame(&mut records, &reply(attempt, INVALID_ROOT))?;
-            }
-            return Err(AgentError::Prepare(error.into()));
-        }
+        Err(error) => return unusable(error, &mut records),
     };
     let mut meter = Meter {
         attempt,
@@ -414,7 +442,9 @@ mod tests {
         write_frame(&mut input, &request.encode())?;
         let serve = |failure| {
             let mut wire = Vec::new();
-            let error = serve_pull(input.as_slice(), &mut wire, || Err(failure)).unwrap_err();
+            let error =
+                serve_transfer(input.as_slice(), &mut wire, || Err(failure), Transfer::Pull)
+                    .unwrap_err();
             assert!(matches!(error, AgentError::Prepare(e) if e.kind() == ErrorKind::NotFound));
             wire
         };
@@ -429,9 +459,12 @@ mod tests {
         assert_eq!(serve(ProfileError::MissingAgentDirectory), expected);
 
         let mut partial = vec![0; expected.len() - 1];
-        let error = serve_pull(input.as_slice(), partial.as_mut_slice(), || {
-            Err(ProfileError::MissingAgentDirectory)
-        })
+        let error = serve_transfer(
+            input.as_slice(),
+            partial.as_mut_slice(),
+            || Err(ProfileError::MissingAgentDirectory),
+            Transfer::Pull,
+        )
         .unwrap_err();
         assert_eq!(error.into_exchange().kind(), ErrorKind::WriteZero);
         assert_eq!(partial, expected[..partial.len()]);

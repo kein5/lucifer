@@ -4590,6 +4590,12 @@ pub(super) mod tests {
         Ok(())
     }
 
+    pub(crate) fn serve_test_push(profile: &Path) -> io::Result<()> {
+        let (input, output) = crate::windows_pipe::agent_stdio()?;
+        crate::control::serve_from(input, output, || open_test_profile(profile)).unwrap();
+        Ok(())
+    }
+
     fn open_test_agent(path: &Path) -> io::Result<(Account, super::super::ProfileChain)> {
         open_test_profile(path).map_err(Into::into)
     }
@@ -5434,6 +5440,176 @@ pub(super) mod tests {
             ));
             assert!(answer.is_err());
             assert_eq!(fs::read(&journal)?, published, "{name}");
+        }
+        assert_eq!(names(&root)?, [".lucifer", "hashed", "new"]);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_refuses_a_push_request_with_the_status_the_sender_reads() -> io::Result<()> {
+        use super::super::{ProfilePath, QueryPushError, ReceivePushError};
+        use crate::{
+            account_format::Access, control::AgentError, recovery::checkpoint::batch::Attempt,
+        };
+
+        let scratch = Scratch::new("agent-push-request");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        ProfilePath::open_path(path).unwrap().configure(
+            &Account::current()?,
+            Some(Access::Read),
+            || Ok(()),
+        )?;
+        let agent = path.join(".xfer-agent");
+        let root = agent.join("root");
+        let shared = root.join("shared");
+        fs::create_dir(&shared)?;
+        set_acl(&shared, "(A;;FR;;;BU)");
+
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let outer = b"\0\0\0\x06XFER\x01\x15";
+        let inner = b"\0\0\0\x06XFER\x01\x05";
+        let mut id = attempt.job.to_be_bytes().to_vec();
+        id.extend(attempt.nonce.to_be_bytes());
+        id.extend(1u64.to_be_bytes());
+        let serve = |operation: u8, name: &str| -> io::Result<_> {
+            let body = [&id[..], &[operation], name.as_bytes()].concat();
+            let size = (body.len() as u32).to_be_bytes();
+            let exchange = [outer.as_slice(), inner, &size, &body].concat();
+            let mut recorded = Vec::new();
+            let result = crate::control::serve_from(exchange.as_slice(), &mut recorded, || {
+                open_test_profile(path)
+            });
+            let mut records = recorded.strip_prefix(outer).unwrap();
+            let mut decoder = crate::control::progress::Decoder::new(attempt);
+            let mut decoded = Vec::new();
+            while !records.is_empty() {
+                let mut buf = [0; 256];
+                let n = decoder.read(&mut records, &mut buf, || panic!("work record"))?;
+                assert_ne!(n, 0);
+                decoded.extend_from_slice(&buf[..n]);
+            }
+            assert!(decoder.at_boundary());
+            Ok((result, decoded))
+        };
+        let status = |code: u8| [inner.as_slice(), &41u32.to_be_bytes(), &id, &[code]].concat();
+        let prepare =
+            |result, kind| matches!(result, Err(AgentError::Prepare(e)) if e.kind() == kind);
+
+        for operation in [1, 3] {
+            let (denied, bytes) = serve(operation, "new")?;
+            assert!(matches!(denied, Err(AgentError::Denied)), "{operation}");
+            assert_eq!(bytes, inner, "{operation}");
+        }
+        fs::write(agent.join("access"), b"create\n")?;
+        for operation in [1, 3] {
+            let (missing, bytes) = serve(operation, "missing/new")?;
+            assert!(prepare(missing, io::ErrorKind::NotFound), "{operation}");
+            assert_eq!(bytes, status(12), "{operation}");
+            let (unsafe_parent, bytes) = serve(operation, "shared/new")?;
+            assert!(
+                prepare(unsafe_parent, io::ErrorKind::PermissionDenied),
+                "{operation}"
+            );
+            assert_eq!(bytes, inner, "{operation}");
+        }
+        set_acl(&root, "(A;;FR;;;BU)");
+        let (invalid, bytes) = serve(1, "new")?;
+        assert!(prepare(invalid, io::ErrorKind::PermissionDenied));
+        assert_eq!(bytes, status(11));
+        set_acl(&root, "");
+
+        let (pull, bytes) = serve(2, "new")?;
+        pull.unwrap();
+        assert_eq!(bytes, status(8));
+        let (received, bytes) = serve(1, "new")?;
+        assert!(matches!(
+            received,
+            Err(AgentError::Push(ReceivePushError::Binding(_)))
+        ));
+        assert_eq!(bytes, status(0));
+        let (queried, bytes) = serve(3, "new")?;
+        assert!(matches!(
+            queried,
+            Err(AgentError::Query(QueryPushError::Binding(_)))
+        ));
+        assert_eq!(bytes, status(0));
+        assert_eq!(names(&root)?, ["shared"]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_and_its_result_query_complete_over_agent_pipes() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{
+            account_format::Access,
+            job_format::{Retry, WindowsPushSource},
+            push_binding::Principals,
+            ssh::{PushStatus, with_peer},
+        };
+
+        let account = Account::current()?;
+        let scratch = Scratch::new("pipe-push");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        drop(super::create_metadata_directory(
+            scratch.open().as_handle(),
+            &account,
+        )?);
+        fs::rename(path.join(".lucifer"), path.join(".xfer"))?;
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let source = WindowsPushSource::resolve(r"dir\file.txt".as_ref(), path.as_os_str())?;
+
+        let remote_scratch = Scratch::new("pipe-push-agent");
+        let canonical = remote_scratch.0.canonicalize()?;
+        let profile = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(profile)
+            .unwrap()
+            .configure(&account, Some(Access::Create), || Ok(()))?
+            .ids;
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let root = profile.join(".xfer-agent").join("root");
+        let mode = format!("push-agent={}", profile.display());
+        let digest = *blake3::hash(b"contents").as_bytes();
+
+        for (remote, expected) in [("new", None), ("hashed", Some(digest))] {
+            let open = || {
+                chain
+                    .open_push(&account, &source, "host", remote, expected, principals)
+                    .unwrap()
+            };
+            let (job, retry) = open();
+            assert_eq!(retry, Retry::Transfer, "{remote}");
+            let prepared = job
+                .prepare_push(&source, "host", principals, remote, expected)
+                .unwrap();
+            let (pending, status) = with_peer(&mode, |child, greeting| {
+                prepared.transfer_over_child(child, greeting)
+            })
+            .unwrap();
+            assert!(
+                matches!(status, PushStatus::Complete(Ok(()))),
+                "{remote}: {status:?}"
+            );
+            drop(pending);
+            assert_eq!(fs::read(root.join(remote))?, b"contents", "{remote}");
+
+            let (job, retry) = open();
+            assert_eq!(retry, Retry::Query, "{remote}");
+            let started = job.started_push(&source, "host", principals, remote, expected)?;
+            let status = with_peer(&mode, |child, greeting| {
+                started.resume_over_child(child, greeting, || panic!("staged after a receipt"))
+            })?;
+            assert!(
+                matches!(status, PushStatus::Complete(Ok(()))),
+                "{remote}: {status:?}"
+            );
         }
         assert_eq!(names(&root)?, [".lucifer", "hashed", "new"]);
         Ok(())

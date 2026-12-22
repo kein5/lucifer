@@ -81,22 +81,29 @@ fn hashed_push_requires_a_matching_greeting_and_a_complete_digest() {
 
 #[cfg(windows)]
 #[test]
-fn windows_agent_negotiates_only_pull_records() {
-    let pull = b"\0\0\0\x06XFER\x01\x13";
-    let truncated = agent(pull);
-    assert_eq!(truncated.stdout, pull);
-    assert_eq!(truncated.status.code(), Some(4));
+fn windows_agent_negotiates_records_for_one_direction_at_a_time() {
+    let pair = |outer: u8, inner: u8| {
+        let mut hellos = [HELLO, HELLO].concat();
+        (hellos[9], hellos[19]) = (outer, inner);
+        hellos
+    };
+    for (outer, inner) in [(0x13, 0x03), (0x15, 0x05), (0x35, 0x25)] {
+        let agreed = pair(outer, inner);
+        let truncated = agent(&agreed[..10]);
+        assert_eq!(truncated.stdout, agreed[..10], "{outer:#x}");
+        assert_eq!(truncated.status.code(), Some(4), "{outer:#x}");
 
-    let push = b"\0\0\0\x06XFER\x01\x05";
-    let mixed = agent(&[pull.as_slice(), push].concat());
-    assert_eq!(mixed.stdout, pull);
-    assert_eq!(mixed.status.code(), Some(8));
+        for other in [0x03, 0x05, 0x25]
+            .into_iter()
+            .filter(|&other| other != inner)
+        {
+            let mixed = agent(&pair(outer, other));
+            assert_eq!(mixed.stdout, agreed[..10], "{outer:#x} {other:#x}");
+            assert_eq!(mixed.status.code(), Some(8), "{outer:#x} {other:#x}");
+        }
 
-    for feature in [0x03, 0x15, 0x35] {
-        let mut unsupported = *pull;
-        unsupported[9] = feature;
-        let output = agent(&unsupported);
-        assert_eq!(output.stdout, HELLO);
-        assert_eq!(output.status.code(), Some(8));
+        let bare = agent(&agreed[10..]);
+        assert_eq!(bare.stdout, HELLO, "{inner:#x}");
+        assert_eq!(bare.status.code(), Some(8), "{inner:#x}");
     }
 }
