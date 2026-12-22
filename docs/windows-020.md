@@ -46,8 +46,10 @@ STAG 3 when the journal records staging only. After STRT 4, it locks the
 parent again and resumes the staged job with completion 5.
 While it receives a new push, the Windows agent exits with code 6 for a
 destination conflict and 7 for insufficient space. A result query that
-fails exits with code 4. It exits with code 7 when it cannot reopen the
-staged job for lack of space.
+fails before STAG 4 exits with code 4. Two failures differ. An invalid
+manifest 2 exits with code 5. A staged job that cannot be reopened for lack
+of space exits with code 7. After STAG 4, receiving and committing exit with
+the same codes as in a new push.
 For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.
