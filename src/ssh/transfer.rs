@@ -57,7 +57,7 @@ fn inspect_exchange(
     shutdown.map(|()| reply)
 }
 
-fn connect(account: &Account, alias: &str) -> io::Result<(Child, Instant)> {
+pub(crate) fn connect(account: &Account, alias: &str) -> io::Result<(Child, Instant)> {
     if !valid_alias(alias) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -88,18 +88,7 @@ impl From<StdioError> for PushFailure {
     }
 }
 
-pub(crate) fn push<T, E: From<io::Error>, F: Into<PushFailure>>(
-    account: &Account,
-    alias: &str,
-    expected: Option<Digest>,
-    attempt: Attempt,
-    operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<(T, Result<(), F>), E>,
-) -> Result<(T, PushStatus), E> {
-    let (child, greeting) = connect(account, alias)?;
-    push_exchange(child, greeting, expected, attempt, operation)
-}
-
-fn push_exchange<T, E: From<io::Error>, F: Into<PushFailure>>(
+pub(crate) fn push_exchange<T, E: From<io::Error>, F: Into<PushFailure>>(
     child: Child,
     greeting: Instant,
     expected: Option<Digest>,
@@ -276,20 +265,28 @@ pub(crate) mod tests {
                 assert_eq!(stdin.read(&mut [0])?, 0);
                 process::exit(i32::from(inspect == "fail"));
             }
+        } else if mode.ends_with("-inner-mixed") {
+            let (outer, inner, reply) = match mode.as_str() {
+                "pull-inner-mixed" => (
+                    PULL_HELLO,
+                    b"\0\0\0\x06XFER\x01\x03",
+                    b"\0\0\0\x06XFER\x01\x05",
+                ),
+                "push-inner-mixed" => (HELLO, b"\0\0\0\x06XFER\x01\x05", b"\0\0\0\x06XFER\x01\x01"),
+                _ => unreachable!(),
+            };
+            assert_eq!(&request, outer);
+            stdout.write_all(outer)?;
+            stdout.flush()?;
+            stdin.read_exact(&mut request)?;
+            assert_eq!(&request, inner);
+            stdout.write_all(&10u32.to_be_bytes())?;
+            stdout.write_all(reply)?;
+            stdout.flush()?;
+            assert_eq!(stdin.read(&mut [0])?, 0);
+            process::exit(0);
         } else if mode.starts_with("pull-") {
             assert_eq!(&request, PULL_HELLO);
-            if mode == "pull-inner-mixed" {
-                stdout.write_all(PULL_HELLO)?;
-                stdout.flush()?;
-                let mut inner = [0; 10];
-                stdin.read_exact(&mut inner)?;
-                assert_eq!(&inner, b"\0\0\0\x06XFER\x01\x03");
-                stdout.write_all(&10u32.to_be_bytes())?;
-                stdout.write_all(b"\0\0\0\x06XFER\x01\x05")?;
-                stdout.flush()?;
-                assert_eq!(stdin.read(&mut [0])?, 0);
-                process::exit(0);
-            }
         } else {
             assert_eq!(&request, if mode == "mixed" { HASH_HELLO } else { HELLO });
         }
@@ -345,7 +342,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn with_peer<T, E: From<io::Error>>(
+    pub(crate) fn with_peer<T, E: From<io::Error>>(
         mode: &str,
         operation: impl FnOnce(Child, Instant) -> Result<T, E>,
     ) -> Result<T, E> {
@@ -512,6 +509,42 @@ pub(crate) mod tests {
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
         }
+    }
+
+    #[test]
+    fn push_greeting_follows_the_expected_digest_and_fails_before_the_operation() -> io::Result<()>
+    {
+        type Pushed<T> = io::Result<(T, Result<(), StdioError>)>;
+        fn push<T>(
+            mode: &str,
+            expected: Option<Digest>,
+            operation: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Pushed<T>,
+        ) -> io::Result<(T, PushStatus)> {
+            with_peer(mode, |child, greeting| {
+                push_exchange(child, greeting, expected, ATTEMPT, operation)
+            })
+        }
+        fn unexpected(_: &mut dyn Read, _: &mut dyn Write) -> Pushed<()> {
+            panic!("operation ran before an agreed greeting")
+        }
+
+        let (value, status) = push("ok", None, |input, output| {
+            output.write_all(b"q")?;
+            let mut byte = [0];
+            input.read_exact(&mut byte)?;
+            Ok((byte[0], Ok(())))
+        })?;
+        assert_eq!(value, b'a');
+        assert!(matches!(status, PushStatus::Complete(Ok(()))), "{status:?}");
+
+        let error = push("mixed", Some([1; 32]), unexpected).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(crate::control::is_unsupported_hello(&error));
+
+        let error = push("stall", None, unexpected).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "SSH greeting timeout after 30s");
+        Ok(())
     }
 
     #[test]

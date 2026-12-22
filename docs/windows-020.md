@@ -27,10 +27,15 @@ It replies to valid base copy requests with status 8. It returns the base
 hello and exits with code 8 for incompatible initial greetings.
 After accepting 0x13, it exits with code 8 on a mismatched feature
 in the inner greeting without sending another greeting.
-Only Linux can initiate a push from the CLI or accept a push binding.
+Only the Linux agent accepts a push binding.
 Linux and Windows share progress negotiation and record decoding.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
+The library has `PushDestination::receive_over_stdio`, which receives a new
+push beneath the Windows agent root. It answers SRCE with PRNT for the
+configured principals and waits for STRT 3 before it locks the parent.
+No command reaches it. `xfer agent --stdio` does not route push requests
+to it, and no Windows code answers a push result query.
 For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.
@@ -42,12 +47,21 @@ leaves publication unconfirmed.
 The Windows CLI uses system OpenSSH to request a pull with progress
 records. It does not check the agent's operating system.
 Use `xfer pull [--hash blake3:HEX] HOST:FILE LOCAL`. Repeat the same command
-to resume or confirm publication. A Windows push without flags still exits
-with code 8. The Windows tests use local child processes. They do not
-establish interoperability over SSH.
+to resume or confirm publication. The Windows tests use local child
+processes. They do not establish interoperability over SSH.
+
+The Windows CLI routes `xfer push [--hash blake3:HEX] LOCAL HOST:FILE` to
+an agent over system OpenSSH. No test runs this command over SSH.
+A push for an alias without an imported pair creates no job. With the pair,
+an unreadable source or a source that does not match `--hash` stops before
+SSH starts and leaves an unstarted job in the index. A fresh push
+prints its job before SSH starts. A retry of a started push sends a result
+query for the same job. When the receiver confirms a staged file with STAG 4,
+the retry prints the job and then opens the source. Without the pair, a
+started push stays unknown with code 4.
 
 Run the Windows CLI argument tests in a clean profile without `.xfer`.
-They check for a missing index before running valid pull commands so
+They check for a missing index before running valid copy commands so
 they do not use an existing setup.
 
 | Current dependency | Boundary to introduce |

@@ -20,6 +20,8 @@ pub use native::{
 #[cfg(windows)]
 pub use native::{NewPull, NewPullError};
 #[cfg(windows)]
+pub use native::{PushDestination, PushRoot, ReceivePushError};
+#[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
 pub use native::{create_metadata_directory, open_metadata_directory};
@@ -74,9 +76,11 @@ fn file_identity(volume_serial: u64, file_id: [u8; 16], internal: u64) -> Option
 mod native {
     #[cfg(test)]
     pub(crate) use child::tests::serve_test_pull;
+    mod agent_push;
     mod child;
     mod new_pull;
     mod staging;
+    pub use agent_push::{PushDestination, PushRoot, ReceivePushError};
     pub use child::{
         ChildKind, SourceStamp, StageFile, create_private_file, open_child, open_private_child,
         recheck_final,
@@ -1112,9 +1116,18 @@ mod native {
         pub fn transfer_over_ssh(
             self,
         ) -> Result<(PendingJob<'a>, crate::ssh::PushStatus), TransferPushError> {
-            crate::ssh::push(
-                self.job.index.account,
-                self.alias,
+            let (child, greeting) = crate::ssh::connect(self.job.index.account, self.alias)?;
+            self.transfer_over_child(child, greeting)
+        }
+
+        fn transfer_over_child(
+            self,
+            child: crate::windows_pipe::Child,
+            greeting: std::time::Instant,
+        ) -> Result<(PendingJob<'a>, crate::ssh::PushStatus), TransferPushError> {
+            crate::ssh::push_exchange(
+                child,
+                greeting,
                 self.expected,
                 self.attempt,
                 |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),
@@ -1245,6 +1258,42 @@ mod native {
     }
 
     impl<'j> PendingJob<'j> {
+        fn read(mut index: LockedJob<'j>, id: u128) -> io::Result<Self> {
+            let state = JobState::read(&mut index.io()?, id)?;
+            index.recheck()?;
+            Ok(Self { index, id, state })
+        }
+
+        fn push_retry(
+            &self,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<job_format::Retry, OpenPushError> {
+            self.state.retry(expected).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    OpenPushError::HashConflict {
+                        started: matches!(self.state, JobState::Started(_)),
+                    }
+                } else {
+                    OpenPushError::Index(error)
+                }
+            })
+        }
+
+        fn pull_retry(
+            &self,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<job_format::Retry, OpenPullError> {
+            self.state.retry(expected).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    OpenPullError::HashConflict {
+                        started: matches!(self.state, JobState::Started(_)),
+                    }
+                } else {
+                    OpenPullError::Index(error)
+                }
+            })
+        }
+
         pub fn job(&self) -> u128 {
             self.id
         }
@@ -1627,6 +1676,19 @@ mod native {
             Ok(Some(guard))
         }
 
+        fn existing_job<'a>(
+            &'a self,
+            account: &'a Account,
+            request: &[u8],
+        ) -> io::Result<Option<(LockedJob<'a>, u128)>> {
+            let Some(mut job) = self.lock_job(account, request)? else {
+                return Ok(None);
+            };
+            let id = job_format::read_id(&mut job.io()?, request)?;
+            job.sync_all()?;
+            Ok(Some((job, u128::from_be_bytes(id))))
+        }
+
         /// Lock the job for `request`, or create it with a fresh random ID,
         /// and return the synced ID with the cursor after the request record.
         /// A record for another request is `InvalidData`. A concurrent
@@ -1637,10 +1699,8 @@ mod native {
             account: &'a Account,
             request: &[u8],
         ) -> io::Result<(LockedJob<'a>, u128)> {
-            if let Some(mut job) = self.lock_job(account, request)? {
-                let id = job_format::read_id(&mut job.io()?, request)?;
-                job.sync_all()?;
-                return Ok((job, u128::from_be_bytes(id)));
+            if let Some(existing) = self.existing_job(account, request)? {
+                return Ok(existing);
             }
             let directory = self.index_directory();
             let id = random_bytes()?;
@@ -1682,14 +1742,8 @@ mod native {
             account: &'a Account,
             request: &[u8],
         ) -> io::Result<PendingJob<'a>> {
-            let (mut job, id) = self.open_or_create_job(account, request)?;
-            let state = JobState::read(&mut job.io()?, id)?;
-            job.recheck()?;
-            Ok(PendingJob {
-                index: job,
-                id,
-                state,
-            })
+            let (job, id) = self.open_or_create_job(account, request)?;
+            PendingJob::read(job, id)
         }
 
         /// Lock the job for this push and route its retry before connecting.
@@ -1708,15 +1762,7 @@ mod native {
             let job = self
                 .open_pending_job(account, &source.request(alias, remote))
                 .map_err(OpenPushError::Index)?;
-            let retry = job.state.retry(expected).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    OpenPushError::HashConflict {
-                        started: matches!(job.state, JobState::Started(_)),
-                    }
-                } else {
-                    OpenPushError::Index(error)
-                }
-            })?;
+            let retry = job.push_retry(expected)?;
             if retry == job_format::Retry::Query {
                 let plan = job
                     .state
@@ -1728,6 +1774,28 @@ mod native {
                     .map_err(|_| OpenPushError::SavedPushMismatch)?;
             }
             Ok((job, retry))
+        }
+
+        /// Inspect an existing job for diagnostics only. Before retrying, call
+        /// `open_push` with authenticated principals to lock and verify the job.
+        pub fn existing_push_retry(
+            &self,
+            account: &Account,
+            source: &job_format::WindowsPushSource,
+            alias: &str,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<Option<job_format::Retry>, OpenPushError> {
+            let Some((job, id)) = self
+                .existing_job(account, &source.request(alias, remote))
+                .map_err(OpenPushError::Index)?
+            else {
+                return Ok(None);
+            };
+            PendingJob::read(job, id)
+                .map_err(OpenPushError::Index)?
+                .push_retry(expected)
+                .map(Some)
         }
 
         /// Lock a pull for a validated alias and remote path without opening the destination.
@@ -1744,16 +1812,28 @@ mod native {
             let job = self
                 .open_pending_job(account, &destination.request(alias, remote))
                 .map_err(OpenPullError::Index)?;
-            let retry = job.state.retry(expected).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    OpenPullError::HashConflict {
-                        started: matches!(job.state, JobState::Started(_)),
-                    }
-                } else {
-                    OpenPullError::Index(error)
-                }
-            })?;
+            let retry = job.pull_retry(expected)?;
             Ok((job, retry))
+        }
+
+        pub fn existing_pull_retry(
+            &self,
+            account: &Account,
+            destination: &job_format::WindowsPullDestination,
+            alias: &str,
+            remote: &str,
+            expected: Option<crate::manifest::Digest>,
+        ) -> Result<Option<job_format::Retry>, OpenPullError> {
+            let Some((job, id)) = self
+                .existing_job(account, &destination.request(alias, remote))
+                .map_err(OpenPullError::Index)?
+            else {
+                return Ok(None);
+            };
+            PendingJob::read(job, id)
+                .map_err(OpenPullError::Index)?
+                .pull_retry(expected)
+                .map(Some)
         }
 
         /// Check every ancestor before looking for an existing index directory.
