@@ -142,24 +142,33 @@ pub fn serve_cli() -> Result<(), AgentError> {
     result
 }
 
+/// Every read and write of the agent's stdio has a deadline, so a peer
+/// that stops cannot keep the agent waiting.
 #[cfg(windows)]
 pub fn serve_cli() -> Result<(), AgentError> {
+    let clock = deadline::AgentClock::start();
     let (input, output) = crate::windows_pipe::agent_stdio()?;
-    windows::serve_from(input, output, windows::open_profile)
+    windows::serve_pipes(input, output, windows::open_profile, &clock)
 }
 
+/// The response stage ends when the request has been read. The transfer
+/// stage then covers planning records, the reply, the manifest and chunks.
+/// After CONF only the wait for DONE remains.
 #[cfg(windows)]
 pub(super) fn serve_pull(
     mut input: impl Read,
     output: impl Write,
     open: impl FnOnce() -> windows::OpenProfile,
+    clock: &deadline::AgentClock,
 ) -> Result<(), AgentError> {
     use crate::sender::windows::RootedSource;
+    use crate::ssh::Stage;
     use crate::windows_volume::{AgentDirectoryError, ProfileError};
     use std::os::windows::io::AsHandle;
 
     let (mut records, inner) = accept(&mut input, output, Transfer::Pull)?;
     let body = read_frame(&mut input)?;
+    clock.begin(Stage::Transfer);
     let Some((request, _)) = negotiate_request(&body, inner, &mut records)? else {
         return Ok(());
     };
@@ -193,8 +202,11 @@ pub(super) fn serve_pull(
     })
     .map_err(AgentError::Plan)?;
     write_frame(&mut records, &reply(attempt, ACCEPTED))?;
+    let layout = source.layout();
     source
-        .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut records)
+        .serve_pull_then(attempt, 2, 3, &mut input, &mut records, || {
+            clock.await_completion(layout)
+        })
         .map_err(AgentError::Transfer)
 }
 
@@ -412,9 +424,11 @@ mod tests {
         let mut input = Vec::new();
         write_frame(&mut input, PULL_HELLO)?;
         write_frame(&mut input, &request.encode())?;
+        let clock = deadline::AgentClock::start();
         let serve = |failure| {
             let mut wire = Vec::new();
-            let error = serve_pull(input.as_slice(), &mut wire, || Err(failure)).unwrap_err();
+            let error =
+                serve_pull(input.as_slice(), &mut wire, || Err(failure), &clock).unwrap_err();
             assert!(matches!(error, AgentError::Prepare(e) if e.kind() == ErrorKind::NotFound));
             wire
         };
@@ -429,9 +443,12 @@ mod tests {
         assert_eq!(serve(ProfileError::MissingAgentDirectory), expected);
 
         let mut partial = vec![0; expected.len() - 1];
-        let error = serve_pull(input.as_slice(), partial.as_mut_slice(), || {
-            Err(ProfileError::MissingAgentDirectory)
-        })
+        let error = serve_pull(
+            input.as_slice(),
+            partial.as_mut_slice(),
+            || Err(ProfileError::MissingAgentDirectory),
+            &clock,
+        )
         .unwrap_err();
         assert_eq!(error.into_exchange().kind(), ErrorKind::WriteZero);
         assert_eq!(partial, expected[..partial.len()]);

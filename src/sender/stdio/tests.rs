@@ -122,3 +122,93 @@ fn resume_requires_fresh_staging_before_reopening_and_rejects_a_changed_source()
     }
     Ok(())
 }
+
+#[test]
+fn pull_gives_notice_after_conf_and_before_reading_done() -> io::Result<()> {
+    use crate::{chunk, manifest::wire, recovery::checkpoint::batch::Request};
+    use std::cell::{Cell, RefCell};
+
+    struct Counted<'a>(&'a [u8], &'a Cell<usize>);
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.0.read(buf)?;
+            self.1.set(self.1.get() + read);
+            Ok(read)
+        }
+    }
+    struct Shared<'a>(&'a RefCell<Vec<u8>>);
+    impl Write for Shared<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let attempt = Attempt { job: 1, nonce: 2 };
+    let request = Request {
+        attempt,
+        number: 1,
+        index: 0,
+    };
+    let mut requests = Vec::new();
+    chunk::request(&mut requests, request)?;
+    chunk::finish(&mut requests, attempt, 1)?;
+    let digest = blake3::hash(include_bytes!("../../../Cargo.toml"));
+    let mut done = 76u32.to_be_bytes().to_vec();
+    done.extend(attempt.job.to_be_bytes());
+    done.extend(attempt.nonce.to_be_bytes());
+    done.extend(3u64.to_be_bytes());
+    done.extend(b"DONE");
+    done.extend(digest.as_bytes());
+
+    for (input, served) in [
+        (Vec::new(), false),
+        (requests.clone(), false),
+        ([requests.as_slice(), &done].concat(), true),
+    ] {
+        let source = RootedSource::plan_local(Path::new("Cargo.toml"), None).unwrap();
+        let (consumed, sent) = (Cell::new(0), RefCell::new(Vec::new()));
+        let mut notices = Vec::new();
+        let result = source.serve_pull_then(
+            attempt,
+            2,
+            3,
+            &mut Counted(&input, &consumed),
+            &mut Shared(&sent),
+            || notices.push((consumed.get(), sent.borrow().len())),
+        );
+        let sent = sent.into_inner();
+        if input.is_empty() {
+            // No end frame arrived, so CONF was never sent.
+            assert!(notices.is_empty());
+            assert!(matches!(
+                result,
+                Err(StdioError::Source(Error::Send(crate::sender::Error::Transport(e))))
+                    if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            continue;
+        }
+        // One notice, with CONF as the last bytes sent and DONE still unread.
+        assert_eq!(notices, [(requests.len(), sent.len())]);
+        let mut replies = &sent[..];
+        let canonical = wire::read(&mut replies, attempt, 2, None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        assert_eq!(manifest.file_digest(), digest.as_bytes());
+        chunk::read_reply(&mut replies, request, manifest.layout())?;
+        confirmation::read(&mut replies, attempt, 3, manifest.id())?;
+        assert!(replies.is_empty());
+        if served {
+            result.unwrap();
+            assert_eq!(consumed.get(), input.len());
+        } else {
+            assert!(matches!(
+                result,
+                Err(StdioError::OutcomeUnknown(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+        }
+    }
+    Ok(())
+}

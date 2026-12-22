@@ -179,14 +179,14 @@ impl RootedSource<'_> {
         input: &mut I,
         output: &mut O,
     ) -> Result<(), StdioError> {
-        self.serve_over_stdio(
+        let digest = self.announce(
             attempt,
             manifest_number,
             Some(start_number),
             completion_number,
-            input,
             output,
-        )
+        )?;
+        self.serve_chunks(attempt, completion_number, digest, input, output, || ())
     }
 
     /// Send the planned manifest before waiting for the pull receiver's first request.
@@ -198,25 +198,36 @@ impl RootedSource<'_> {
         input: &mut I,
         output: &mut O,
     ) -> Result<(), StdioError> {
-        self.serve_over_stdio(
-            attempt,
-            manifest_number,
-            None,
-            completion_number,
-            input,
-            output,
-        )
+        let digest = self.announce(attempt, manifest_number, None, completion_number, output)?;
+        self.serve_chunks(attempt, completion_number, digest, input, output, || ())
     }
 
-    fn serve_over_stdio<I: Read, O: Write>(
+    /// Serve a pull like [`Self::serve_pull_over_stdio`]. Call `conf_sent`
+    /// once CONF is sent, when only the receiver's DONE is left to read.
+    #[cfg(any(windows, test))]
+    pub(crate) fn serve_pull_then<I: Read, O: Write>(
         self,
+        attempt: Attempt,
+        manifest_number: u64,
+        completion_number: u64,
+        input: &mut I,
+        output: &mut O,
+        conf_sent: impl FnOnce(),
+    ) -> Result<(), StdioError> {
+        let digest = self.announce(attempt, manifest_number, None, completion_number, output)?;
+        self.serve_chunks(attempt, completion_number, digest, input, output, conf_sent)
+    }
+
+    /// Send the manifest and, for a push, the start permission. Return the
+    /// planned file digest that DONE must carry.
+    fn announce(
+        &self,
         attempt: Attempt,
         manifest_number: u64,
         start_number: Option<u64>,
         completion_number: u64,
-        input: &mut I,
-        output: &mut O,
-    ) -> Result<(), StdioError> {
+        output: &mut impl Write,
+    ) -> Result<Digest, StdioError> {
         if manifest_number == completion_number
             || start_number == Some(manifest_number)
             || start_number == Some(completion_number)
@@ -232,8 +243,7 @@ impl RootedSource<'_> {
         if let Some(number) = start_number {
             confirmation::write_start(output, attempt, number, manifest.id()).map_err(transport)?;
         }
-        let digest = *manifest.file_digest();
-        self.serve_chunks(attempt, completion_number, digest, input, output)
+        Ok(*manifest.file_digest())
     }
 
     /// Resume a staged push with STRT 4. Only STAG 4 confirms that the receiver
@@ -275,7 +285,7 @@ impl RootedSource<'_> {
         output: &mut O,
     ) -> Result<(), StdioError> {
         let digest = *self.manifest()?.file_digest();
-        self.serve_chunks(attempt, number, digest, input, output)
+        self.serve_chunks(attempt, number, digest, input, output, || ())
     }
 
     fn serve_chunks<I: Read, O: Write>(
@@ -285,6 +295,7 @@ impl RootedSource<'_> {
         digest: Digest,
         input: &mut I,
         output: &mut O,
+        conf_sent: impl FnOnce(),
     ) -> Result<(), StdioError> {
         let confirmed = self
             .transfer(attempt, |sender| {
@@ -292,6 +303,7 @@ impl RootedSource<'_> {
             })
             .map_err(StdioError::Source)?;
         confirmation::write(output, number, confirmed).map_err(StdioError::OutcomeUnknown)?;
+        conf_sent();
         confirmation::read_completion(input, attempt, number, digest)
             .map_err(StdioError::OutcomeUnknown)
     }
