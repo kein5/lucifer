@@ -5590,6 +5590,147 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn agent_waits_while_the_sender_of_a_resumed_push_plans_its_source() -> io::Result<()> {
+        use super::super::{ProfilePath, ReceivePushError};
+        use crate::{
+            account_format::Access,
+            control::{self, progress, serve_with_short_transfer},
+            job_format::Retry,
+            manifest::{Manifest, wire},
+            push_binding::{self, Principals, PushBinding},
+            recovery::{
+                checkpoint::{
+                    batch::Attempt,
+                    confirmation::{self, QueryResult},
+                },
+                journal::header,
+            },
+            sender::windows::RootedSource,
+        };
+        use std::{sync::mpsc, thread, time::Duration};
+
+        // Long enough that only the sender's planning can outlast it.
+        const LIMIT: Duration = Duration::from_secs(5);
+        const PLANNING: Duration = Duration::from_secs(6);
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        struct Decoded<R>(R, progress::Decoder);
+        impl<R: Read> Read for Decoded<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1.read(&mut self.0, buf, || ())
+            }
+        }
+
+        let scratch = Scratch::new("agent-push-source-wait");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::Create), || Ok(()))?
+            .ids;
+        let root = path.join(".xfer-agent").join("root");
+        let local = scratch.open();
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let plan_source = || RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
+        let planned = plan_source().canonical().to_vec();
+        let manifest = Manifest::parse(&planned, None).unwrap();
+
+        // A new push stops after STRT 3 and leaves a staged job.
+        let saved = {
+            let (account, chain) = open_test_agent(path)?;
+            let open = || {
+                chain
+                    .open_push_root(&account)
+                    .unwrap()
+                    .unwrap()
+                    .destination("new")
+            };
+            let push = PushBinding {
+                source: push_binding::source_id(b"D:/source"),
+                parent: *open()?.parent_id(),
+            };
+            let start = Attempt { job: 1, nonce: 6 };
+            let mut input = Vec::new();
+            let unanswered = push_binding::initiate(
+                start,
+                principals,
+                b"D:/source",
+                &mut io::empty(),
+                &mut input,
+            );
+            assert!(unanswered.is_err());
+            wire::write(&mut input, start, 2, &manifest)?;
+            confirmation::write_start(&mut input, start, 3, manifest.id())?;
+            let stopped =
+                open()?.receive_over_stdio(None, start, &mut input.as_slice(), &mut io::sink());
+            assert!(matches!(stopped, Err(ReceivePushError::Receive(_))));
+            header::encode(
+                &push.binding(1, principals, "new", &manifest, None),
+                &planned,
+            )?
+        };
+        let plan = header::decode(&saved)?;
+        assert!(!root.join("new").try_exists()?);
+
+        let resume = Attempt { job: 1, nonce: 8 };
+        let (agent_input, mut sender_output) = io::pipe()?;
+        let (mut sender_input, agent_output) = io::pipe()?;
+        let profile = path.to_path_buf();
+        let (send, recv) = mpsc::channel();
+        thread::spawn(move || {
+            let open = || open_test_profile(&profile);
+            send.send(serve_with_short_transfer(
+                agent_input,
+                agent_output,
+                open,
+                LIMIT,
+                WATCHDOG,
+            ))
+        });
+
+        let source = plan_source();
+        progress::start(
+            &mut sender_input,
+            &mut sender_output,
+            progress::Transfer::push(None),
+        )?;
+        let mut replies = Decoded(sender_input, progress::Decoder::new(resume));
+        control::initiate_push(
+            &mut replies,
+            &mut sender_output,
+            resume,
+            Retry::Query,
+            "new",
+            None,
+        )?;
+        let answer =
+            push_binding::query_saved_push(resume, &plan, &mut replies, &mut sender_output)?;
+        assert_eq!(answer, QueryResult::Staging);
+        // After STAG 4 the sender sends nothing for longer than the transfer
+        // limit, as it does while it hashes a large source.
+        RootedSource::resume_staged_push(
+            resume,
+            &plan.manifest,
+            &mut replies,
+            &mut sender_output,
+            || {
+                thread::sleep(PLANNING);
+                Ok(source)
+            },
+        )
+        .unwrap();
+        drop(sender_output);
+        recv.recv_timeout(WATCHDOG)
+            .expect("the agent kept waiting after DONE")
+            .unwrap();
+        assert_eq!(fs::read(root.join("new"))?, b"contents");
+        Ok(())
+    }
+
+    #[test]
     fn agent_refuses_a_push_request_with_the_status_the_sender_reads() -> io::Result<()> {
         use super::super::{ProfilePath, QueryPushError, ReceivePushError};
         use crate::{

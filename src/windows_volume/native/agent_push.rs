@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     account_format::{Access, PushPrincipals},
+    layout::Layout,
     manifest::{Digest, Manifest, wire},
     push_binding::{self, Principals},
     recovery::{
@@ -236,6 +237,20 @@ impl PushDestination<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<(), QueryPushError> {
+        self.answer_query_then(expected, attempt, input, output, |_| ())
+    }
+
+    /// Answer a query like [`Self::answer_query_over_stdio`]. Call `staged`
+    /// with the layout of the file once STAG 4 is sent. The sender then
+    /// plans its source again before it sends anything.
+    pub(crate) fn answer_query_then(
+        self,
+        expected: Option<Digest>,
+        attempt: Attempt,
+        input: &mut impl Read,
+        output: &mut impl Write,
+        staged: impl FnOnce(Layout),
+    ) -> Result<(), QueryPushError> {
         use QueryPushError::{Exchange, Query, Resume};
 
         let source = push_binding::accept(attempt, self.principals(), &self.id, input, output)
@@ -262,6 +277,7 @@ impl PushDestination<'_> {
             .resume_receiver(&request, attempt.nonce)
             .map_err(Resume)?;
         confirmation::write_staging(output, attempt, 4, &manifest).map_err(Exchange)?;
+        staged(manifest.layout());
         receiver
             .receive_all(&manifest, &mut *input, &mut *output)
             .map_err(QueryPushError::Receive)?
