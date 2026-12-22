@@ -309,4 +309,6 @@ bytes on the wire. Tests on windows-latest cover the exact points. Four
 use two processes: a kill between intent and rename, an exit at rename, a
 failed receipt flush and a lost DONE. One races the rename in two threads.
 
-The runbook leaves out quotas and power loss.
+The runbook tests a quota for pulls to Windows on a disposable volume. It
+leaves out a quota on the agent root, which always lies in the profile, and
+power loss.

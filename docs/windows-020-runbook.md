@@ -42,6 +42,9 @@ Only this run can answer these questions.
 - Do the 120-second deadlines of the Windows initiator and of the Windows
   agent end a stalled transfer in real time? CI shortens them.
 - Does a virus scanner that opens new files disturb staging or the rename?
+- Does an NTFS quota lower the free space that `xfer` reads, and does `xfer`
+  exit with code 7 when the quota runs out? CI checks this with made-up
+  numbers.
 - How long does a copy take on the route? `xfer` prints no timings.
 
 A release build cannot stop at a phase boundary and prints no chunk
@@ -55,18 +58,20 @@ exact points for the Windows receiver on `windows-latest`:
 - `repaired_push_is_complete_after_receiver_exits_on_lost_done`
 - `racing_stage_renames_to_case_aliases_publish_only_one_file`
 
-The run does not test quotas or power loss. A quota test needs a
-constrained account on a volume that enforces quotas. Windows promises
-recovery from process interruption only.
+The run tests a quota for WL-pull only, on a disposable volume in step 12.
+It does not test power loss. Windows promises recovery from process
+interruption only.
 
 ## Before you start
 
-Reserve about three hours for the first run. That estimate is untested.
+Reserve about three and a half hours for the first run. That estimate is
+untested.
 
 1. Create one disposable standard account on each machine. The account is
    the initiator and the agent on its machine. Setup grants access to everyone
    who can log in to the account over SSH, and `xfer` writes `.xfer` and
-   `.xfer-agent` into its home or profile.
+   `.xfer-agent` into its home or profile. Step 12 also needs an
+   administrator of W, who makes a volume and sets a quota.
 2. Let each account log in to the other machine with a key and without a
    prompt. On L, `~/.ssh/config` defines `Host win`. On W,
    `%USERPROFILE%\.ssh\config` defines `Host lin`. Put both host keys in
@@ -79,7 +84,8 @@ Reserve about three hours for the first run. That estimate is untested.
 4. Check out the same commit on both machines and run
    `cargo build --locked --release`. Put `target/release/xfer` on the
    `PATH` that a noninteractive SSH session gets. Do the same for `b3sum`.
-5. Keep 16 GiB free in each account.
+5. Keep 16 GiB free in each account. Step 12 needs up to 2 GiB more on the
+   system drive of W.
 6. Keep one terminal open on each machine. Use bash on L. Use a Windows
    PowerShell console on W, not the ISE. Run `script hw-linux.log` on L and
    `Start-Transcript hw-windows.txt` on W to record the session. If the
@@ -675,7 +681,147 @@ not repeat a copy under the same name.
 Record every other line or exit code as a failure. A `completed` line
 with a `.lucifer-partial-` file left is a failure too.
 
-## Step 12: read-only policy
+## Step 12: a quota on a disposable volume
+
+This step covers WL-pull. A pull can write to any NTFS volume of W. The
+agent root always lies in the profile, and `xfer` refuses junctions and
+mount points, so a push to W cannot reach a disposable volume. A quota for
+LW-push stays untested.
+
+The volume is a virtual disk of 4 GiB. Every copy fits on it, so only the
+quota can stop a copy. The quota is one and a half times the fixture. Set
+these values in both consoles of this step. If step 8 switched WL-pull to
+`big.bin`, use `'big'`, `1536MB` and `768MB`.
+
+```powershell
+$copy = 'mid'; $limit = 192MB; $filler = 96MB
+```
+
+1. Open an elevated Windows PowerShell as an administrator of W. The drive
+   letter `Q` must be free. Set `$name` to the disposable account of W.
+
+   ```powershell
+   $name = 'NAME'
+   $disk = "$env:SystemDrive\xfer-quota.vhdx"
+   $commands = "$env:TEMP\xfer-quota.txt"
+   "create vdisk file=`"$disk`" maximum=4096 type=expandable",
+       'attach vdisk',
+       'create partition primary',
+       'format quick fs=ntfs label=xfer-quota',
+       'assign letter=Q' | Set-Content -Encoding ascii $commands
+   diskpart /s $commands
+   fsutil quota enforce Q:
+   fsutil quota modify Q: ($limit / 2) $limit "$env:COMPUTERNAME\$name"
+   fsutil quota query Q:
+   ```
+
+   The query must show that quotas are enforced, and it must list the
+   account with the limit in bytes, which is 201326592 for `192MB`.
+2. Go back to the console of the disposable account. Make a private
+   directory on the volume, as in step 4, and read the free space that the
+   account sees. `$user` comes from step 4.
+
+   ```powershell
+   $quotaDir = 'Q:\xfer-hw'
+   New-Item -ItemType Directory $quotaDir | Out-Null
+   $acl = Get-Acl -LiteralPath $quotaDir
+   $acl.SetOwner($user)
+   $acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$user)", 'Access')
+   Set-Acl -LiteralPath $quotaDir -AclObject $acl
+   Set-Location $quotaDir
+   New-Object System.IO.DriveInfo 'Q' | Select-Object AvailableFreeSpace, TotalFreeSpace
+   ```
+
+   `AvailableFreeSpace` must not exceed the limit. `TotalFreeSpace` must be
+   above 3 GiB, which is 3221225472. If the two are equal, the quota does
+   not hold for this account. Record that as a failure and end this step.
+3. Pull a file that fits.
+
+   ```powershell
+   xfer pull lin:src-chunk1.bin wl-quota-fits.bin; "exit $LASTEXITCODE"
+   ```
+
+   Expect `xfer: job JOB`, then `xfer: completed: job JOB blake3:DIGEST`,
+   and exit code 0.
+4. Take half of the quota with a filler, then pull a file that no longer
+   fits.
+
+   ```powershell
+   function Add-Filler {
+       $file = [System.IO.File]::Create((Join-Path $PWD.Path 'filler.bin'))
+       try { $file.SetLength($filler) } finally { $file.Close() }
+   }
+   Add-Filler
+   xfer pull "lin:src-$copy.bin" wl-quota-refused.bin; "exit $LASTEXITCODE"
+   Get-ChildItem -Force | Select-Object Name, Length
+   Remove-Item filler.bin
+   ```
+
+   Expect exit code 7 after `xfer: job JOB` and `xfer: insufficient space`.
+   The list must show neither `wl-quota-refused.bin` nor a
+   `.lucifer-partial-` file. Do not repeat this copy. In a Linux rehearsal
+   on a small file system, a repeat printed an `unknown` line and exit code
+   4, even after the space was free again.
+5. Let the quota run out during a copy. `Race` comes from step 11. Set
+   `$half` for WL-pull, as in step 8.
+
+   ```powershell
+   Race { Add-Filler } pull "lin:src-$copy.bin" wl-quota-cut.bin
+   Get-ChildItem -Force | Select-Object Name, Length
+   ```
+
+   Expect exit code 7 after `xfer: job JOB` and `xfer: insufficient space`.
+   `wl-quota-cut.bin` must be absent. One `.lucifer-partial-` file must
+   remain. Record its size. If the list shows no `.lucifer-partial-` file,
+   compare the last line of the copy with this table. A row that matches
+   means that the filler missed the copy.
+
+   | Line | Exit | Miss | Next delay |
+   | --- | --- | --- | --- |
+   | `xfer: insufficient space` | 7 | the filler came before staging | longer |
+   | `xfer: completed: job JOB blake3:DIGEST` | 0 | the filler came too late, and `Add-Filler` can print an error | shorter |
+
+   After a miss, remove `filler.bin` and the completed copy. Start again
+   with a fresh name and the delay of that row. Use the fresh name in items
+   6 and 7 too.
+6. Leave the filler in place and repeat the copy.
+
+   ```powershell
+   xfer pull "lin:src-$copy.bin" wl-quota-cut.bin; "exit $LASTEXITCODE"
+   ```
+
+   Expect `xfer: job JOB` with the job ID of item 5, then
+   `xfer: unknown: insufficient space for pull recovery`, and exit code 7.
+   The `.lucifer-partial-` file must remain. The Linux initiator prints no
+   job line here. The Windows line order was read from the code.
+7. Remove the filler and repeat the copy.
+
+   ```powershell
+   Remove-Item filler.bin
+   xfer pull "lin:src-$copy.bin" wl-quota-cut.bin; "exit $LASTEXITCODE"
+   b3sum --no-names wl-quota-cut.bin
+   Get-ChildItem -Force | Select-Object Name, Length
+   Set-Location $dir
+   ```
+
+   Expect `xfer: job JOB` with the job ID of item 5, then
+   `xfer: completed: job JOB blake3:DIGEST`, and exit code 0. `DIGEST` and
+   the output of `b3sum` must equal the digest of the source in step 6. No
+   `.lucifer-partial-` file may remain.
+8. If every item passed, remove the volume in the elevated console.
+   Otherwise keep it and `xfer-quota.vhdx` for diagnosis.
+
+   ```powershell
+   "select vdisk file=`"$disk`"", 'detach vdisk' | Set-Content -Encoding ascii $commands
+   diskpart /s $commands
+   Remove-Item $disk, $commands
+   ```
+
+Record any other line as a failure. The line `xfer: cannot store pull` with
+exit code 9 means that Windows reported the quota with an error that `xfer`
+does not count as missing space.
+
+## Step 13: read-only policy
 
 Move the read-create state aside on both machines.
 
@@ -701,7 +847,7 @@ with `lin:` and the `wl-` names.
 
 The denied name must be absent in the agent root.
 
-## Step 13: results and cleanup
+## Step 14: results and cleanup
 
 Write `pass`, `fail` or `not run` in each cell, and attach both session
 records.
@@ -719,7 +865,8 @@ records.
 | 8 `damage` | | | | |
 | 9 result again | | | | |
 | 11 final name during the copy | | | | |
-| 12 read-only | | | | |
+| 12 quota | not run | n/a | n/a | |
+| 13 read-only | | | | |
 
 Record steps 2, 3, the Windows file system rows of step 7 and both parts
 of step 10 once each.
