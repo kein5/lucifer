@@ -248,7 +248,19 @@ If the journal cannot prove publication or a resumable stage, the CLI
 exits with code `4` and leaves the files in place. If an existing destination
 prevented staging, removing it cannot restore the missing journal.
 
-Other platforms still check syntax only.
+A Windows build from this branch does more than check syntax. It runs
+`xfer setup`, `xfer agent --stdio`, `push` and `pull`, with `--hash` and
+`--dry-run`. Setup grants the access that you confirm, and a transfer
+writes files. The Windows CLI starts `ssh.exe` from the system OpenSSH
+directory and ignores `PATH`. It keeps `.xfer` and `.xfer-agent` in the
+account profile. A private file or directory belongs to the account and
+has a protected DACL with one non-inheriting entry granting that account
+full control. Mode bits do not apply. CI runs the Windows agent as a
+local child process and never through SSH. The hardware runbook in the
+[Windows 0.2.0 design](docs/windows-020.md) is pending, and Windows stays
+unsupported until that runbook passes.
+
+Builds for other platforms still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
 
 No release is available. The registry packages named `xfer` and `lucifer`
