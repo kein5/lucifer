@@ -449,7 +449,8 @@ mod tests {
 
     #[test]
     fn oversized_binding_leaves_the_destination_directory_empty() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("lucifer-oversize-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-oversize-binding-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&canonical, None).unwrap();

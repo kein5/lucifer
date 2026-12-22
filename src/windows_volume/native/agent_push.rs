@@ -1,18 +1,19 @@
 use super::{
-    AgentDirectoryError, ChildKind, LockedReceiverParent, ProfileChain, child, open_ancestors,
-    open_private_child,
+    AgentDirectoryError, ChildKind, LockedReceiverParent, ProfileChain, child, journal_io,
+    open_ancestors, open_private_child, receiver, recheck_final,
 };
 use crate::{
     account_format::{Access, PushPrincipals},
     manifest::{Digest, Manifest, wire},
     push_binding::{self, Principals},
     recovery::{
+        RecoveryError,
         checkpoint::{
             batch::{Attempt, ReceiveError},
             confirmation,
-            publication::StdioError,
+            publication::{self, Completion, ReconcileError, StdioError},
         },
-        reconcile::{Binding, Direction},
+        reconcile::{Action, Binding, Direction, Record},
     },
     windows_account::Account,
 };
@@ -61,6 +62,30 @@ pub enum ReceivePushError {
     /// The transfer stopped after the stage was created.
     Receive(ReceiveError),
     /// CONF 4, publication or DONE 4 failed, as the inner error says.
+    Commit(StdioError),
+}
+
+/// A push result query that the agent did not answer, or a staged push that
+/// it did not finish after the query.
+#[derive(Debug)]
+pub enum QueryPushError {
+    /// As [`ReceivePushError::Binding`].
+    Binding(io::Error),
+    /// As [`ReceivePushError::Manifest`].
+    Manifest(wire::ReadError),
+    /// The parent lock, the journal and the final file proved neither a
+    /// receipt nor staging. A missing `.lucifer` or journal is
+    /// `Unknown(NotFound)`. Nothing was created, renamed or appended.
+    Query(publication::Error),
+    /// Result 3 or STAG 4 was not sent, or the input after STAG 3 was not
+    /// STRT 4.
+    Exchange(io::Error),
+    /// STRT 4 arrived, but the parent could not be locked again or the stage
+    /// could not be reopened.
+    Resume(RecoveryError),
+    /// The resumed transfer stopped after STAG 4.
+    Receive(ReceiveError),
+    /// CONF 5, publication or DONE 5 failed, as the inner error says.
     Commit(StdioError),
 }
 
@@ -137,6 +162,34 @@ impl PushDestination<'_> {
             .map_or(self.agent, AsHandle::as_handle)
     }
 
+    fn principals(&self) -> Principals<'_> {
+        Principals {
+            initiator: &self.ids.initiator,
+            agent: &self.ids.agent,
+        }
+    }
+
+    fn binding<'a>(
+        &'a self,
+        attempt: Attempt,
+        source: &'a [u8; 32],
+        manifest: &Manifest<'_>,
+        expected: Option<Digest>,
+    ) -> Binding<'a> {
+        Binding {
+            job: attempt.job,
+            initiator: &self.ids.initiator,
+            agent: &self.ids.agent,
+            direction: Direction::Push,
+            source,
+            parent: &self.id,
+            final_name: self.leaf,
+            manifest_id: manifest.id(),
+            expected,
+            no_replace: true,
+        }
+    }
+
     /// Supply the streams after request 1 accepted a new push with this
     /// expected hash. Answer SRCE with PRNT only for this account's
     /// principals and check manifest 2 against the expected hash. Wait for
@@ -149,28 +202,13 @@ impl PushDestination<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<(), ReceivePushError> {
-        let principals = Principals {
-            initiator: &self.ids.initiator,
-            agent: &self.ids.agent,
-        };
-        let source = push_binding::accept(attempt, principals, &self.id, input, output)
+        let source = push_binding::accept(attempt, self.principals(), &self.id, input, output)
             .map_err(ReceivePushError::Binding)?;
         let canonical =
             wire::read(input, attempt, 2, expected.as_ref()).map_err(ReceivePushError::Manifest)?;
         let manifest = Manifest::parse(&canonical, expected.as_ref())
             .map_err(|error| ReceivePushError::Manifest(wire::ReadError::Manifest(error)))?;
-        let request = Binding {
-            job: attempt.job,
-            initiator: principals.initiator,
-            agent: principals.agent,
-            direction: Direction::Push,
-            source: &source,
-            parent: &self.id,
-            final_name: self.leaf,
-            manifest_id: manifest.id(),
-            expected,
-            no_replace: true,
-        };
+        let request = self.binding(attempt, &source, &manifest, expected);
         confirmation::read_start(input, attempt, 3, manifest.id())
             .map_err(ReceivePushError::Start)?;
         let held = LockedReceiverParent::open_or_create(self.anchor(), self.parent, self.account)
@@ -181,5 +219,139 @@ impl PushDestination<'_> {
             .map_err(ReceivePushError::Receive)?
             .commit_over_stdio(&manifest, expected.as_ref(), 4, input, output)
             .map_err(ReceivePushError::Commit)
+    }
+
+    /// Supply the streams after request 1 accepted a result query for a
+    /// started push with this expected hash and a fresh attempt. Answer SRCE
+    /// and check manifest 2 as [`Self::receive_over_stdio`] does. Check the
+    /// journal and the final file under the parent lock and release it. Then
+    /// send DONE 3 for a verified receipt or STAG 3 when the bound journal
+    /// records staging only. EOF ends the query. STRT 4 locks the parent
+    /// again and reopens the stage before STAG 4, then receives and commits
+    /// with completion 5.
+    pub fn answer_query_over_stdio(
+        self,
+        expected: Option<Digest>,
+        attempt: Attempt,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), QueryPushError> {
+        use QueryPushError::{Exchange, Query, Resume};
+
+        let source = push_binding::accept(attempt, self.principals(), &self.id, input, output)
+            .map_err(QueryPushError::Binding)?;
+        let canonical =
+            wire::read(input, attempt, 2, expected.as_ref()).map_err(QueryPushError::Manifest)?;
+        let manifest = Manifest::parse(&canonical, expected.as_ref())
+            .map_err(|error| QueryPushError::Manifest(wire::ReadError::Manifest(error)))?;
+        let request = self.binding(attempt, &source, &manifest, expected);
+        let lock = || LockedReceiverParent::open(self.anchor(), self.parent, self.account);
+        let confirmed = lock()
+            .map_err(|error| Query(publication::Error::Unknown(error)))?
+            .confirm_push(&request, attempt.nonce)
+            .map_err(Query)?;
+        if let Some(receipt) = confirmed {
+            return receipt.write(output, 3).map_err(Exchange);
+        }
+        confirmation::write_staging(output, attempt, 3, &manifest).map_err(Exchange)?;
+        if !confirmation::read_start_or_eof(input, attempt, 4, manifest.id()).map_err(Exchange)? {
+            return Ok(());
+        }
+        let held = lock().map_err(|error| Resume(error.into()))?;
+        let receiver = held
+            .resume_receiver(&request, attempt.nonce)
+            .map_err(Resume)?;
+        confirmation::write_staging(output, attempt, 4, &manifest).map_err(Exchange)?;
+        receiver
+            .receive_all(&manifest, &mut *input, &mut *output)
+            .map_err(QueryPushError::Receive)?
+            .commit_over_stdio(&manifest, expected.as_ref(), 5, input, output)
+            .map_err(QueryPushError::Commit)
+    }
+}
+
+impl LockedReceiverParent<'_> {
+    /// Decide the answer to a result query for a started push under this
+    /// lock. `None` means the unexpired journal bound to the request records
+    /// staging only. A receipt returns a completion for the fresh nonce
+    /// after the final file verifies and the journal syncs. An intent and an
+    /// expired or future journal are `Unknown`. A journal bound to another
+    /// request is `Conflict`. This never creates, renames or appends.
+    pub fn confirm_push(
+        &self,
+        request: &Binding<'_>,
+        nonce: u128,
+    ) -> Result<Option<Completion>, publication::Error> {
+        use publication::Error::{Conflict, PublishedUncertain, Unknown, Verification};
+        use receiver::Publication;
+
+        let unproven = || Unknown(io::ErrorKind::InvalidData.into());
+        if request.direction != Direction::Push {
+            return Err(Unknown(io::ErrorKind::InvalidInput.into()));
+        }
+        self.recheck().map_err(Unknown)?;
+        let name = format!("job-{:032x}", request.job);
+        let journal = child::open_journal(self.metadata(), &name, self.account).map_err(Unknown)?;
+        let bytes = journal_io::read_journal(&journal).map_err(Unknown)?;
+        recheck_final(self.metadata(), &name, &journal, self.account).map_err(Unknown)?;
+        if !journal_io::current_journal(&journal).map_err(Unknown)? {
+            return Err(unproven());
+        }
+        let (header, replay) = self
+            .replay_bound(&bytes, request)
+            .map_err(|error| match error {
+                RecoveryError::Binding(_) => Conflict(io::ErrorKind::AlreadyExists.into()),
+                RecoveryError::Io(error) => Unknown(error),
+            })?;
+        match replay.publication {
+            Publication::Staging => return Ok(None),
+            Publication::Intent => return Err(unproven()),
+            Publication::Receipt => {}
+        }
+        let mut file = child::inspect_final(self.parent(), request.final_name, self.account)
+            .map_err(Unknown)?;
+        let stage = child::inspect_stage(self.parent(), header.name, self.account)
+            .map_err(Unknown)?
+            .as_ref()
+            .map(child::ntfs_identity)
+            .transpose()
+            .map_err(Unknown)?;
+        let published = file
+            .as_mut()
+            .map(|file| child::ntfs_identity(file).map(|id| (id, file)))
+            .transpose()
+            .map_err(Unknown)?;
+        let receipt = Completion::reconcile(
+            Record::Receipt(
+                header.identity,
+                *header.manifest.file_digest(),
+                &header.binding,
+            ),
+            stage,
+            published,
+            &header.manifest,
+            request,
+            nonce,
+        )
+        .map_err(|error| match error {
+            ReconcileError::Action(Action::Conflict) => {
+                Conflict(io::ErrorKind::AlreadyExists.into())
+            }
+            ReconcileError::Action(_) => unproven(),
+            ReconcileError::Verification(error) => Verification(error),
+        })?;
+        let file = file.ok_or_else(unproven)?;
+        let recheck = || {
+            recheck_final(self.metadata(), &name, &journal, self.account)?;
+            if !self.check_published(&header, &file)? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        };
+        recheck().map_err(PublishedUncertain)?;
+        journal.sync_all().map_err(PublishedUncertain)?;
+        recheck()
+            .map_err(PublishedUncertain)
+            .map(|()| Some(receipt))
     }
 }

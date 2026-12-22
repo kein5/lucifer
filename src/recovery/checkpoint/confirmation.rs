@@ -96,6 +96,34 @@ pub fn read_start(
     check(input, encode(attempt, number, b"STRT", manifest_id))
 }
 
+/// Call after a result query answered STAG, on the authenticated SSH stdio of
+/// that push. Return `false` on EOF before the first byte of the next frame.
+/// Any other input must be the start permission that [`read_start`] accepts.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn read_start_or_eof(
+    input: &mut impl Read,
+    attempt: Attempt,
+    number: u64,
+    manifest_id: Digest,
+) -> io::Result<bool> {
+    let mut first = [0];
+    loop {
+        match input.read(&mut first) {
+            Ok(0) => return Ok(false),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    read_start(
+        &mut first.as_slice().chain(input),
+        attempt,
+        number,
+        manifest_id,
+    )?;
+    Ok(true)
+}
+
 /// What the receiver proved about a started job, bound to one query attempt.
 #[derive(Debug, PartialEq, Eq)]
 pub enum QueryResult {
@@ -105,7 +133,7 @@ pub enum QueryResult {
     Staging,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn write_staging(
     output: &mut impl Write,
     attempt: Attempt,
