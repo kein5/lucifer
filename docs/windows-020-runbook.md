@@ -612,7 +612,8 @@ job ID and digest of step 8, print no `xfer: job` line, and exit with code
 ## Step 11: create the final name while the copy runs
 
 Start a copy to a new name. After `half` seconds, create that name on the
-receiving machine.
+receiving machine. Run one copy at a time. Set `half` for the cell of that
+copy first, as in step 8.
 
 On L, for LW-push and LW-pull:
 
@@ -644,15 +645,19 @@ print one of these lines. Record which one.
 | Line | Exit | When |
 | --- | --- | --- |
 | `xfer: push destination conflict` | 6 | the exit code of `ssh` arrived within one second |
-| `xfer: push exchange failed` | 4 | the receiver stopped during the copy and its exit code came later or not at all |
+| `xfer: push exchange failed` | 4 | the receiver stopped during the copy, and its exit code came later or not at all, or a write to `ssh` failed first |
 | `xfer: unknown: push completion unconfirmed` | 4 | the receiver found the name at the rename |
 
 A Windows receiver looks for the final name at every chunk. The Linux
-receiver finds it at the rename. No `completed` line may appear. The
-sentinel must keep its bytes and its identity. Record both before and
-after, as in step 9. A `.lucifer-partial-` file must remain. If none
-remains, the sentinel came before staging. Start again with a fresh name
-and a longer delay. Do not repeat a copy under the same name.
+receiver finds it at the rename. No `completed` line may appear.
+
+After the copy ends, read the final name on the receiving machine. Use
+`cat DIRECTORY/NAME` on L and `Get-Content DIRECTORY\NAME` on W, with the
+receiver directory of step 8. The command must print `sentinel`. Record
+any other content, or a missing name, as a failure. A `.lucifer-partial-`
+file must remain. If none remains, the sentinel came before staging. Start
+again with a fresh name and a longer delay. Do not repeat a copy under the
+same name.
 
 ## Step 12: read-only policy
 
