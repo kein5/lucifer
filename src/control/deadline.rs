@@ -14,6 +14,11 @@
 //! it answers and sends nothing meanwhile, so nothing can renew the deadline
 //! the way the agent's progress records renew the initiator's. That wait
 //! gets the transfer limit plus one second for each chunk of the file.
+//!
+//! The sender of a resumed push is silent in the same way. After STAG 4 it
+//! plans its source again, which reads the whole file, before it sends
+//! anything. That wait gets the same limit and ends with the sender's
+//! next bytes.
 
 use crate::{layout::Layout, ssh::Stage};
 use std::{
@@ -29,8 +34,8 @@ use std::{
 /// write slowly still renews the transfer deadline.
 const STEP: usize = 64 * 1024;
 
-/// Added to the wait for DONE for each chunk the receiver reads back.
-const READBACK: Duration = Duration::from_secs(1);
+/// Added for each chunk to a wait in which the peer reads the whole file.
+const PER_CHUNK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 enum Wait {
@@ -40,37 +45,45 @@ enum Wait {
     Call,
     /// One deadline for DONE.
     Completion(Instant),
+    /// One deadline until the sender of a resumed push sends again.
+    Source(Instant),
 }
 
 #[derive(Clone)]
 pub(super) struct AgentClock {
     wait: Rc<Cell<Wait>>,
     limit: Rc<dyn Fn(Stage) -> Duration>,
-    readback: Duration,
+    per_chunk: Duration,
 }
 
 impl AgentClock {
     /// Start the greeting stage. Call when the agent starts.
     pub(super) fn start() -> Self {
-        Self::with(Stage::limit, READBACK)
+        Self::with(Stage::limit, PER_CHUNK)
     }
 
-    fn with(limit: impl Fn(Stage) -> Duration + 'static, readback: Duration) -> Self {
+    fn with(limit: impl Fn(Stage) -> Duration + 'static, per_chunk: Duration) -> Self {
         let clock = Self {
             wait: Rc::new(Cell::new(Wait::Call)),
             limit: Rc::new(limit),
-            readback,
+            per_chunk,
         };
         clock.begin(Stage::Greeting);
         clock
     }
 
     /// The initiator's limits, except that `stage` lasts only `limit` and
-    /// the wait for DONE gets no time for readback.
+    /// no wait gets time for the peer to read the file.
     #[cfg(test)]
     pub(super) fn short(stage: Stage, limit: Duration) -> Self {
         let limits = move |other: Stage| if other == stage { limit } else { other.limit() };
         Self::with(limits, Duration::ZERO)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_per_chunk(mut self, per_chunk: Duration) -> Self {
+        self.per_chunk = per_chunk;
+        self
     }
 
     pub(super) fn begin(&self, stage: Stage) {
@@ -82,8 +95,26 @@ impl AgentClock {
 
     /// Call once CONF is sent, when only DONE is left to read.
     pub(super) fn await_completion(&self, layout: Layout) {
-        let limit = (self.limit)(Stage::Transfer) + self.readback * layout.count();
-        self.wait.set(Wait::Completion(Instant::now() + limit));
+        self.wait.set(Wait::Completion(self.whole_file(layout)));
+    }
+
+    /// Call once STAG 4 is sent, when the sender plans its source again
+    /// before it sends anything.
+    pub(super) fn await_source(&self, layout: Layout) {
+        self.wait.set(Wait::Source(self.whole_file(layout)));
+    }
+
+    /// The deadline of a wait that starts now and lasts while the peer
+    /// reads the whole file.
+    fn whole_file(&self, layout: Layout) -> Instant {
+        Instant::now() + (self.limit)(Stage::Transfer) + self.per_chunk * layout.count()
+    }
+
+    /// The peer sent bytes, so a wait for the source is over.
+    fn received(&self) {
+        if let Wait::Source(_) = self.wait.get() {
+            self.wait.set(Wait::Call);
+        }
     }
 
     /// The deadline of an operation that starts now and the stage that
@@ -95,7 +126,7 @@ impl AgentClock {
                 let stage = Stage::Transfer;
                 (Some(stage), Instant::now() + (self.limit)(stage))
             }
-            Wait::Completion(deadline) => (None, deadline),
+            Wait::Completion(deadline) | Wait::Source(deadline) => (None, deadline),
         }
     }
 
@@ -135,6 +166,9 @@ impl Read for Input {
             .run(len, |_| {}, deadline)
             .map_err(|error| label(stage, error))?;
         buf[..read].copy_from_slice(&bytes[..read]);
+        if read != 0 {
+            self.1.received();
+        }
         Ok(read)
     }
 }
@@ -360,6 +394,47 @@ mod tests {
         assert!(error.get_ref().is_none(), "{error}");
         assert!(started.elapsed() >= SOON);
         drop((peer_output, peer_input));
+        Ok(())
+    }
+
+    #[test]
+    fn the_wait_for_the_source_outlasts_the_transfer_limit_until_the_sender_sends() -> io::Result<()>
+    {
+        let (agent_input, mut peer_output) = io::pipe()?;
+        let (mut peer_input, agent_output) = io::pipe()?;
+        let clock = AgentClock::short(Stage::Transfer, SOON).with_per_chunk(WATCHDOG);
+        let (mut input, mut output) = clock.open(agent_input, agent_output)?;
+        clock.begin(Stage::Transfer);
+
+        let before = Instant::now();
+        clock.await_source(Layout::new(u64::from(CHUNK_SIZE) + 1).unwrap());
+        let (label, deadline) = clock.next();
+        assert_eq!(label, None);
+        assert!(deadline >= before + SOON + 2 * WATCHDOG);
+        assert!(deadline <= Instant::now() + SOON + 2 * WATCHDOG);
+
+        // The agent's chunk request does not end the wait.
+        output.write_all(b"request")?;
+        let mut request = [0; 7];
+        peer_input.read_exact(&mut request)?;
+        assert_eq!(clock.next(), (None, deadline));
+
+        // The sender plans for longer than the transfer limit, then sends.
+        let sender = thread::spawn(move || {
+            thread::sleep(3 * SOON);
+            peer_output.write_all(b"a").map(|()| peer_output)
+        });
+        let mut byte = [0];
+        input.read_exact(&mut byte)?;
+        assert!(before.elapsed() >= 3 * SOON);
+
+        // Its first byte ends the wait. Each operation then gets the limit,
+        // so a sender that stops now is caught.
+        assert_eq!(clock.next().0, Some(Stage::Transfer));
+        let error = input.read(&mut byte).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "transfer progress timeout after 120s");
+        drop(sender.join().unwrap()?);
         Ok(())
     }
 
