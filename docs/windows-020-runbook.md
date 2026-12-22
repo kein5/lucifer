@@ -649,15 +649,31 @@ print one of these lines. Record which one.
 | `xfer: unknown: push completion unconfirmed` | 4 | the receiver found the name at the rename |
 
 A Windows receiver looks for the final name at every chunk. The Linux
-receiver finds it at the rename. No `completed` line may appear.
+receiver finds it at the rename. A copy that passes prints no `completed`
+line.
 
 After the copy ends, read the final name on the receiving machine. Use
 `cat DIRECTORY/NAME` on L and `Get-Content DIRECTORY\NAME` on W, with the
 receiver directory of step 8. The command must print `sentinel`. Record
-any other content, or a missing name, as a failure. A `.lucifer-partial-`
-file must remain. If none remains, the sentinel came before staging. Start
-again with a fresh name and a longer delay. Do not repeat a copy under the
-same name.
+any other content, or a missing name, as a failure. Then list that
+directory with the command of item 2 in step 8. One `.lucifer-partial-`
+file must remain.
+
+If the final name prints `sentinel` and no `.lucifer-partial-` file
+remains, compare the last line of the copy and its exit code with this
+table. A row that matches means that the sentinel missed the copy. Record
+the miss and start again with a fresh name and the delay of that row. Do
+not repeat a copy under the same name.
+
+| Line | Exit | Miss | Next delay |
+| --- | --- | --- | --- |
+| `xfer: completed: job JOB blake3:DIGEST` | 0 | the copy ended first, and the sentinel command overwrote the published file | shorter |
+| `xfer: pull destination conflict` | 6 | the sentinel came before staging | longer |
+| `xfer: push destination conflict` | 6 | the sentinel came before staging | longer |
+| `xfer: push exchange failed` | 4 | the sentinel came before staging | longer |
+
+Record every other line or exit code as a failure. A `completed` line
+with a `.lucifer-partial-` file left is a failure too.
 
 ## Step 12: read-only policy
 
