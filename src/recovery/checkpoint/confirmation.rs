@@ -99,7 +99,7 @@ pub fn read_start(
 /// Call after a result query answered STAG, on the authenticated SSH stdio of
 /// that push. Return `false` on EOF before the first byte of the next frame.
 /// Any other input must be the start permission that [`read_start`] accepts.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn read_start_or_eof(
     input: &mut impl Read,
     attempt: Attempt,
@@ -133,7 +133,7 @@ pub enum QueryResult {
     Staging,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn write_staging(
     output: &mut impl Write,
     attempt: Attempt,
