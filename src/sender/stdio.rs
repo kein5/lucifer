@@ -136,8 +136,10 @@ impl StartedPush<'_> {
         self.resume_over_child(child, greeting, staged)
     }
 
+    /// Resume like [`Self::resume_over_ssh`] over a child that the caller
+    /// started. The child must answer the greeting by `greeting`.
     #[cfg(windows)]
-    pub(crate) fn resume_over_child(
+    pub fn resume_over_child(
         self,
         child: crate::windows_pipe::Child,
         greeting: std::time::Instant,
