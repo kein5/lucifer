@@ -319,3 +319,70 @@ fn binary_agent_publishes_a_push_and_refuses_a_taken_name() -> io::Result<()> {
     assert_eq!(fs::read(&taken)?, b"remote");
     Ok(())
 }
+
+#[test]
+#[ignore = "transfers through the agent configured by configured_agent_inspects_without_transfer_records"]
+fn binary_agent_receives_two_chunks_and_serves_them_back() -> io::Result<()> {
+    use lucifer_xfer::{
+        job_format::{Retry, WindowsPullDestination, WindowsPushSource},
+        layout::CHUNK_SIZE,
+        push_binding::Principals,
+        ssh::{PushStatus, Stage},
+        windows_pipe::Child,
+    };
+
+    assert_eq!(
+        std::env::var("XFER_TEST_RUNNER").as_deref(),
+        Ok("github-hosted")
+    );
+    let account = Account::current()?;
+    let index = account.profile().join(".xfer");
+    let data: Vec<u8> = (0..CHUNK_SIZE as usize + 1)
+        .map(|i| (i % 257) as u8)
+        .collect();
+    let digest = blake3::hash(&data);
+    let local = index.join("two-chunks");
+    fs::write(&local, &data)?;
+    let chain = IndexChain::open(&account).unwrap();
+    let ids = chain.push_principals(&account, "lab")?.unwrap();
+    let principals = Principals {
+        initiator: &ids.initiator,
+        agent: &ids.agent,
+    };
+    let agent = || Child::spawn(&account, XFER.as_ref(), &["agent", "--stdio"]);
+
+    let source = WindowsPushSource::resolve(local.as_os_str(), "".as_ref())?;
+    let (job, retry) = chain
+        .open_push(&account, &source, "lab", "two-chunks", None, principals)
+        .unwrap();
+    assert_eq!(retry, Retry::Transfer);
+    let prepared = job
+        .prepare_push(&source, "lab", principals, "two-chunks", None)
+        .unwrap();
+    let (_, status) = prepared
+        .transfer_over_child(agent()?, Stage::Greeting.deadline())
+        .unwrap();
+    assert!(matches!(status, PushStatus::Complete(Ok(()))), "{status:?}");
+    let published = account
+        .profile()
+        .join(".xfer-agent")
+        .join("root")
+        .join("two-chunks");
+    assert_eq!(blake3::hash(&fs::read(published)?), digest);
+
+    let returned = index.join("two-chunks-returned");
+    let destination = WindowsPullDestination::resolve(returned.as_os_str(), "".as_ref())?;
+    let (job, retry) = chain
+        .open_pull(&account, &destination, "lab", "two-chunks", None)
+        .unwrap();
+    assert_eq!(retry, Retry::Transfer);
+    let pull = job
+        .new_pull(&destination, "lab", principals, "two-chunks", None)
+        .unwrap();
+    let (_, result) = pull.transfer_over_child(agent()?, Stage::Greeting.deadline());
+    let (received, shutdown) = result.unwrap();
+    shutdown?;
+    assert_eq!(received, *digest.as_bytes());
+    assert_eq!(blake3::hash(&fs::read(returned)?), digest);
+    Ok(())
+}
