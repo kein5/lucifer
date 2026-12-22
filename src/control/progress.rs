@@ -153,9 +153,9 @@ pub fn serve_cli() -> Result<(), AgentError> {
 
 /// The response stage ends when the request has been read. The transfer
 /// stage then covers planning records, the reply, the manifest and chunks
-/// of a pull. After CONF only the wait for DONE remains. A push stays in
-/// the transfer stage, except that a resumed push waits for its source
-/// after STAG 4.
+/// of a pull. After the CONF of a pull only the wait for DONE remains. A
+/// push stays in the transfer stage, except that a resumed push waits for
+/// its source after STAG 4.
 #[cfg(windows)]
 pub(super) fn serve_transfer(
     mut input: impl Read,

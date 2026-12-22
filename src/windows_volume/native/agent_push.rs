@@ -241,8 +241,7 @@ impl PushDestination<'_> {
     }
 
     /// Answer a query like [`Self::answer_query_over_stdio`]. Call `staged`
-    /// with the layout of the file once STAG 4 is sent. The sender then
-    /// plans its source again before it sends anything.
+    /// with the layout of the file once STAG 4 is sent.
     pub(crate) fn answer_query_then(
         self,
         expected: Option<Digest>,
