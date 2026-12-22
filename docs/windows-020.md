@@ -29,8 +29,13 @@ through the shared control and push binding code.
 The library has `PushDestination::receive_over_stdio`, which receives a new
 push beneath the Windows agent root. It answers SRCE with PRNT for the
 configured principals and waits for STRT 3 before it locks the parent.
-No command reaches it. `xfer agent --stdio` does not route push requests
-to it, and no Windows code answers a push result query.
+`PushDestination::answer_query_over_stdio` answers a result query for a
+started push. It checks the journal and the final file under the parent
+lock and releases the lock. Then it sends DONE 3 for a verified receipt or
+STAG 3 when the journal records staging only. After STRT 4, it locks the
+parent again and resumes the staged job with completion 5.
+No command reaches either function. `xfer agent --stdio` does not route
+push requests to them.
 For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.

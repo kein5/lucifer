@@ -20,7 +20,7 @@ pub use native::{
 #[cfg(windows)]
 pub use native::{NewPull, NewPullError};
 #[cfg(windows)]
-pub use native::{PushDestination, PushRoot, ReceivePushError};
+pub use native::{PushDestination, PushRoot, QueryPushError, ReceivePushError};
 #[cfg(windows)]
 pub use native::{SourceStamp, StageFile, create_private_file, recheck_final};
 #[cfg(windows)]
@@ -80,7 +80,7 @@ mod native {
     mod child;
     mod new_pull;
     mod staging;
-    pub use agent_push::{PushDestination, PushRoot, ReceivePushError};
+    pub use agent_push::{PushDestination, PushRoot, QueryPushError, ReceivePushError};
     pub use child::{
         ChildKind, SourceStamp, StageFile, create_private_file, open_child, open_private_child,
         recheck_final,

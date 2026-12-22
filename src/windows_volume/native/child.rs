@@ -1926,6 +1926,12 @@ pub(super) mod tests {
             RepairExit::LostDone => {
                 assert_eq!(replay.publication, Publication::Receipt);
                 assert_eq!(held.query_publication(&request).unwrap(), Action::Completed);
+                let mut done = Vec::new();
+                held.confirm_push(&request, attempt.nonce)
+                    .unwrap()
+                    .unwrap()
+                    .write(&mut done, 3)?;
+                confirmation::read_completion(&mut done.as_slice(), attempt, 3, digest)?;
                 assert_eq!(held.read_journal(request.job)?, saved);
                 assert!(!path.join(STAGE_NAME).try_exists()?);
                 assert_eq!(fs::read(path.join(request.final_name))?, b"a");
@@ -1933,6 +1939,20 @@ pub(super) mod tests {
             }
             RepairExit::Ack | RepairExit::FailedReadbackSync => {
                 assert_eq!(replay.publication, Publication::Staging);
+                assert!(
+                    held.confirm_push(&request, attempt.nonce)
+                        .unwrap()
+                        .is_none()
+                );
+                let other = Binding {
+                    source: b"other",
+                    ..request
+                };
+                assert!(matches!(
+                    held.confirm_push(&other, attempt.nonce),
+                    Err(Error::Conflict(_))
+                ));
+                assert_eq!(held.read_journal(request.job)?, saved);
                 assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
                 let mut receiver = held.resume_receiver(&request, attempt.nonce).unwrap();
                 assert_eq!(receiver.bitmap().missing().next(), None);
@@ -1941,6 +1961,11 @@ pub(super) mod tests {
             }
             RepairExit::FailedIntentSync | RepairExit::KillAfterIntentSync => {
                 assert_eq!(replay.publication, Publication::Intent);
+                assert!(matches!(
+                    held.confirm_push(&request, attempt.nonce),
+                    Err(Error::Unknown(e)) if e.kind() == io::ErrorKind::InvalidData
+                ));
+                assert_eq!(held.read_journal(request.job)?, saved);
                 super::require_absent(held.parent(), request.final_name)?;
                 assert_eq!(fs::read(path.join(STAGE_NAME))?, b"a");
                 held.commit_intent(&request, attempt.nonce, Some(confirmed))
@@ -5220,6 +5245,197 @@ pub(super) mod tests {
         assert_eq!(fs::read(&taken)?, b"kept");
         assert_eq!(names(&root)?, [".lucifer", "shared", "taken"]);
         assert_eq!(names(&root.join(".lucifer"))?, ["lock"]);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_answers_a_push_query_and_resumes_only_a_staged_push() -> io::Result<()> {
+        use super::super::{ProfilePath, QueryPushError, ReceivePushError};
+        use crate::{
+            account_format::Access,
+            manifest::{Manifest, wire},
+            push_binding::{self, Principals, PushBinding},
+            recovery::{
+                checkpoint::{
+                    batch::Attempt,
+                    confirmation::{self, QueryResult},
+                    publication,
+                },
+                journal::header,
+            },
+            sender::windows::RootedSource,
+        };
+
+        let scratch = Scratch::new("agent-push-query");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::Create), || Ok(()))?
+            .ids;
+        let root = path.join(".xfer-agent").join("root");
+        let (account, chain) = open_test_agent(path)?;
+        let local = scratch.open();
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let open = |name: &'static str| {
+            chain
+                .open_push_root(&account)
+                .unwrap()
+                .unwrap()
+                .destination(name)
+        };
+        let plan_source = || RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
+        let digest = *blake3::hash(b"contents").as_bytes();
+        assert!(names(&root)?.is_empty());
+
+        for (job, name, expected) in [(1, "new", None), (2, "hashed", Some(digest))] {
+            let planned = plan_source().canonical().to_vec();
+            let manifest = Manifest::parse(&planned, expected.as_ref()).unwrap();
+            let push = PushBinding {
+                source: push_binding::source_id(b"D:/source"),
+                parent: *open(name)?.parent_id(),
+            };
+            let saved = header::encode(
+                &push.binding(job, principals, name, &manifest, expected),
+                &planned,
+            )?;
+            let plan = header::decode(&saved)?;
+            let request = |attempt| -> io::Result<Vec<u8>> {
+                let mut frames = Vec::new();
+                let unanswered = push_binding::initiate(
+                    attempt,
+                    principals,
+                    b"D:/source",
+                    &mut io::empty(),
+                    &mut frames,
+                );
+                assert!(unanswered.is_err());
+                wire::write(&mut frames, attempt, 2, &manifest)?;
+                Ok(frames)
+            };
+            let ask = |nonce| -> io::Result<_> {
+                let attempt = Attempt { job, nonce };
+                let mut output = Vec::new();
+                let served = open(name)?.answer_query_over_stdio(
+                    expected,
+                    attempt,
+                    &mut request(attempt)?.as_slice(),
+                    &mut output,
+                );
+                let answer = push_binding::query_saved_push(
+                    attempt,
+                    &plan,
+                    &mut output.as_slice(),
+                    &mut io::sink(),
+                );
+                Ok((served, answer))
+            };
+
+            let journal = root.join(".lucifer").join(format!("job-{job:032x}"));
+            let before = names(&root)?;
+            let (served, answer) = ask(5)?;
+            assert!(matches!(
+                served,
+                Err(QueryPushError::Query(publication::Error::Unknown(e)))
+                    if e.kind() == io::ErrorKind::NotFound
+            ));
+            assert!(answer.is_err());
+            assert_eq!(names(&root)?, before, "{name}");
+            assert!(!journal.try_exists()?, "{name}");
+
+            let start = Attempt { job, nonce: 6 };
+            let mut input = request(start)?;
+            confirmation::write_start(&mut input, start, 3, manifest.id())?;
+            let stopped = open(name)?.receive_over_stdio(
+                expected,
+                start,
+                &mut input.as_slice(),
+                &mut io::sink(),
+            );
+            assert!(matches!(stopped, Err(ReceivePushError::Receive(_))));
+            let staged = fs::read(&journal)?;
+            let (served, answer) = ask(7)?;
+            served.unwrap();
+            assert_eq!(answer?, QueryResult::Staging, "{name}");
+            assert_eq!(fs::read(&journal)?, staged, "{name}");
+            assert!(!root.join(name).try_exists()?);
+
+            let resume = Attempt { job, nonce: 8 };
+            let (mut agent_input, mut sender_output) = io::pipe()?;
+            let (mut sender_input, mut agent_output) = io::pipe()?;
+            let source = plan_source();
+            let (served, sent) = std::thread::scope(|scope| {
+                let plan = &plan;
+                let sender = scope.spawn(move || {
+                    let answer = push_binding::query_saved_push(
+                        resume,
+                        plan,
+                        &mut sender_input,
+                        &mut sender_output,
+                    )?;
+                    assert_eq!(answer, QueryResult::Staging);
+                    Ok::<_, io::Error>(RootedSource::resume_staged_push(
+                        resume,
+                        &plan.manifest,
+                        &mut sender_input,
+                        &mut sender_output,
+                        || Ok(source),
+                    ))
+                });
+                let served = open(name).map(|destination| {
+                    destination.answer_query_over_stdio(
+                        expected,
+                        resume,
+                        &mut agent_input,
+                        &mut agent_output,
+                    )
+                });
+                drop((agent_input, agent_output));
+                (served, sender.join().unwrap())
+            });
+            served?.unwrap();
+            sent?.unwrap();
+            assert_eq!(fs::read(root.join(name))?, b"contents", "{name}");
+
+            let published = fs::read(&journal)?;
+            let (served, answer) = ask(9)?;
+            served.unwrap();
+            assert_eq!(answer?, QueryResult::Receipt, "{name}");
+            assert_eq!(fs::read(&journal)?, published, "{name}");
+
+            let set_modified = |time| {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&journal)?
+                    .set_modified(time)
+            };
+            let written = fs::metadata(&journal)?.modified()?;
+            set_modified(written - std::time::Duration::from_secs(8 * 24 * 3600))?;
+            let (served, answer) = ask(10)?;
+            assert!(matches!(
+                served,
+                Err(QueryPushError::Query(publication::Error::Unknown(e)))
+                    if e.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(answer.is_err());
+            set_modified(written)?;
+
+            OpenOptions::new()
+                .write(true)
+                .open(root.join(name))?
+                .write_all(b"CONTENTS")?;
+            let (served, answer) = ask(11)?;
+            assert!(matches!(
+                served,
+                Err(QueryPushError::Query(publication::Error::Verification(_)))
+            ));
+            assert!(answer.is_err());
+            assert_eq!(fs::read(&journal)?, published, "{name}");
+        }
+        assert_eq!(names(&root)?, [".lucifer", "hashed", "new"]);
         Ok(())
     }
 
