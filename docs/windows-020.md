@@ -298,29 +298,15 @@ Check saved results before opening the source. Keep unresolved records.
 
 ## Hardware runbook (all pending)
 
-Reserve 90–120 minutes assuming installed OpenSSH and at least 10 MiB/s.
-Budget 15 minutes for setup, 20 for clean copies, 40–60 for fault injection
-and 15–25 for results and cleanup. Extend for a slower link or policy issues.
+The steps, the expected lines and the pass criteria are in the
+[hardware runbook](windows-020-runbook.md). No step has been run on real
+machines.
 
-1. Record build SHA, OS, NTFS volume, quota, shell, OpenSSH versions, route
-   and free space. Verify host keys and noninteractive PATH both ways.
-   Use disposable private roots and accounts, setup --access read-create,
-   setup --check and setup --import on each initiator. Check actual profile
-   and inherited ACL refusals, junctions, aliases, scanner sharing and binary
-   pipes. Keep unrelated data out of the test directories.
-2. Run Linux push and pull, then Windows push and pull. Use fresh names for
-   empty, all-byte, 4 MiB + 1 and 1 GiB random fixtures. Record independent
-   BLAKE3 before copying and compare final bytes and IDs. Try a wrong hash,
-   read-only policy, dry-run and a pre-existing sentinel. Require unchanged
-   sentinel and no dry-run artifacts. Log planning, sync and readback times.
-3. In each cell use 128 MiB + 1 and a test build with phase barriers and
-   requested-index logging. Cut SSH mid-frame and kill each endpoint before
-   and after a batch flush. Check final absence. With processes stopped,
-   corrupt one recorded chunk. Repeat the command and compare requested
-   indices to missing plus damaged chunks. Require the original job and hash.
-4. Stop after intent, after rename and before receipt. Drop DONE separately.
-   Retry with source unavailable after publication. Require push query or
-   local pull reconciliation, same final ID, no second publication. Race
-   sentinel creation at rename. Keep traces, status, timings, byte counts
-   and failures per cell. Remove only resolved test fixtures and restore
-   test settings. Preserve unexplained evidence for diagnosis.
+The runbook uses release builds. A release build cannot stop at a phase
+boundary and prints no chunk indices, and the repository has no test build
+that does. The runbook therefore cuts transfers by time and compares the
+bytes on the wire. Tests on windows-latest cover the exact points. Four
+use two processes: a kill between intent and rename, an exit at rename, a
+failed receipt flush and a lost DONE. One races the rename in two threads.
+
+The runbook leaves out quotas and power loss.
