@@ -77,6 +77,12 @@ jobs:
         env:
           XFER_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test --locked --test windows_dry_run -- --ignored --exact binary_agent_publishes_a_push_and_refuses_a_taken_name --nocapture
+      - name: Push two chunks to the configured Windows agent binary and pull them back
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          XFER_TEST_RUNNER: ${{ runner.environment }}
+        run: cargo test --locked --test windows_dry_run -- --ignored --exact binary_agent_receives_two_chunks_and_serves_them_back --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest

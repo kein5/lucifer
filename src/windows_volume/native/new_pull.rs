@@ -95,16 +95,31 @@ impl<'j> NewPull<'j, '_> {
     /// request 1, then receive as [`Self::receive_over_stdio`] does. Return the
     /// file digest and the SSH shutdown result separately.
     pub fn transfer_over_ssh(
-        mut self,
+        self,
     ) -> (
         LockedJob<'j>,
         Result<(Digest, io::Result<()>), NewPullError>,
     ) {
-        let result = crate::ssh::transfer(
-            self.job.index.account,
-            self.alias,
-            Transfer::Pull,
-            self.attempt,
+        match crate::ssh::connect(self.job.index.account, self.alias) {
+            Ok((child, greeting)) => self.transfer_over_child(child, greeting),
+            Err(error) => (self.job.index, Err(error.into())),
+        }
+    }
+
+    /// Transfer like [`Self::transfer_over_ssh`] over a child that the
+    /// caller started. The child must answer the greeting by `greeting`.
+    pub fn transfer_over_child(
+        mut self,
+        child: crate::windows_pipe::Child,
+        greeting: std::time::Instant,
+    ) -> (
+        LockedJob<'j>,
+        Result<(Digest, io::Result<()>), NewPullError>,
+    ) {
+        let result = crate::ssh::exchange(
+            child,
+            greeting,
+            Some((Transfer::Pull, self.attempt)),
             |mut input, mut output| self.transfer_over_stdio(&mut input, &mut output),
         );
         (self.job.index, result)
