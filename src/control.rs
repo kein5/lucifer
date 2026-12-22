@@ -30,6 +30,8 @@ use crate::{
 };
 use std::io::{self, ErrorKind, Read, Write};
 
+#[cfg(any(windows, test))]
+mod deadline;
 pub mod inspect;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -42,10 +44,10 @@ pub(crate) use linux::serve_from;
 pub use linux::{AgentError, fetch, serve};
 #[cfg(target_os = "linux")]
 use linux::{serve_hello, serve_request};
-#[cfg(all(test, windows))]
-pub(crate) use windows::serve_from;
 #[cfg(windows)]
 pub use windows::{AgentError, serve};
+#[cfg(all(test, windows))]
+pub(crate) use windows::{serve_from, serve_with_short_stage};
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";

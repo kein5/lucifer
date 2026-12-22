@@ -151,6 +151,10 @@ impl<'a> RootedSource<'a> {
         &self.encoded
     }
 
+    pub(crate) fn layout(&self) -> Layout {
+        self.source.layout
+    }
+
     pub fn transfer(
         mut self,
         attempt: Attempt,

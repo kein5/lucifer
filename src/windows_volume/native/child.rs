@@ -5007,6 +5007,150 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn agent_gives_up_on_a_peer_that_stalls_at_any_point_of_a_pull() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{
+            account_format::Access,
+            chunk,
+            control::{AgentError, serve_from, serve_with_short_stage},
+            recovery::checkpoint::batch::{Attempt, Request},
+            sender::windows::{Error as SourceError, StdioError},
+            ssh::Stage,
+        };
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        // Long enough that only the stalled operation can outlast it.
+        const LIMIT: Duration = Duration::from_secs(1);
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        let scratch = Scratch::new("agent-pull-stall");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        ProfilePath::open_path(path).unwrap().configure(
+            &Account::current()?,
+            Some(Access::Read),
+            || Ok(()),
+        )?;
+        let (account, chain) = open_test_agent(path)?;
+        let root = chain.open_pull_root(&account)?.unwrap();
+        create_private_file(root.as_handle(), "data", &account)?.write_all(b"abc")?;
+        drop(root);
+        drop(chain);
+
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let outer = b"\0\0\0\x06XFER\x01\x13";
+        let inner = b"\0\0\0\x06XFER\x01\x03";
+        let mut id = attempt.job.to_be_bytes().to_vec();
+        id.extend(attempt.nonce.to_be_bytes());
+        id.extend(1u64.to_be_bytes());
+        let mut exchange = [
+            outer.as_slice(),
+            inner,
+            &45u32.to_be_bytes(),
+            &id,
+            b"\x02data",
+        ]
+        .concat();
+        let after_request = exchange.len();
+        let request = Request {
+            attempt,
+            number: 1,
+            index: 0,
+        };
+        chunk::request(&mut exchange, request)?;
+        let after_chunk = exchange.len();
+        // The end frame is the last thing this peer sends. DONE never comes.
+        chunk::finish(&mut exchange, attempt, 1)?;
+
+        // The peer sends `sent`, keeps both pipes open and says nothing more.
+        // The agent must stop where an EOF would have stopped it.
+        let stall = |sent: &[u8], stage: Stage| -> io::Result<AgentError> {
+            let (agent_input, mut peer_output) = io::pipe()?;
+            let (mut peer_input, agent_output) = io::pipe()?;
+            peer_output.write_all(sent)?;
+            let profile = path.to_path_buf();
+            let (send, recv) = mpsc::channel();
+            let started = Instant::now();
+            thread::spawn(move || {
+                let open = || open_test_profile(&profile);
+                send.send(serve_with_short_stage(
+                    agent_input,
+                    agent_output,
+                    open,
+                    stage,
+                    LIMIT,
+                ))
+            });
+            let error = recv
+                .recv_timeout(WATCHDOG)
+                .expect("the agent kept waiting for a stalled peer")
+                .unwrap_err();
+            assert!(started.elapsed() >= LIMIT, "{stage:?}: {error:?}");
+            let mut received = Vec::new();
+            peer_input.read_to_end(&mut received)?;
+            drop(peer_output);
+            let mut before_eof = Vec::new();
+            serve_from(sent, &mut before_eof, || open_test_profile(path)).unwrap_err();
+            assert_eq!(received, before_eof, "{stage:?}: {error:?}");
+            Ok(error)
+        };
+        let timed_out = |error: &io::Error, message: &str| {
+            error.kind() == io::ErrorKind::TimedOut && error.to_string() == message
+        };
+
+        let error = stall(b"", Stage::Greeting)?;
+        assert!(
+            matches!(&error, AgentError::Exchange(e) if timed_out(e, "SSH greeting timeout after 30s")),
+            "{error:?}"
+        );
+
+        // Neither the inner hello nor the request arrives. Inspect and the
+        // base feature wait for their request under the same deadline.
+        for sent in [
+            &exchange[..outer.len()],
+            &exchange[..outer.len() + inner.len()],
+            b"\0\0\0\x06XFER\x01\x41",
+            b"\0\0\0\x06XFER\x01\x01",
+        ] {
+            let error = stall(sent, Stage::Response)?;
+            assert!(
+                matches!(&error, AgentError::Exchange(e) if timed_out(e, "response or progress timeout after 30s")),
+                "{error:?}"
+            );
+        }
+
+        // The agent has sent the manifest, then the chunk. No end frame follows.
+        for sent in [&exchange[..after_request], &exchange[..after_chunk]] {
+            let error = stall(sent, Stage::Transfer)?;
+            assert!(
+                matches!(
+                    &error,
+                    AgentError::Transfer(StdioError::Source(SourceError::Send(
+                        crate::sender::Error::Transport(e)
+                    ))) if timed_out(e, "transfer progress timeout after 120s")
+                ),
+                "{error:?}"
+            );
+        }
+
+        // CONF is sent. A receiver that never answers leaves the outcome unknown.
+        let error = stall(&exchange, Stage::Transfer)?;
+        assert!(
+            matches!(
+                &error,
+                AgentError::Transfer(StdioError::OutcomeUnknown(e))
+                    if e.kind() == io::ErrorKind::TimedOut
+            ),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
     type Pushed = (
         crate::push_binding::PushBinding,
         Result<(), crate::sender::windows::StdioError>,
