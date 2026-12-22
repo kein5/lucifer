@@ -73,7 +73,6 @@ pub(super) fn serve_pipes(
     serve_timed(input, output.clone(), open, clock, Some(output))
 }
 
-/// Serve over pipes like the CLI agent.
 #[cfg(test)]
 pub(crate) fn serve_like_cli(
     input: impl Read + Send + 'static,

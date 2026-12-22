@@ -183,7 +183,6 @@ impl Read for Input {
     }
 }
 
-/// Clones write to the same pipe, one whole call at a time.
 #[derive(Clone)]
 pub(super) struct Output(Rc<RefCell<Helper>>, AgentClock);
 
@@ -384,7 +383,6 @@ mod tests {
                     Err(error) => break error,
                 }
             };
-            // The pipe is abandoned for a clone of the output too.
             assert_eq!(clone.write(b"w").unwrap_err().kind(), ErrorKind::TimedOut);
             error
         });

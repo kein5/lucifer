@@ -6243,9 +6243,7 @@ pub(super) mod tests {
         const WATCHDOG: Duration = Duration::from_secs(30);
 
         /// The agent's output when the sender stops reading and the pipe is
-        /// full. Every record passes until a zero length introduces a work
-        /// record. That write blocks until the test drops the other end of
-        /// `stopped`.
+        /// full. A zero length introduces a work record, and that write blocks.
         struct StopsAtWork {
             length: Vec<u8>,
             data: usize,
