@@ -447,7 +447,7 @@ fn remote(value: &OsStr) -> Option<(&str, &str)> {
 
 #[cfg(windows)]
 fn agent_failure(error: control::AgentError) -> ExitCode {
-    use control::AgentError::{Denied, Exchange, Plan, Prepare, Transfer};
+    use control::AgentError::{Denied, Exchange, Plan, Prepare, Push, Query, Transfer};
     match error {
         Exchange(error) if control::is_unsupported_hello(&error) => {
             diagnostic(8, "unsupported SSH agent protocol")
@@ -457,6 +457,52 @@ fn agent_failure(error: control::AgentError) -> ExitCode {
         Prepare(_) => diagnostic(9, "cannot prepare transfer"),
         Plan(error) => source_failure(error, "pull"),
         Transfer(error) => sender_failure(error, "pull"),
+        Push(error) => {
+            let (code, message) = agent_push_diagnostic(&error);
+            diagnostic(code, message)
+        }
+        Query(error) => {
+            let (code, message) = agent_query_diagnostic(&error);
+            diagnostic(code, message)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn agent_push_diagnostic(
+    error: &lucifer_xfer::windows_volume::ReceivePushError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::{manifest::wire::ReadError, windows_volume::ReceivePushError::*};
+
+    match error {
+        Binding(_) | Start(_) | Manifest(ReadError::Io(_)) => (4, PUSH.exchange),
+        Manifest(_) => (5, "invalid push manifest"),
+        Create(e) => local_diagnostic(&PUSH, e.kind(), PUSH.store),
+        Receive(e) => receive_diagnostic(&PUSH, e),
+        Commit(e) => commit_diagnostic(&PUSH, e),
+    }
+}
+
+#[cfg(windows)]
+fn agent_query_diagnostic(
+    error: &lucifer_xfer::windows_volume::QueryPushError,
+) -> (u8, &'static str) {
+    use lucifer_xfer::{
+        manifest::wire::ReadError, recovery::RecoveryError, windows_volume::QueryPushError::*,
+    };
+    use std::io::ErrorKind;
+
+    match error {
+        Binding(_) | Manifest(ReadError::Io(_)) => (4, PUSH.exchange),
+        Manifest(_) => (5, "invalid push manifest"),
+        Resume(RecoveryError::Io(e))
+            if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) =>
+        {
+            (7, "unknown: insufficient space for push recovery")
+        }
+        Query(_) | Exchange(_) | Resume(_) => (4, "unknown: push result unconfirmed"),
+        Receive(e) => receive_diagnostic(&PUSH, e),
+        Commit(e) => commit_diagnostic(&PUSH, e),
     }
 }
 
@@ -597,15 +643,15 @@ fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
             _ => (9, "cannot save pull to pending copy index"),
         },
-        Manifest(ReadError::Io(_)) => (4, "pull exchange failed"),
+        Manifest(ReadError::Io(_)) => (4, PULL.exchange),
         Manifest(ReadError::Manifest(manifest::Error::ExpectationMismatch)) => {
             (5, "pull source does not match --hash")
         }
         Manifest(_) => (5, "invalid pull manifest"),
-        Destination(e) => pull_local_diagnostic(e.kind(), "cannot open pull destination"),
-        Create(e) => pull_local_diagnostic(e.kind(), "cannot store pull"),
-        Receive(e) => pull_receive_diagnostic(e),
-        Commit(e) => pull_commit_diagnostic(e),
+        Destination(e) => local_diagnostic(&PULL, e.kind(), "cannot open pull destination"),
+        Create(e) => local_diagnostic(&PULL, e.kind(), PULL.store),
+        Receive(e) => receive_diagnostic(&PULL, e),
+        Commit(e) => commit_diagnostic(&PULL, e),
         Published { .. } => (4, "pull published but cannot send completion"),
     }
 }
@@ -629,11 +675,11 @@ fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
         Classify(_) | Attempt(_) | NotStaging(_) | Resume(_) => {
             (4, "unknown: pull completion unconfirmed")
         }
-        Manifest(ReadError::Io(_)) => (4, "pull exchange failed"),
+        Manifest(ReadError::Io(_)) => (4, PULL.exchange),
         Manifest(_) => (5, "invalid pull manifest"),
         SourceChanged => (10, "pull source changed"),
-        Receive(e) => pull_receive_diagnostic(e),
-        Commit(e) => pull_commit_diagnostic(e),
+        Receive(e) => receive_diagnostic(&PULL, e),
+        Commit(e) => commit_diagnostic(&PULL, e),
     }
 }
 
@@ -649,20 +695,55 @@ fn handshake_diagnostic(error: &std::io::Error, other: &'static str) -> (u8, &'s
 }
 
 #[cfg(windows)]
-fn pull_receive_diagnostic(
+struct Wording {
+    exchange: &'static str,
+    store: &'static str,
+    verification: &'static str,
+    conflict: &'static str,
+    unconfirmed: &'static str,
+    uncertain: &'static str,
+    unsent: &'static str,
+}
+
+#[cfg(windows)]
+const PULL: Wording = Wording {
+    exchange: "pull exchange failed",
+    store: "cannot store pull",
+    verification: "pull verification failed",
+    conflict: "pull destination conflict",
+    unconfirmed: "unknown: pull completion unconfirmed",
+    uncertain: "pull published with uncertain durability",
+    unsent: "pull published but cannot send completion",
+};
+
+#[cfg(windows)]
+const PUSH: Wording = Wording {
+    exchange: "push exchange failed",
+    store: "cannot store push",
+    verification: "push verification failed",
+    conflict: "push destination conflict",
+    unconfirmed: "unknown: push completion unconfirmed",
+    uncertain: "push published with uncertain durability",
+    unsent: "push published but cannot send completion",
+};
+
+#[cfg(windows)]
+fn receive_diagnostic(
+    words: &Wording,
     error: &lucifer_xfer::recovery::checkpoint::batch::ReceiveError,
 ) -> (u8, &'static str) {
     use lucifer_xfer::recovery::checkpoint::batch::{Error, ReceiveError::*};
 
     match error {
-        Transport(_) => (4, "pull exchange failed"),
-        Checkpoint(e) | Batch(Error::Io(e)) => pull_local_diagnostic(e.kind(), "cannot store pull"),
-        Batch(_) => (5, "pull verification failed"),
+        Transport(_) => (4, words.exchange),
+        Checkpoint(e) | Batch(Error::Io(e)) => local_diagnostic(words, e.kind(), words.store),
+        Batch(_) => (5, words.verification),
     }
 }
 
 #[cfg(windows)]
-fn pull_commit_diagnostic(
+fn commit_diagnostic(
+    words: &Wording,
     error: &lucifer_xfer::recovery::checkpoint::publication::StdioError,
 ) -> (u8, &'static str) {
     use lucifer_xfer::recovery::{
@@ -671,26 +752,28 @@ fn pull_commit_diagnostic(
     };
 
     match error {
-        Confirmation(_) => (4, "pull exchange failed"),
+        Confirmation(_) => (4, words.exchange),
         Publication(Error::Unpublished(e) | Error::Verification(readback::Error::Io(e))) => {
-            pull_local_diagnostic(e.kind(), "cannot store pull")
+            local_diagnostic(words, e.kind(), words.store)
         }
-        Publication(Error::Verification(_)) => (5, "pull verification failed"),
-        Publication(Error::Conflict(_)) => (6, "pull destination conflict"),
-        Publication(Error::Unknown(_)) => (4, "unknown: pull completion unconfirmed"),
-        Publication(Error::PublishedUncertain(_)) => {
-            (4, "pull published with uncertain durability")
-        }
-        Published(_) => (4, "pull published but cannot send completion"),
+        Publication(Error::Verification(_)) => (5, words.verification),
+        Publication(Error::Conflict(_)) => (6, words.conflict),
+        Publication(Error::Unknown(_)) => (4, words.unconfirmed),
+        Publication(Error::PublishedUncertain(_)) => (4, words.uncertain),
+        Published(_) => (4, words.unsent),
     }
 }
 
 #[cfg(windows)]
-fn pull_local_diagnostic(kind: std::io::ErrorKind, other: &'static str) -> (u8, &'static str) {
+fn local_diagnostic(
+    words: &Wording,
+    kind: std::io::ErrorKind,
+    other: &'static str,
+) -> (u8, &'static str) {
     use std::io::ErrorKind;
 
     match kind {
-        ErrorKind::AlreadyExists | ErrorKind::WouldBlock => (6, "pull destination conflict"),
+        ErrorKind::AlreadyExists | ErrorKind::WouldBlock => (6, words.conflict),
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (7, "insufficient space"),
         _ => (9, other),
     }
@@ -744,6 +827,74 @@ fn pull_handshake_keeps_refusals_and_separates_unsupported_hello() {
             new_pull_diagnostic(&Handshake(error)),
             (4, "SSH agent exchange failed")
         );
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn agent_exits_with_the_codes_a_push_sender_reads() {
+    use lucifer_xfer::{
+        recovery::{
+            RecoveryError,
+            checkpoint::{
+                batch::ReceiveError,
+                publication::{Error, StdioError},
+            },
+        },
+        windows_volume::{QueryPushError, ReceivePushError},
+    };
+    use std::io::ErrorKind;
+
+    let full = || std::io::Error::from(ErrorKind::StorageFull);
+    let taken = || std::io::Error::from(ErrorKind::AlreadyExists);
+    for (error, expected) in [
+        (
+            ReceivePushError::Create(taken()),
+            (6, "push destination conflict"),
+        ),
+        (
+            ReceivePushError::Create(ErrorKind::WouldBlock.into()),
+            (6, "push destination conflict"),
+        ),
+        (ReceivePushError::Create(full()), (7, "insufficient space")),
+        (
+            ReceivePushError::Receive(ReceiveError::Checkpoint(ErrorKind::QuotaExceeded.into())),
+            (7, "insufficient space"),
+        ),
+        (
+            ReceivePushError::Commit(StdioError::Publication(Error::Conflict(taken()))),
+            (6, "push destination conflict"),
+        ),
+        (
+            ReceivePushError::Commit(StdioError::Published(ErrorKind::BrokenPipe.into())),
+            (4, "push published but cannot send completion"),
+        ),
+        (
+            ReceivePushError::Start(ErrorKind::UnexpectedEof.into()),
+            (4, "push exchange failed"),
+        ),
+    ] {
+        assert_eq!(agent_push_diagnostic(&error), expected, "{error:?}");
+    }
+    for (error, expected) in [
+        (
+            QueryPushError::Resume(RecoveryError::Io(full())),
+            (7, "unknown: insufficient space for push recovery"),
+        ),
+        (
+            QueryPushError::Resume(RecoveryError::Io(taken())),
+            (4, "unknown: push result unconfirmed"),
+        ),
+        (
+            QueryPushError::Query(Error::Conflict(taken())),
+            (4, "unknown: push result unconfirmed"),
+        ),
+        (
+            QueryPushError::Receive(ReceiveError::Checkpoint(full())),
+            (7, "insufficient space"),
+        ),
+    ] {
+        assert_eq!(agent_query_diagnostic(&error), expected, "{error:?}");
     }
 }
 
@@ -1952,7 +2103,7 @@ fn write_recovered_pull<'j, 'r>(
             Error::Unknown(error) | Error::Verification(readback::Error::Io(error)),
         )) => resume_pull_diagnostic(&PullReceiveError::Classify(readback::Error::Io(error))),
         Err(RecoverPullError::Finish(error)) => {
-            pull_commit_diagnostic(&StdioError::Publication(error))
+            commit_diagnostic(&PULL, &StdioError::Publication(error))
         }
     };
     let _ = writeln!(output, "xfer: {message}");

@@ -18,29 +18,34 @@ a transfer record.
 
 ## Split at owned handles
 
-On Windows, `xfer agent --stdio` accepts import, inspect and pull with
-progress records over pipes. Pull requires the outer 0x13 greeting and
-the inner 0x03 greeting. The agent reports planning progress and sends
-the file only if the configured policy allows reads. The Windows agent
-requires `.xfer-agent/principals` even for read-only access.
+On Windows, `xfer agent --stdio` accepts import, inspect, pull and push
+with progress records over pipes. Pull requires the outer 0x13 greeting and
+the inner 0x03 greeting. Push requires 0x15 with 0x05, or 0x35 with 0x25
+when the request carries an expected hash. The agent reports planning
+progress and sends the file only if the configured policy allows reads.
+It receives a new push or answers a result query only if the policy allows
+create. The Windows agent requires `.xfer-agent/principals` even for
+read-only access.
 It replies to valid base copy requests with status 8. It returns the base
 hello and exits with code 8 for incompatible initial greetings.
-After accepting 0x13, it exits with code 8 on a mismatched feature
-in the inner greeting without sending another greeting.
+After accepting an outer greeting, it exits with code 8 on a mismatched
+feature in the inner greeting without sending another greeting.
 The Windows agent gives every read and write of its pipes a deadline. A
 helper thread for each pipe makes the blocking call. The agent allows 30
 seconds for the first greeting. Import, inspect and base requests must
-then finish within another 30 seconds. A pull gets those 30 seconds until
+then finish within another 30 seconds. A pull or a push gets those 30 seconds until
 its request arrives. After that each read or write gets 120 seconds. Once
 the agent has sent CONF, it waits for DONE for 120 seconds plus one second
 for each chunk, because the receiver reads the file back before it answers
 and sends nothing meanwhile. A timeout fails like any other pipe error and
 keeps the existing exit codes. The Linux agent sets no deadlines.
-Only the Linux agent accepts a push binding.
 Linux and Windows share progress negotiation and record decoding.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
-The library has `PushDestination::receive_over_stdio`, which receives a new
+For a push request, the Windows agent refuses a missing destination parent
+with status 12 before it accepts request 1. It sends no progress records
+while it receives or verifies a push.
+`PushDestination::receive_over_stdio` receives a new
 push beneath the Windows agent root. It answers SRCE with PRNT for the
 configured principals and waits for STRT 3 before it locks the parent.
 `PushDestination::answer_query_over_stdio` answers a result query for a
@@ -48,8 +53,12 @@ started push. It checks the journal and the final file under the parent
 lock and releases the lock. Then it sends DONE 3 for a verified receipt or
 STAG 3 when the journal records staging only. After STRT 4, it locks the
 parent again and resumes the staged job with completion 5.
-No command reaches either function. `xfer agent --stdio` does not route
-push requests to them.
+While it receives a new push, the Windows agent exits with code 6 for a
+destination conflict and 7 for insufficient space. A result query that
+fails before STAG 4 exits with code 4. Two failures differ. An invalid
+manifest 2 exits with code 5. A staged job that cannot be reopened for lack
+of space exits with code 7. After STAG 4, receiving and committing exit with
+the same codes as in a new push.
 For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.

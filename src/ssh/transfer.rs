@@ -218,7 +218,7 @@ pub(crate) mod tests {
         let (mut stdin, mut stdout) = (io::stdin(), io::stdout());
         stdout.write_all(&[0])?;
         stdout.flush()?;
-        if mode == "pull-agent-mixed" {
+        if mode == "agent-mixed" {
             let (input, output) = crate::windows_pipe::agent_stdio()?;
             let error = crate::control::serve_from(input, output, || panic!("opened profile"))
                 .unwrap_err()
@@ -229,6 +229,10 @@ pub(crate) mod tests {
         if matches!(mode.as_str(), "pull-agent" | "pull-agent-fail") {
             crate::windows_volume::serve_test_pull(PULL_DATA)?;
             process::exit(i32::from(mode == "pull-agent-fail"));
+        }
+        if let Some(profile) = mode.strip_prefix("push-agent=") {
+            crate::windows_volume::serve_test_push(profile.as_ref())?;
+            process::exit(0);
         }
         let mut request = [0; 10];
         stdin.read_exact(&mut request)?;
@@ -548,25 +552,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pull_agent_rejects_a_split_push_hello_after_a_pipe_timeout() -> io::Result<()> {
-        with_peer("pull-agent-mixed", |mut child, deadline| {
-            let stdin = child.stdin.as_mut().unwrap();
-            assert_eq!(stdin.write(PULL_HELLO, deadline)?, PULL_HELLO.len());
-            let mut byte = [0];
-            for &expected in PULL_HELLO {
-                assert_eq!(child.stdout.read(&mut byte, deadline)?, 1);
-                assert_eq!(byte, [expected]);
-            }
-            let prefix = b"\0\0\0\x06XFER\x01";
-            assert_eq!(stdin.write(prefix, deadline)?, prefix.len());
-            let timeout = Instant::now() + Duration::from_millis(20);
-            let error = child.stdout.read(&mut byte, timeout).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert_eq!(stdin.write(&[0x05], deadline)?, 1);
-            assert_eq!(child.stdout.read(&mut byte, deadline)?, 0);
-            assert_eq!(child.wait(deadline)?, 0);
-            Ok(())
-        })
+    fn agent_rejects_a_split_hello_of_another_feature_after_a_pipe_timeout() -> io::Result<()> {
+        for (outer, inner) in [(PULL_HELLO, 0x05), (HELLO, 0x25), (HASH_HELLO, 0x05)] {
+            with_peer("agent-mixed", |mut child, deadline| -> io::Result<()> {
+                let stdin = child.stdin.as_mut().unwrap();
+                assert_eq!(stdin.write(outer, deadline)?, outer.len());
+                let mut byte = [0];
+                for &expected in outer {
+                    assert_eq!(child.stdout.read(&mut byte, deadline)?, 1);
+                    assert_eq!(byte, [expected]);
+                }
+                let prefix = b"\0\0\0\x06XFER\x01";
+                assert_eq!(stdin.write(prefix, deadline)?, prefix.len());
+                let timeout = Instant::now() + Duration::from_millis(20);
+                let error = child.stdout.read(&mut byte, timeout).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(stdin.write(&[inner], deadline)?, 1);
+                assert_eq!(child.stdout.read(&mut byte, deadline)?, 0);
+                assert_eq!(child.wait(deadline)?, 0);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

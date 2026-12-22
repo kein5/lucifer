@@ -31,6 +31,8 @@ pub enum AgentError {
     Prepare(io::Error),
     Plan(crate::sender::SourceError),
     Transfer(crate::sender::windows::StdioError),
+    Push(crate::windows_volume::ReceivePushError),
+    Query(crate::windows_volume::QueryPushError),
 }
 
 impl From<io::Error> for AgentError {
@@ -94,8 +96,8 @@ fn serve_timed(
 ) -> Result<(), AgentError> {
     let hello = read_frame(&mut input)?;
     clock.begin(Stage::Response);
-    if let Some(progress::Transfer::Pull) = progress::Transfer::offered(&hello) {
-        return progress::serve_pull(input, output, open, clock);
+    if let Some(transfer) = progress::Transfer::offered(&hello) {
+        return progress::serve_transfer(input, output, open, transfer, clock);
     }
     serve_hello(input, output, &hello, open).map_err(AgentError::Exchange)
 }
