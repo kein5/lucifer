@@ -5,7 +5,6 @@
 use super::*;
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
-#[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
 const PULL_RECORDS: &[u8; 6] = b"XFER\x01\x13";
@@ -36,7 +35,6 @@ impl Transfer {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub(super) fn offered(hello: &[u8]) -> Option<Self> {
         [Self::Pull, Self::Push, Self::HashPush]
             .into_iter()
@@ -50,7 +48,6 @@ pub fn start(input: &mut impl Read, output: &mut impl Write, transfer: Transfer)
     check_hello(&read_frame(input)?, feature)
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn accept<W: Write>(
     input: &mut impl Read,
     mut output: W,
@@ -64,9 +61,7 @@ fn accept<W: Write>(
     Ok((records, inner))
 }
 
-#[cfg(any(target_os = "linux", test))]
 struct Records<W>(W);
-#[cfg(any(target_os = "linux", test))]
 impl<W: Write> Write for Records<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = data.len().min(LIMIT);
@@ -81,14 +76,12 @@ impl<W: Write> Write for Records<W> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 struct Meter {
     attempt: Attempt,
     total: u64,
     last: Option<Instant>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl Meter {
     fn worked(
         &mut self,
@@ -149,18 +142,33 @@ pub fn serve_cli() -> Result<(), AgentError> {
     result
 }
 
-#[cfg(all(windows, test))]
+/// Every read and write of the agent's stdio has a deadline, so a peer
+/// that stops cannot keep the agent waiting.
+#[cfg(windows)]
+pub fn serve_cli() -> Result<(), AgentError> {
+    let clock = deadline::AgentClock::start();
+    let (input, output) = crate::windows_pipe::agent_stdio()?;
+    windows::serve_pipes(input, output, windows::open_profile, &clock)
+}
+
+/// The response stage ends when the request has been read. The transfer
+/// stage then covers planning records, the reply, the manifest and chunks.
+/// After CONF only the wait for DONE remains.
+#[cfg(windows)]
 pub(super) fn serve_pull(
     mut input: impl Read,
     output: impl Write,
     open: impl FnOnce() -> windows::OpenProfile,
+    clock: &deadline::AgentClock,
 ) -> Result<(), AgentError> {
     use crate::sender::windows::RootedSource;
+    use crate::ssh::Stage;
     use crate::windows_volume::{AgentDirectoryError, ProfileError};
     use std::os::windows::io::AsHandle;
 
     let (mut records, inner) = accept(&mut input, output, Transfer::Pull)?;
     let body = read_frame(&mut input)?;
+    clock.begin(Stage::Transfer);
     let Some((request, _)) = negotiate_request(&body, inner, &mut records)? else {
         return Ok(());
     };
@@ -194,8 +202,11 @@ pub(super) fn serve_pull(
     })
     .map_err(AgentError::Plan)?;
     write_frame(&mut records, &reply(attempt, ACCEPTED))?;
+    let layout = source.layout();
     source
-        .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut records)
+        .serve_pull_then(attempt, 2, 3, &mut input, &mut records, || {
+            clock.await_completion(layout)
+        })
         .map_err(AgentError::Transfer)
 }
 
@@ -413,9 +424,11 @@ mod tests {
         let mut input = Vec::new();
         write_frame(&mut input, PULL_HELLO)?;
         write_frame(&mut input, &request.encode())?;
+        let clock = deadline::AgentClock::start();
         let serve = |failure| {
             let mut wire = Vec::new();
-            let error = serve_pull(input.as_slice(), &mut wire, || Err(failure)).unwrap_err();
+            let error =
+                serve_pull(input.as_slice(), &mut wire, || Err(failure), &clock).unwrap_err();
             assert!(matches!(error, AgentError::Prepare(e) if e.kind() == ErrorKind::NotFound));
             wire
         };
@@ -430,9 +443,12 @@ mod tests {
         assert_eq!(serve(ProfileError::MissingAgentDirectory), expected);
 
         let mut partial = vec![0; expected.len() - 1];
-        let error = serve_pull(input.as_slice(), partial.as_mut_slice(), || {
-            Err(ProfileError::MissingAgentDirectory)
-        })
+        let error = serve_pull(
+            input.as_slice(),
+            partial.as_mut_slice(),
+            || Err(ProfileError::MissingAgentDirectory),
+            &clock,
+        )
         .unwrap_err();
         assert_eq!(error.into_exchange().kind(), ErrorKind::WriteZero);
         assert_eq!(partial, expected[..partial.len()]);

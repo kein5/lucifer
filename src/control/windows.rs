@@ -1,5 +1,7 @@
+use super::deadline::AgentClock;
 use super::*;
 use crate::{
+    ssh::Stage,
     windows_account::Account,
     windows_volume::{ProfileChain, ProfileError},
 };
@@ -13,16 +15,17 @@ pub(super) type OpenProfile = Result<(Account, ProfileChain), ProfileError>;
 /// when it cannot.
 pub fn serve(mut input: impl Read, output: impl Write) -> io::Result<()> {
     let hello = read_frame(&mut input)?;
-    serve_hello(input, output, &hello, || {
-        let account = Account::current().map_err(ProfileError::Setup)?;
-        let chain = ProfileChain::open(&account)?;
-        Ok((account, chain))
-    })
+    serve_hello(input, output, &hello, open_profile)
 }
 
-#[cfg(test)]
+pub(super) fn open_profile() -> OpenProfile {
+    let account = Account::current().map_err(ProfileError::Setup)?;
+    let chain = ProfileChain::open(&account)?;
+    Ok((account, chain))
+}
+
 #[derive(Debug)]
-pub(crate) enum AgentError {
+pub enum AgentError {
     Exchange(io::Error),
     Denied,
     Prepare(io::Error),
@@ -30,7 +33,6 @@ pub(crate) enum AgentError {
     Transfer(crate::sender::windows::StdioError),
 }
 
-#[cfg(test)]
 impl From<io::Error> for AgentError {
     fn from(error: io::Error) -> Self {
         Self::Exchange(error)
@@ -49,13 +51,51 @@ impl AgentError {
 
 #[cfg(test)]
 pub(crate) fn serve_from(
-    mut input: impl Read,
+    input: impl Read,
     output: impl Write,
     open: impl FnOnce() -> OpenProfile,
 ) -> Result<(), AgentError> {
+    serve_timed(input, output, open, &AgentClock::start())
+}
+
+/// Serve one exchange over the agent's pipes. `clock` gives every read and
+/// write a deadline, so a peer that stops cannot keep the agent waiting.
+pub(super) fn serve_pipes(
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    open: impl FnOnce() -> OpenProfile,
+    clock: &AgentClock,
+) -> Result<(), AgentError> {
+    let (input, output) = clock.open(input, output)?;
+    serve_timed(input, output, open, clock)
+}
+
+/// Serve over pipes like the CLI agent, but let `stage` last only `limit`.
+/// The wait for DONE then lasts as long as the transfer stage.
+#[cfg(test)]
+pub(crate) fn serve_with_short_stage(
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    open: impl FnOnce() -> OpenProfile,
+    stage: Stage,
+    limit: std::time::Duration,
+) -> Result<(), AgentError> {
+    serve_pipes(input, output, open, &AgentClock::short(stage, limit))
+}
+
+/// Serve one exchange and tell `clock` where it stands. The greeting stage
+/// ends with the first frame. Import, inspect and base requests finish in
+/// the response stage. The caller times `input` and `output` with `clock`.
+fn serve_timed(
+    mut input: impl Read,
+    output: impl Write,
+    open: impl FnOnce() -> OpenProfile,
+    clock: &AgentClock,
+) -> Result<(), AgentError> {
     let hello = read_frame(&mut input)?;
+    clock.begin(Stage::Response);
     if let Some(progress::Transfer::Pull) = progress::Transfer::offered(&hello) {
-        return progress::serve_pull(input, output, open);
+        return progress::serve_pull(input, output, open, clock);
     }
     serve_hello(input, output, &hello, open).map_err(AgentError::Exchange)
 }

@@ -1,8 +1,8 @@
 #[cfg(any(target_os = "linux", windows))]
-use lucifer_xfer::recovery::reconcile::Direction;
+use lucifer_xfer::{control, recovery::reconcile::Direction};
 #[cfg(target_os = "linux")]
 use lucifer_xfer::{
-    control::{self, Operation, progress::Transfer},
+    control::{Operation, progress::Transfer},
     initiator::{PendingJob, open_index_directory, valid_local_path},
     job_format::Retry,
     manifest::Digest,
@@ -87,19 +87,7 @@ fn run(
         }
     };
     match (command, first, args.next(), args.next()) {
-        #[cfg(windows)]
-        (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
-            use lucifer_xfer::{control, windows_pipe::agent_stdio};
-
-            return match agent_stdio().and_then(|(input, output)| control::serve(input, output)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) if control::is_unsupported_hello(&error) => {
-                    diagnostic(8, "unsupported SSH agent protocol")
-                }
-                Err(_) => diagnostic(4, "SSH agent exchange failed"),
-            };
-        }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         (Some(command), Some(flag), None, None) if command == "agent" && flag == "--stdio" => {
             return match control::progress::serve_cli() {
                 Ok(()) => ExitCode::SUCCESS,
@@ -457,6 +445,21 @@ fn remote(value: &OsStr) -> Option<(&str, &str)> {
         .then_some((alias, name))
 }
 
+#[cfg(windows)]
+fn agent_failure(error: control::AgentError) -> ExitCode {
+    use control::AgentError::{Denied, Exchange, Plan, Prepare, Transfer};
+    match error {
+        Exchange(error) if control::is_unsupported_hello(&error) => {
+            diagnostic(8, "unsupported SSH agent protocol")
+        }
+        Exchange(_) => diagnostic(4, "SSH agent exchange failed"),
+        Denied => diagnostic(3, "transfer denied"),
+        Prepare(_) => diagnostic(9, "cannot prepare transfer"),
+        Plan(error) => source_failure(error, "pull"),
+        Transfer(error) => sender_failure(error, "pull"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn agent_failure(error: control::AgentError) -> ExitCode {
     use control::AgentError::{Exchange, Prepare, Transfer};
@@ -471,7 +474,7 @@ fn agent_failure(error: control::AgentError) -> ExitCode {
     }
 }
 
-#[cfg(any(target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "linux", windows))]
 fn sender_failure(error: lucifer_xfer::sender::StdioError, operation: &str) -> ExitCode {
     use lucifer_xfer::sender::StdioError;
 
@@ -991,7 +994,7 @@ fn failure(error: std::io::Error) -> ExitCode {
     }
 }
 
-#[cfg(any(target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "linux", windows))]
 fn unknown(code: u8, message: &str) -> ExitCode {
     let _ = writeln!(std::io::stderr(), "xfer: unknown: {message}");
     ExitCode::from(code)

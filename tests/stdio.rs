@@ -78,3 +78,88 @@ fn hashed_push_requires_a_matching_greeting_and_a_complete_digest() {
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(output.stdout, hash);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_agent_negotiates_only_pull_records() {
+    let pull = b"\0\0\0\x06XFER\x01\x13";
+    let truncated = agent(pull);
+    assert_eq!(truncated.stdout, pull);
+    assert_eq!(truncated.status.code(), Some(4));
+
+    let push = b"\0\0\0\x06XFER\x01\x05";
+    let mixed = agent(&[pull.as_slice(), push].concat());
+    assert_eq!(mixed.stdout, pull);
+    assert_eq!(mixed.status.code(), Some(8));
+
+    for feature in [0x03, 0x15, 0x35] {
+        let mut unsupported = *pull;
+        unsupported[9] = feature;
+        let output = agent(&unsupported);
+        assert_eq!(output.stdout, HELLO);
+        assert_eq!(output.status.code(), Some(8));
+    }
+}
+
+/// The peer keeps the agent's stdin open and sends nothing more. The agent
+/// must leave on its own when the greeting or the response deadline passes.
+#[cfg(windows)]
+#[test]
+fn windows_agent_gives_up_on_a_peer_that_stalls() {
+    use std::io::Read;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // The agent may start its 30 seconds a moment before this test starts its own.
+    const SHORTEST: Duration = Duration::from_secs(25);
+    const WATCHDOG: Duration = Duration::from_secs(90);
+
+    let pull = b"\0\0\0\x06XFER\x01\x13";
+    let stalled: Vec<_> = [&b""[..], pull]
+        .into_iter()
+        .map(|sent| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_xfer"))
+                .args(["agent", "--stdio"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(sent).unwrap();
+            (child, stdin, sent, Instant::now())
+        })
+        .collect();
+    for (mut child, stdin, sent, started) in stalled {
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > WATCHDOG {
+                child.kill().unwrap();
+                panic!("the agent kept waiting for a stalled peer");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let waited = started.elapsed();
+        assert!(waited >= SHORTEST, "{waited:?}");
+        let mut stdout = Vec::new();
+        let mut stderr = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        drop(stdin);
+        assert_eq!(status.code(), Some(4));
+        assert_eq!(stdout, sent);
+        assert_eq!(stderr, "xfer: SSH agent exchange failed\n");
+    }
+}

@@ -21,8 +21,12 @@ impl Stage {
         }
     }
 
+    pub fn limit(self) -> Duration {
+        Duration::from_secs(self.seconds())
+    }
+
     pub fn deadline(self) -> Instant {
-        Instant::now() + Duration::from_secs(self.seconds())
+        Instant::now() + self.limit()
     }
 
     pub fn timeout(self) -> io::Error {
