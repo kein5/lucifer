@@ -5102,6 +5102,9 @@ pub(super) mod tests {
         let timed_out = |error: &io::Error, message: &str| {
             error.kind() == io::ErrorKind::TimedOut && error.to_string() == message
         };
+        let timed_out_without_a_stage = |error: &io::Error| {
+            error.kind() == io::ErrorKind::TimedOut && error.get_ref().is_none()
+        };
 
         let error = stall(b"", Stage::Greeting)?;
         assert!(
@@ -5124,15 +5127,14 @@ pub(super) mod tests {
             );
         }
 
-        // The agent has sent the manifest. How long it waits for the first
-        // request depends on the file, so no stage names the timeout.
+        // The agent has sent the manifest. No request follows.
         let error = stall(&exchange[..after_request], Stage::Transfer)?;
         assert!(
             matches!(
                 &error,
                 AgentError::Transfer(StdioError::Source(SourceError::Send(
                     crate::sender::Error::Transport(e)
-                ))) if e.kind() == io::ErrorKind::TimedOut && e.get_ref().is_none()
+                ))) if timed_out_without_a_stage(e)
             ),
             "{error:?}"
         );
@@ -5162,7 +5164,6 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The agent's output as the initiator reads it, without the records.
     struct Decoded<R>(R, crate::control::progress::Decoder);
 
     impl<R: Read> Read for Decoded<R> {
@@ -5231,8 +5232,6 @@ pub(super) mod tests {
             control::initiate_pull(&mut replies, &mut receiver_output, attempt, "data")?;
             let canonical = wire::read(&mut replies, attempt, 2, None).unwrap();
             let manifest = Manifest::parse(&canonical, None).unwrap();
-            // After manifest 2 the receiver sends nothing for longer than the
-            // transfer limit, as it does while it rehashes a large stage.
             thread::sleep(REHASH);
             let request = Request {
                 attempt,

@@ -23,15 +23,11 @@ pub enum StdioError {
     OutcomeUnknown(io::Error),
 }
 
-/// What a served pull has just sent. After either, the receiver may read
-/// the whole file before it sends again.
+/// What `serve_pull_then` has just sent.
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Sent {
-    /// The manifest, before the first request is read. The Windows receiver
-    /// of a resumed pull rehashes its stage first.
     Manifest,
-    /// CONF. The receiver reads the file back before it sends DONE.
     Conf,
 }
 
@@ -215,7 +211,8 @@ impl RootedSource<'_> {
     }
 
     /// Serve a pull like [`Self::serve_pull_over_stdio`]. Call `sent` once
-    /// the manifest is sent and once CONF is sent.
+    /// the manifest is sent, before a request is read, and once CONF is
+    /// sent, before DONE is read.
     #[cfg(any(windows, test))]
     pub(crate) fn serve_pull_then<I: Read, O: Write>(
         self,

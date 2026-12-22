@@ -153,9 +153,8 @@ pub fn serve_cli() -> Result<(), AgentError> {
 
 /// The response stage ends when the request has been read. The transfer
 /// stage then covers planning records, the reply, the manifest and chunks
-/// of a pull. The first request of a pull gets a longer wait, because the
-/// Windows receiver of a resumed pull rehashes its stage after the
-/// manifest. After the CONF of a pull only the wait for DONE remains. A
+/// of a pull, except that the first request of a pull gets its own wait.
+/// After the CONF of a pull only the wait for DONE remains. A
 /// push stays in the transfer stage, except that a resumed push waits for
 /// its source after STAG 4.
 #[cfg(windows)]
@@ -239,7 +238,7 @@ pub(super) fn serve_transfer(
     let layout = source.layout();
     source
         .serve_pull_then(attempt, 2, 3, &mut input, &mut records, |sent| match sent {
-            Sent::Manifest => clock.await_request(layout),
+            Sent::Manifest => clock.await_first_request(layout),
             Sent::Conf => clock.await_completion(layout),
         })
         .map_err(AgentError::Transfer)

@@ -50,7 +50,7 @@ enum Wait {
     Call,
     /// One deadline for DONE.
     Completion(Instant),
-    /// One deadline until a peer that reads the whole file sends again.
+    /// One deadline for the peer's next bytes.
     NextBytes(Instant),
 }
 
@@ -109,9 +109,8 @@ impl AgentClock {
         self.wait.set(Wait::NextBytes(self.whole_file(layout)));
     }
 
-    /// Call once the manifest of a pull is sent, when the Windows receiver
-    /// of a resumed pull rehashes its stage before it requests a chunk.
-    pub(super) fn await_request(&self, layout: Layout) {
+    /// Call once the manifest of a pull is sent.
+    pub(super) fn await_first_request(&self, layout: Layout) {
         self.wait.set(Wait::NextBytes(self.whole_file(layout)));
     }
 
@@ -121,7 +120,6 @@ impl AgentClock {
         Instant::now() + (self.limit)(Stage::Transfer) + self.per_chunk * layout.count()
     }
 
-    /// The peer sent bytes, so a wait for its next bytes is over.
     fn received(&self) {
         if let Wait::NextBytes(_) = self.wait.get() {
             self.wait.set(Wait::Call);
@@ -417,7 +415,7 @@ mod tests {
     #[test]
     fn the_wait_for_the_first_request_outlasts_the_transfer_limit_until_the_receiver_sends()
     -> io::Result<()> {
-        outlasts_the_transfer_limit_until_the_peer_sends(AgentClock::await_request)
+        outlasts_the_transfer_limit_until_the_peer_sends(AgentClock::await_first_request)
     }
 
     fn outlasts_the_transfer_limit_until_the_peer_sends(
