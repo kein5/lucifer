@@ -41,8 +41,13 @@ file back before it answers and sends nothing meanwhile. The sender of a
 resumed push is silent in the same way. After STAG 4 it plans its source
 again, which reads the whole file. The agent waits for its next bytes for
 120 seconds plus one second for each chunk. Then each read or write gets
-120 seconds again. A timeout fails like any other pipe error and keeps the
-existing exit codes. The Linux agent sets no deadlines.
+120 seconds again. The Windows receiver of a resumed pull is silent after
+manifest 2, while it rehashes the chunks that its stage holds. The Linux
+receiver rehashes them before it connects. The agent cannot tell a resumed
+pull from a new one. After the manifest of every pull, it waits for the
+first request for 120 seconds plus one second for each chunk. A timeout
+fails like any other pipe error and keeps the existing exit codes. The
+Linux agent sets no deadlines.
 Linux and Windows share progress negotiation and record decoding.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.

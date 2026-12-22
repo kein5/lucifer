@@ -5102,6 +5102,9 @@ pub(super) mod tests {
         let timed_out = |error: &io::Error, message: &str| {
             error.kind() == io::ErrorKind::TimedOut && error.to_string() == message
         };
+        let timed_out_without_a_stage = |error: &io::Error| {
+            error.kind() == io::ErrorKind::TimedOut && error.get_ref().is_none()
+        };
 
         let error = stall(b"", Stage::Greeting)?;
         assert!(
@@ -5124,19 +5127,29 @@ pub(super) mod tests {
             );
         }
 
-        // The agent has sent the manifest, then the chunk. No end frame follows.
-        for sent in [&exchange[..after_request], &exchange[..after_chunk]] {
-            let error = stall(sent, Stage::Transfer)?;
-            assert!(
-                matches!(
-                    &error,
-                    AgentError::Transfer(StdioError::Source(SourceError::Send(
-                        crate::sender::Error::Transport(e)
-                    ))) if timed_out(e, "transfer progress timeout after 120s")
-                ),
-                "{error:?}"
-            );
-        }
+        // The agent has sent the manifest. No request follows.
+        let error = stall(&exchange[..after_request], Stage::Transfer)?;
+        assert!(
+            matches!(
+                &error,
+                AgentError::Transfer(StdioError::Source(SourceError::Send(
+                    crate::sender::Error::Transport(e)
+                ))) if timed_out_without_a_stage(e)
+            ),
+            "{error:?}"
+        );
+
+        // The agent has sent the chunk. No end frame follows.
+        let error = stall(&exchange[..after_chunk], Stage::Transfer)?;
+        assert!(
+            matches!(
+                &error,
+                AgentError::Transfer(StdioError::Source(SourceError::Send(
+                    crate::sender::Error::Transport(e)
+                ))) if timed_out(e, "transfer progress timeout after 120s")
+            ),
+            "{error:?}"
+        );
 
         // CONF is sent. A receiver that never answers leaves the outcome unknown.
         let error = stall(&exchange, Stage::Transfer)?;
@@ -5148,6 +5161,100 @@ pub(super) mod tests {
             ),
             "{error:?}"
         );
+        Ok(())
+    }
+
+    struct Decoded<R>(R, crate::control::progress::Decoder);
+
+    impl<R: Read> Read for Decoded<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1.read(&mut self.0, buf, || ())
+        }
+    }
+
+    #[test]
+    fn agent_waits_while_the_receiver_of_a_resumed_pull_rehashes_its_stage() -> io::Result<()> {
+        use super::super::ProfilePath;
+        use crate::{
+            account_format::Access,
+            chunk,
+            control::{self, progress, serve_with_short_transfer},
+            manifest::{Manifest, wire},
+            recovery::checkpoint::{
+                batch::{Attempt, Request},
+                confirmation,
+            },
+        };
+        use std::{sync::mpsc, thread, time::Duration};
+
+        // Long enough that only the receiver's rehash can outlast it.
+        const LIMIT: Duration = Duration::from_secs(5);
+        const REHASH: Duration = Duration::from_secs(6);
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        let scratch = Scratch::new("agent-pull-stage-wait");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        ProfilePath::open_path(path).unwrap().configure(
+            &Account::current()?,
+            Some(Access::Read),
+            || Ok(()),
+        )?;
+        let (account, chain) = open_test_agent(path)?;
+        let root = chain.open_pull_root(&account)?.unwrap();
+        create_private_file(root.as_handle(), "data", &account)?.write_all(b"abc")?;
+        drop(root);
+        drop(chain);
+
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let (agent_input, mut receiver_output) = io::pipe()?;
+        let (mut receiver_input, agent_output) = io::pipe()?;
+        let profile = path.to_path_buf();
+        let (send, recv) = mpsc::channel();
+        thread::spawn(move || {
+            let open = || open_test_profile(&profile);
+            send.send(serve_with_short_transfer(
+                agent_input,
+                agent_output,
+                open,
+                LIMIT,
+                WATCHDOG,
+            ))
+        });
+
+        let received = (move || -> io::Result<Vec<u8>> {
+            progress::start(
+                &mut receiver_input,
+                &mut receiver_output,
+                progress::Transfer::Pull,
+            )?;
+            let mut replies = Decoded(receiver_input, progress::Decoder::new(attempt));
+            control::initiate_pull(&mut replies, &mut receiver_output, attempt, "data")?;
+            let canonical = wire::read(&mut replies, attempt, 2, None).unwrap();
+            let manifest = Manifest::parse(&canonical, None).unwrap();
+            thread::sleep(REHASH);
+            let request = Request {
+                attempt,
+                number: 1,
+                index: 0,
+            };
+            chunk::request(&mut receiver_output, request)?;
+            let bytes = chunk::read_reply(&mut replies, request, manifest.layout())?;
+            chunk::finish(&mut receiver_output, attempt, 1)?;
+            confirmation::read(&mut replies, attempt, 3, manifest.id())?;
+            let mut done = 76u32.to_be_bytes().to_vec();
+            done.extend(attempt.job.to_be_bytes());
+            done.extend(attempt.nonce.to_be_bytes());
+            done.extend(3u64.to_be_bytes());
+            done.extend(b"DONE");
+            done.extend(blake3::hash(b"abc").as_bytes());
+            receiver_output.write_all(&done)?;
+            Ok(bytes)
+        })();
+        recv.recv_timeout(WATCHDOG)
+            .expect("the agent kept waiting after DONE")
+            .unwrap();
+        assert_eq!(received?, b"abc");
         Ok(())
     }
 
@@ -5613,13 +5720,6 @@ pub(super) mod tests {
         const LIMIT: Duration = Duration::from_secs(5);
         const PLANNING: Duration = Duration::from_secs(6);
         const WATCHDOG: Duration = Duration::from_secs(30);
-
-        struct Decoded<R>(R, progress::Decoder);
-        impl<R: Read> Read for Decoded<R> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.1.read(&mut self.0, buf, || ())
-            }
-        }
 
         let scratch = Scratch::new("agent-push-source-wait");
         let canonical = scratch.0.canonicalize()?;

@@ -23,6 +23,14 @@ pub enum StdioError {
     OutcomeUnknown(io::Error),
 }
 
+/// What `serve_pull_then` has just sent.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Sent {
+    Manifest,
+    Conf,
+}
+
 /// A started push whose saved plan matches the configured request, with a fresh attempt.
 pub struct StartedPush<'a> {
     pub(crate) attempt: Attempt,
@@ -202,8 +210,9 @@ impl RootedSource<'_> {
         self.serve_chunks(attempt, completion_number, digest, input, output, || ())
     }
 
-    /// Serve a pull like [`Self::serve_pull_over_stdio`]. Call `conf_sent`
-    /// once CONF is sent, when only the receiver's DONE is left to read.
+    /// Serve a pull like [`Self::serve_pull_over_stdio`]. Call `sent` once
+    /// the manifest is sent, before a request is read, and once CONF is
+    /// sent, before DONE is read.
     #[cfg(any(windows, test))]
     pub(crate) fn serve_pull_then<I: Read, O: Write>(
         self,
@@ -212,10 +221,13 @@ impl RootedSource<'_> {
         completion_number: u64,
         input: &mut I,
         output: &mut O,
-        conf_sent: impl FnOnce(),
+        mut sent: impl FnMut(Sent),
     ) -> Result<(), StdioError> {
         let digest = self.announce(attempt, manifest_number, None, completion_number, output)?;
-        self.serve_chunks(attempt, completion_number, digest, input, output, conf_sent)
+        sent(Sent::Manifest);
+        self.serve_chunks(attempt, completion_number, digest, input, output, || {
+            sent(Sent::Conf)
+        })
     }
 
     /// Send the manifest and, for a push, the start permission. Return the
