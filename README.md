@@ -253,11 +253,10 @@ A Windows build from this branch does more than check syntax. It runs
 `--dry-run`. Setup grants the access that you confirm, and a transfer
 writes files. The Windows CLI starts `ssh.exe` from the system OpenSSH
 directory and ignores `PATH`. It keeps `.xfer` and `.xfer-agent` in the
-account profile. A private file or directory belongs to the account. Its
-ACL is protected from inheritance and holds one explicit entry, without
-inheritance flags, that grants full control to that account. Mode bits
-do not apply. CI runs the Windows agent as a local child process and
-never through SSH. The hardware runbook in the
+account profile. A private file or directory belongs to the account and
+has a protected DACL with one non-inheriting entry granting that account
+full control. Mode bits do not apply. CI runs the Windows agent as a
+local child process and never through SSH. The hardware runbook in the
 [Windows 0.2.0 design](docs/windows-020.md) is pending, and Windows stays
 unsupported until that runbook passes.
 
