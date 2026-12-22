@@ -244,3 +244,78 @@ fn binary_pull_checks_the_saved_hash_before_reporting_completion() -> io::Result
     assert_eq!(fs::read(file)?, b"remote");
     Ok(())
 }
+
+#[test]
+#[ignore = "pushes to the agent configured by configured_agent_inspects_without_transfer_records"]
+fn binary_agent_publishes_a_push_and_refuses_a_taken_name() -> io::Result<()> {
+    use lucifer_xfer::{
+        job_format::{Retry, WindowsPushSource},
+        manifest::Digest,
+        push_binding::Principals,
+        ssh::{PushStatus, Stage},
+        windows_pipe::Child,
+    };
+
+    assert_eq!(
+        std::env::var("XFER_TEST_RUNNER").as_deref(),
+        Ok("github-hosted")
+    );
+    let account = Account::current()?;
+    let local = account.profile().join(".xfer").join("local");
+    let data = fs::read(&local)?;
+    let digest = *blake3::hash(&data).as_bytes();
+    let root = account.profile().join(".xfer-agent").join("root");
+    let chain = IndexChain::open(&account).unwrap();
+    let ids = chain.push_principals(&account, "lab")?.unwrap();
+    let principals = Principals {
+        initiator: &ids.initiator,
+        agent: &ids.agent,
+    };
+    let source = WindowsPushSource::resolve(local.as_os_str(), "".as_ref())?;
+    let open = |remote: &'static str, expected: Option<Digest>| {
+        chain
+            .open_push(&account, &source, "lab", remote, expected, principals)
+            .unwrap()
+    };
+    let agent = || -> io::Result<_> {
+        let child = Child::spawn(&account, XFER.as_ref(), &["agent", "--stdio"])?;
+        Ok((child, Stage::Greeting.deadline()))
+    };
+    let push = |remote: &'static str, expected: Option<Digest>| -> io::Result<PushStatus> {
+        let (job, retry) = open(remote, expected);
+        assert_eq!(retry, Retry::Transfer, "{remote}");
+        let prepared = job
+            .prepare_push(&source, "lab", principals, remote, expected)
+            .unwrap();
+        let (child, greeting) = agent()?;
+        let (_job, status) = prepared.transfer_over_child(child, greeting).unwrap();
+        Ok(status)
+    };
+
+    for (remote, expected) in [("arrived", None), ("arrived-hashed", Some(digest))] {
+        let status = push(remote, expected)?;
+        assert!(
+            matches!(status, PushStatus::Complete(Ok(()))),
+            "{remote}: {status:?}"
+        );
+        assert_eq!(fs::read(root.join(remote))?, data, "{remote}");
+
+        let (job, retry) = open(remote, expected);
+        assert_eq!(retry, Retry::Query, "{remote}");
+        let started = job.started_push(&source, "lab", principals, remote, expected)?;
+        let (child, greeting) = agent()?;
+        let status =
+            started.resume_over_child(child, greeting, || panic!("staged after a receipt"))?;
+        assert!(
+            matches!(status, PushStatus::Complete(Ok(()))),
+            "{remote}: {status:?}"
+        );
+    }
+
+    let taken = root.join("source");
+    assert_eq!(fs::read(&taken)?, b"remote");
+    let status = push("source", None)?;
+    assert!(matches!(status, PushStatus::Conflict), "{status:?}");
+    assert_eq!(fs::read(&taken)?, b"remote");
+    Ok(())
+}

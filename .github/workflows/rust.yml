@@ -71,6 +71,12 @@ jobs:
         env:
           XFER_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test --locked --bin xfer -- --ignored --exact push_with_hash_sends_the_hash_and_requires_it_on_retry --nocapture
+      - name: Push to the configured Windows agent binary
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        env:
+          XFER_TEST_RUNNER: ${{ runner.environment }}
+        run: cargo test --locked --test windows_dry_run -- --ignored --exact binary_agent_publishes_a_push_and_refuses_a_taken_name --nocapture
 
   cargo-deny:
     runs-on: ubuntu-latest
