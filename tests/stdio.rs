@@ -93,6 +93,18 @@ fn windows_agent_negotiates_records_for_one_direction_at_a_time() {
         assert_eq!(truncated.stdout, agreed[..10], "{outer:#x}");
         assert_eq!(truncated.status.code(), Some(4), "{outer:#x}");
 
+        let whole = agent(&agreed);
+        let mut records = whole.stdout.strip_prefix(&agreed[..10]).unwrap();
+        let mut answered = Vec::<u8>::new();
+        while let Some((len, rest)) = records.split_first_chunk::<4>() {
+            let (data, rest) = rest.split_at(u32::from_be_bytes(*len) as usize);
+            answered.extend(data);
+            records = rest;
+        }
+        assert!(records.is_empty(), "{outer:#x}");
+        assert_eq!(answered, agreed[10..], "{outer:#x}");
+        assert_eq!(whole.status.code(), Some(4), "{outer:#x}");
+
         for other in [0x03, 0x05, 0x25]
             .into_iter()
             .filter(|&other| other != inner)
