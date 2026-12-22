@@ -1359,7 +1359,7 @@ pub(super) mod tests {
         use crate::windows_volume::LockedReceiverParent;
 
         let account = Account::current()?;
-        let scratch = Scratch::new("fresh-receiver");
+        let scratch = Scratch::new("fresh-metadata");
         let anchor = scratch.open();
         let destination = scratch.0.join("destination");
         drop(super::create_metadata_directory(
