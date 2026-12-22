@@ -133,6 +133,47 @@ fn configured_agent_inspects_without_transfer_records() -> io::Result<()> {
         );
         assert_eq!(snapshot()?, before);
     }
+    check_unconfirmed_pull()?;
+    assert_eq!(snapshot()?, before);
+    Ok(())
+}
+
+fn check_unconfirmed_pull() -> io::Result<()> {
+    use lucifer_xfer::{
+        chunk,
+        control::{initiate_pull, progress::Transfer},
+        manifest::{Manifest, wire},
+        recovery::checkpoint::{batch::Attempt, confirmation},
+        ssh::{Stage, records::Clock},
+    };
+
+    let mut child = Command::new(XFER)
+        .args(["agent", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let attempt = Attempt { job: 1, nonce: 2 };
+    let clock = Clock::new(Stage::Greeting, Stage::Greeting.deadline());
+    let (mut input, mut output) = clock.open(
+        child.stdout.as_mut().unwrap(),
+        child.stdin.take().unwrap(),
+        Some((Transfer::Pull, attempt)),
+    )?;
+    initiate_pull(&mut input, &mut output, attempt, "source")?;
+    let bytes = wire::read(&mut input, attempt, 2, None).unwrap();
+    let manifest = Manifest::parse(&bytes, None).unwrap();
+    assert_eq!(manifest.file_digest(), blake3::hash(b"remote").as_bytes());
+    chunk::finish(&mut output, attempt, 0)?;
+    confirmation::read(&mut input, attempt, 3, manifest.id())?;
+    drop(output);
+    let result = child.wait_with_output()?;
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("unknown: pull completion unconfirmed"),
+        "{result:?}"
+    );
     Ok(())
 }
 

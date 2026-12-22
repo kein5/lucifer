@@ -18,12 +18,17 @@ a transfer record.
 
 ## Split at owned handles
 
-On Windows, `xfer agent --stdio` accepts import and inspect over pipes.
+On Windows, `xfer agent --stdio` accepts import, inspect and pull with
+progress records over pipes. Pull requires the outer 0x13 greeting and
+the inner 0x03 greeting. The agent reports planning progress and sends
+the file only if the configured policy allows reads. The Windows agent
+requires `.xfer-agent/principals` even for read-only access.
 It replies to valid base copy requests with status 8. It returns the base
-hello and exits with code 8 for incompatible versions or features.
+hello and exits with code 8 for incompatible initial greetings.
+After accepting 0x13, it exits with code 8 on a mismatched feature
+in the inner greeting without sending another greeting.
 Only the Linux agent accepts a push binding.
 Linux and Windows share progress negotiation and record decoding.
-Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
 The library has `PushDestination::receive_over_stdio`, which receives a new
@@ -44,7 +49,8 @@ the locked job even if the transfer fails after the start record. Only an
 unexpected transport EOF before CONF lets the sender report receiver exit
 6 as a destination conflict or 7 as insufficient space. A missing DONE
 leaves publication unconfirmed.
-The Windows CLI can pull from a Linux agent over system OpenSSH.
+The Windows CLI uses system OpenSSH to request a pull with progress
+records. It does not check the agent's operating system.
 Use `xfer pull [--hash blake3:HEX] HOST:FILE LOCAL`. Repeat the same command
 to resume or confirm publication. The Windows tests use local child
 processes. They do not establish interoperability over SSH.

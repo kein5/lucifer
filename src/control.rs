@@ -22,7 +22,6 @@ use crate::account_format::PushPrincipals;
 use crate::job_format::Retry;
 use crate::manifest::Digest;
 use crate::recovery::checkpoint::batch::Attempt;
-#[cfg(any(target_os = "linux", test))]
 use crate::recovery::reconcile::Direction;
 #[cfg(target_os = "linux")]
 use crate::{
@@ -43,10 +42,10 @@ pub(crate) use linux::serve_from;
 pub use linux::{AgentError, fetch, serve};
 #[cfg(target_os = "linux")]
 use linux::{serve_hello, serve_request};
-#[cfg(windows)]
-pub use windows::serve;
 #[cfg(all(test, windows))]
-pub(crate) use windows::{AgentError, serve_from};
+pub(crate) use windows::serve_from;
+#[cfg(windows)]
+pub use windows::{AgentError, serve};
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
@@ -301,7 +300,6 @@ impl<'a> CopyRequest<'a> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn negotiate_request<'a>(
     body: &'a [u8],
     feature: &[u8; 6],

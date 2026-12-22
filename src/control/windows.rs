@@ -13,16 +13,17 @@ pub(super) type OpenProfile = Result<(Account, ProfileChain), ProfileError>;
 /// when it cannot.
 pub fn serve(mut input: impl Read, output: impl Write) -> io::Result<()> {
     let hello = read_frame(&mut input)?;
-    serve_hello(input, output, &hello, || {
-        let account = Account::current().map_err(ProfileError::Setup)?;
-        let chain = ProfileChain::open(&account)?;
-        Ok((account, chain))
-    })
+    serve_hello(input, output, &hello, open_profile)
 }
 
-#[cfg(test)]
+pub(super) fn open_profile() -> OpenProfile {
+    let account = Account::current().map_err(ProfileError::Setup)?;
+    let chain = ProfileChain::open(&account)?;
+    Ok((account, chain))
+}
+
 #[derive(Debug)]
-pub(crate) enum AgentError {
+pub enum AgentError {
     Exchange(io::Error),
     Denied,
     Prepare(io::Error),
@@ -30,7 +31,6 @@ pub(crate) enum AgentError {
     Transfer(crate::sender::windows::StdioError),
 }
 
-#[cfg(test)]
 impl From<io::Error> for AgentError {
     fn from(error: io::Error) -> Self {
         Self::Exchange(error)
@@ -47,7 +47,6 @@ impl AgentError {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn serve_from(
     mut input: impl Read,
     output: impl Write,
