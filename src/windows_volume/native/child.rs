@@ -6366,6 +6366,233 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn agent_gives_up_on_a_sender_that_stalls_at_any_point_of_a_push() -> io::Result<()> {
+        use super::super::{ProfilePath, QueryPushError, ReceivePushError};
+        use crate::{
+            account_format::Access,
+            control::{AgentError, serve_from, serve_with_short_transfer},
+            manifest::{Manifest, wire},
+            push_binding::{self, Principals},
+            recovery::checkpoint::{
+                SourceConfirmation,
+                batch::{Attempt, ReceiveError},
+                confirmation,
+                publication::StdioError,
+            },
+            sender::windows::RootedSource,
+        };
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        // Long enough that only the stalled read can outlast it.
+        const LIMIT: Duration = Duration::from_secs(1);
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        /// The deadline that ended a wait.
+        #[derive(Debug, PartialEq)]
+        enum Deadline {
+            /// The transfer limit, which each read gets again.
+            Transfer,
+            /// The one deadline for the source of a resumed push.
+            Source,
+        }
+
+        /// The frame that the agent waited for and the deadline that ended
+        /// the wait.
+        fn wait(error: &AgentError) -> (&'static str, Deadline) {
+            use AgentError::{Push, Query};
+            let (frame, timeout) = match error {
+                Push(ReceivePushError::Binding(e)) => ("SRCE", e),
+                Push(ReceivePushError::Manifest(wire::ReadError::Io(e))) => ("manifest 2", e),
+                Push(ReceivePushError::Start(e)) => ("STRT 3", e),
+                Query(QueryPushError::Exchange(e)) => ("STRT 4", e),
+                Push(ReceivePushError::Receive(ReceiveError::Transport(e)))
+                | Query(QueryPushError::Receive(ReceiveError::Transport(e))) => ("chunk", e),
+                Push(ReceivePushError::Commit(StdioError::Confirmation(e)))
+                | Query(QueryPushError::Commit(StdioError::Confirmation(e))) => ("CONF", e),
+                other => panic!("the agent was not waiting for the sender: {other:?}"),
+            };
+            assert_eq!(timeout.kind(), io::ErrorKind::TimedOut, "{error:?}");
+            let deadline = if timeout.get_ref().is_none() {
+                Deadline::Source
+            } else {
+                assert_eq!(timeout.to_string(), "transfer progress timeout after 120s");
+                Deadline::Transfer
+            };
+            (frame, deadline)
+        }
+
+        let scratch = Scratch::new("agent-push-stall");
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let ids = ProfilePath::open_path(path)
+            .unwrap()
+            .configure(&Account::current()?, Some(Access::Create), || Ok(()))?
+            .ids;
+        let principals = Principals {
+            initiator: &ids.initiator,
+            agent: &ids.agent,
+        };
+        let root = path.join(".xfer-agent").join("root");
+        let local = scratch.open();
+        let planned = RootedSource::plan(local.as_handle(), "dir/file.txt", None)
+            .unwrap()
+            .canonical()
+            .to_vec();
+        let manifest = Manifest::parse(&planned, None).unwrap();
+
+        // What a sender writes through manifest 2, and where SRCE and the
+        // manifest start.
+        let begin = |attempt: Attempt, operation: u8, name: &str| {
+            let mut request = attempt.job.to_be_bytes().to_vec();
+            request.extend(attempt.nonce.to_be_bytes());
+            request.extend(1u64.to_be_bytes());
+            request.push(operation);
+            request.extend(name.as_bytes());
+            let mut sent = b"\0\0\0\x06XFER\x01\x15\0\0\0\x06XFER\x01\x05".to_vec();
+            sent.extend((request.len() as u32).to_be_bytes());
+            sent.extend(request);
+            let source = sent.len();
+            let unanswered = push_binding::initiate(
+                attempt,
+                principals,
+                b"D:/source",
+                &mut io::empty(),
+                &mut sent,
+            );
+            assert!(unanswered.is_err());
+            let manifest_2 = sent.len();
+            wire::write(&mut sent, attempt, 2, &manifest)?;
+            Ok::<_, io::Error>((sent, source, manifest_2))
+        };
+        let chunk = |attempt: Attempt| {
+            let mut reply = attempt.job.to_be_bytes().to_vec();
+            reply.extend(attempt.nonce.to_be_bytes());
+            reply.extend(1u64.to_be_bytes());
+            reply.extend(0u32.to_be_bytes());
+            reply.extend(8u32.to_be_bytes());
+            reply.extend(b"contents");
+            reply
+        };
+
+        // The sender sends `sent`, keeps both pipes open and says nothing
+        // more. Return where the agent gave up and the bytes that it sent.
+        let stall = |sent: &[u8], per_chunk: Duration| -> io::Result<_> {
+            let (agent_input, mut sender_output) = io::pipe()?;
+            let (mut sender_input, agent_output) = io::pipe()?;
+            sender_output.write_all(sent)?;
+            let profile = path.to_path_buf();
+            let (send, recv) = mpsc::channel();
+            let started = Instant::now();
+            thread::spawn(move || {
+                let open = || open_test_profile(&profile);
+                send.send(serve_with_short_transfer(
+                    agent_input,
+                    agent_output,
+                    open,
+                    LIMIT,
+                    per_chunk,
+                ))
+            });
+            let error = recv
+                .recv_timeout(WATCHDOG)
+                .expect("the agent kept waiting for a stalled sender")
+                .unwrap_err();
+            assert!(started.elapsed() >= LIMIT, "{error:?}");
+            let mut received = Vec::new();
+            sender_input.read_to_end(&mut received)?;
+            drop(sender_output);
+            Ok((wait(&error), received))
+        };
+        // The bytes that the agent sends when its input ends after `sent`.
+        let before_eof = |sent: &[u8]| {
+            let mut output = Vec::new();
+            let _ = serve_from(sent, &mut output, || open_test_profile(path));
+            output
+        };
+
+        // Nothing exists before STRT 3. The agent stops where an EOF would
+        // have stopped it, so the same attempt can stall again.
+        let new = Attempt { job: 1, nonce: 2 };
+        let (mut sent, source, manifest_2) = begin(new, 1, "new")?;
+        for (end, frame) in [
+            (source, "SRCE"),
+            (manifest_2, "manifest 2"),
+            (sent.len(), "STRT 3"),
+        ] {
+            let (waited, received) = stall(&sent[..end], Duration::ZERO)?;
+            assert_eq!(waited, (frame, Deadline::Transfer));
+            assert_eq!(received, before_eof(&sent[..end]), "{frame}");
+        }
+        assert!(names(&root)?.is_empty());
+
+        // STRT 3 creates the stage. The agent requests the chunk and waits.
+        confirmation::write_start(&mut sent, new, 3, manifest.id())?;
+        let (waited, _) = stall(&sent, Duration::ZERO)?;
+        assert_eq!(waited, ("chunk", Deadline::Transfer));
+
+        // Another push delivers its chunk and never confirms the source.
+        let other = Attempt { job: 2, nonce: 2 };
+        let (mut sent, ..) = begin(other, 1, "other")?;
+        confirmation::write_start(&mut sent, other, 3, manifest.id())?;
+        sent.extend(chunk(other));
+        let (waited, _) = stall(&sent, Duration::ZERO)?;
+        assert_eq!(waited, ("CONF", Deadline::Transfer));
+
+        // A result query for the first push gets STAG 3. STRT 4 never comes,
+        // and the agent stops where an EOF would have ended the query.
+        let query = Attempt { job: 1, nonce: 3 };
+        let (sent, ..) = begin(query, 3, "new")?;
+        let (waited, received) = stall(&sent, Duration::ZERO)?;
+        assert_eq!(waited, ("STRT 4", Deadline::Transfer));
+        assert_eq!(received, before_eof(&sent));
+
+        // After STAG 4 the sender plans its source and sends nothing. The
+        // agent requests the missing chunk and waits for the source.
+        let resume = Attempt { job: 1, nonce: 4 };
+        let (mut sent, ..) = begin(resume, 3, "new")?;
+        confirmation::write_start(&mut sent, resume, 4, manifest.id())?;
+        let (waited, _) = stall(&sent, Duration::ZERO)?;
+        assert_eq!(waited, ("chunk", Deadline::Source));
+
+        // The chunk ends the wait for the source, which would outlast the
+        // watchdog here. The wait for CONF 5 gets the transfer limit.
+        let resume = Attempt { job: 1, nonce: 5 };
+        let (mut sent, ..) = begin(resume, 3, "new")?;
+        confirmation::write_start(&mut sent, resume, 4, manifest.id())?;
+        sent.extend(chunk(resume));
+        let (waited, _) = stall(&sent, WATCHDOG)?;
+        assert_eq!(waited, ("CONF", Deadline::Transfer));
+
+        // The chunk is staged now. A sender that stays silent after STAG 4
+        // leaves the agent waiting for CONF 5 until the source deadline.
+        let resume = Attempt { job: 1, nonce: 6 };
+        let (mut sent, ..) = begin(resume, 3, "new")?;
+        confirmation::write_start(&mut sent, resume, 4, manifest.id())?;
+        let (waited, _) = stall(&sent, Duration::ZERO)?;
+        assert_eq!(waited, ("CONF", Deadline::Source));
+
+        // Each push that timed out still resumes and publishes.
+        for (job, nonce, name) in [(1, 7, "new"), (2, 3, "other")] {
+            assert!(!root.join(name).try_exists()?, "{name}");
+            let attempt = Attempt { job, nonce };
+            let (mut sent, ..) = begin(attempt, 3, name)?;
+            confirmation::write_start(&mut sent, attempt, 4, manifest.id())?;
+            let confirmed = SourceConfirmation {
+                attempt,
+                manifest_id: manifest.id(),
+            };
+            confirmation::write(&mut sent, 5, confirmed)?;
+            serve_from(sent.as_slice(), io::sink(), || open_test_profile(path)).unwrap();
+            assert_eq!(fs::read(root.join(name))?, b"contents", "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inspect_wire_answers_one_exact_hello_from_the_profile() -> io::Result<()> {
         use super::super::ProfilePath;
         use crate::{account_format::Access, control::serve_from};
