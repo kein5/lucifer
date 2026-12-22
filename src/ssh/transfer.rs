@@ -132,7 +132,7 @@ pub(crate) fn push_exchange<T, E: From<io::Error>, F: Into<PushFailure>>(
     Ok((job, status))
 }
 
-fn exchange<T, E: From<io::Error>>(
+pub(crate) fn exchange<T, E: From<io::Error>>(
     child: Child,
     greeting: Instant,
     request: Option<(Transfer, Attempt)>,
