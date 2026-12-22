@@ -21,11 +21,16 @@ a transfer record.
 On Windows, `xfer agent --stdio` accepts import and inspect over pipes.
 It replies to valid base copy requests with status 8. It returns the base
 hello and exits with code 8 for incompatible versions or features.
-Only Linux can accept a push binding.
+Only the Linux agent accepts a push binding.
 Linux and Windows share progress negotiation and record decoding.
 Only the Linux agent emits progress records.
 Windows can negotiate pull, push and result queries, send SRCE and check PRNT
 through the shared control and push binding code.
+The library has `PushDestination::receive_over_stdio`, which receives a new
+push beneath the Windows agent root. It answers SRCE with PRNT for the
+configured principals and waits for STRT 3 before it locks the parent.
+No command reaches it. `xfer agent --stdio` does not route push requests
+to it, and no Windows code answers a push result query.
 For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.
