@@ -8,6 +8,10 @@ name: Release
 # is it published. This is the flow GitHub recommends for immutable releases: once a release is
 # published, no assets can be added to it. The archive also gets a build provenance attestation,
 # so anyone can check where it was built with `gh attestation verify`.
+#
+# Publishing runs in its own job behind the `release` Environment, so after the draft passes its
+# checks the run waits for a person's approval. That pause is where the manual pre-publish checks
+# happen; nothing is published until someone approves.
 on:
   workflow_dispatch:
 permissions:
@@ -15,6 +19,8 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     permissions:
       contents: write
       id-token: write
@@ -91,8 +97,16 @@ jobs:
             echo "::error::Expected 2 assets on the draft of v$VERSION, found $count."
             exit 1
           fi
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: gh release edit "v$VERSION" --draft=false
