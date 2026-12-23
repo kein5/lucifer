@@ -1,0 +1,112 @@
+name: Release
+# Run by hand from main once the version in Cargo.toml has been raised and the release notes are
+# written to docs/release-<version>.md. Builds xfer on Ubuntu 24.04 (the 0.1.0 archive was a GNU
+# build made on Ubuntu with glibc 2.39), packages it with LICENSE and README.md, and publishes a
+# GitHub release named after the version, with the archive and SHA256SUMS.
+#
+# The release is created as a draft with its assets attached, the draft is checked, and only then
+# is it published. This is the flow GitHub recommends for immutable releases: once a release is
+# published, no assets can be added to it. The archive also gets a build provenance attestation,
+# so anyone can check where it was built with `gh attestation verify`.
+#
+# Publishing runs in its own job behind the `release` Environment, so after the draft passes its
+# checks the run waits for a person's approval. That pause is where the manual pre-publish checks
+# happen; nothing is published until someone approves.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.14
+          install_args: rust
+      - name: Read the version
+        id: version
+        run: echo "version=$(cargo metadata --no-deps --format-version=1 | jq -r '.packages[0].version')" >> "$GITHUB_OUTPUT"
+      - name: Refuse a version already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "::error::v$VERSION is already released. Raise the version in Cargo.toml first."
+            exit 1
+          fi
+      - name: Require the release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ ! -f "docs/release-$VERSION.md" ]; then
+            echo "::error::docs/release-$VERSION.md is missing. Write the release notes first."
+            exit 1
+          fi
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package the archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          stage="lucifer-$VERSION-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/$stage"
+          cp target/release/xfer LICENSE README.md "dist/$stage/"
+          tar -czf "dist/$stage.tar.gz" -C dist "$stage"
+          rm -rf "dist/$stage"
+      - name: Attest the archive's build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/lucifer-${{ steps.version.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
+      - name: Write SHA256SUMS
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd dist
+          sha256sum "lucifer-$VERSION-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS
+      - name: Create the release as a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "Lucifer $VERSION" \
+            --notes-file "docs/release-$VERSION.md" \
+            "dist/lucifer-$VERSION-x86_64-unknown-linux-gnu.tar.gz" dist/SHA256SUMS
+      - name: Check the draft before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          info="$(gh release view "v$VERSION" --json isDraft,assets)"
+          if [ "$(echo "$info" | jq -r .isDraft)" != "true" ]; then
+            echo "::error::v$VERSION is not a draft; refusing to continue."
+            exit 1
+          fi
+          count="$(echo "$info" | jq '.assets | length')"
+          if [ "$count" -ne 2 ]; then
+            echo "::error::Expected 2 assets on the draft of v$VERSION, found $count."
+            exit 1
+          fi
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: gh release edit "v$VERSION" --draft=false
