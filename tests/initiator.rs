@@ -993,6 +993,115 @@ fn started_pull_confirms_an_unexpired_receipt_locally_without_ssh() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// Wraps each write in one SSH record, as the agent does after the 0x13 greeting.
+struct Records(File);
+
+impl std::io::Write for Records {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(&(data.len() as u32).to_be_bytes())?;
+        self.0.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serve `source` beneath `root` for one `xfer pull` of the remote name `file`.
+/// The fake `ssh` passes its own pipes as descriptors 3 and 4.
+fn serve_pull_peer(root: &std::path::Path) {
+    use lucifer_xfer::{recovery::checkpoint::batch::Attempt, sender::linux::rooted::RootedSource};
+    use std::io::{Read, Write};
+
+    let mut input = File::open("/proc/self/fd/3").unwrap();
+    let mut output = File::options().write(true).open("/proc/self/fd/4").unwrap();
+    let mut hello = [0; 10];
+    input.read_exact(&mut hello).unwrap();
+    output.write_all(&hello).unwrap();
+    let mut output = Records(output);
+    input.read_exact(&mut hello).unwrap();
+    output.write_all(&hello).unwrap();
+
+    // Length, job, nonce, request number, operation and the four-byte name.
+    let mut request = [0; 4 + 40 + 1 + 4];
+    input.read_exact(&mut request).unwrap();
+    let id = |at: usize| u128::from_be_bytes(request[at..at + 16].try_into().unwrap());
+    let attempt = Attempt {
+        job: id(4),
+        nonce: id(20),
+    };
+    let accepted = [&41u32.to_be_bytes()[..], &request[4..44], &[0]].concat();
+    output.write_all(&accepted).unwrap();
+    RootedSource::plan(&File::open(root).unwrap(), "source", None)
+        .unwrap()
+        .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut output)
+        .unwrap();
+}
+
+#[test]
+fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
+    use lucifer_xfer::initiator::open_index_directory;
+    use std::os::unix::fs::PermissionsExt;
+
+    const PEER: &str = "LUCIFER_TEST_PULL_PEER";
+    if let Some(root) = std::env::var_os(PEER) {
+        return serve_pull_peer(root.as_ref());
+    }
+    let home = std::env::temp_dir().join(format!("xfer-cli-refused-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let home = fs::canonicalize(home).unwrap();
+    open_index_directory(&home).unwrap();
+    let pair = home.join(format!(".xfer/principals-{}", blake3::hash(b"lab")));
+    fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
+    fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
+    let ssh = home.join("ssh");
+    let name = "pull_refused_by_an_existing_file_completes_once_the_file_is_gone";
+    let script = format!("#!/bin/sh\nexec \"$TEST_BINARY\" --exact {name} 3<&0 4>&1 >/dev/null\n");
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("source"), b"payload").unwrap();
+    let result = home.join("result");
+    fs::write(&result, b"existing").unwrap();
+
+    let run = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+            .args(["pull", "lab:file", "result"])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("PATH", &home)
+            .env("TEST_BINARY", std::env::current_exe().unwrap())
+            .env(PEER, &home)
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (code, refused) = run();
+    let job = refused.lines().next().unwrap().to_owned();
+    assert!(job.starts_with("xfer: job "), "{refused}");
+    assert_eq!(refused, format!("{job}\nxfer: pull destination conflict\n"));
+    assert_eq!(code, Some(6));
+    assert_eq!(run(), (Some(6), refused));
+    assert_eq!(fs::read(&result).unwrap(), b"existing");
+
+    fs::remove_file(&result).unwrap();
+    let digest = blake3::hash(b"payload");
+    let id = job.strip_prefix("xfer: job ").unwrap();
+    assert_eq!(
+        run(),
+        (
+            Some(0),
+            format!("{job}\nxfer: completed: job {id} blake3:{digest}\n")
+        )
+    );
+    assert_eq!(fs::read(&result).unwrap(), b"payload");
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn authenticated_pull_reads_only_for_its_unstarted_job_and_stays_locked_on_refusal() {
     use lucifer_xfer::{
