@@ -1044,10 +1044,14 @@ impl std::io::Write for Records {
     }
 }
 
-/// Serve `source` beneath `root` for one `xfer pull` of the remote name `file`.
+/// Accept request 1 for a remote name of `NAME` bytes as the agent does. Return its operation last.
 /// The fake `ssh` passes its own pipes as descriptors 3 and 4.
-fn serve_pull_peer(root: &std::path::Path) {
-    use lucifer_xfer::{recovery::checkpoint::batch::Attempt, sender::linux::rooted::RootedSource};
+fn accept_cli_request<const NAME: usize>() -> (
+    File,
+    Records,
+    lucifer_xfer::recovery::checkpoint::batch::Attempt,
+    u8,
+) {
     use std::io::{Read, Write};
 
     let mut input = File::open("/proc/self/fd/3").unwrap();
@@ -1059,32 +1063,90 @@ fn serve_pull_peer(root: &std::path::Path) {
     input.read_exact(&mut hello).unwrap();
     output.write_all(&hello).unwrap();
 
-    // Length, job, nonce, request number, operation and the four-byte name.
-    let mut request = [0; 4 + 40 + 1 + 4];
+    // Length, job, nonce, request number and operation, then the name.
+    let mut request = [0; 4 + 40 + 1];
     input.read_exact(&mut request).unwrap();
+    input.read_exact(&mut [0; NAME]).unwrap();
     let id = |at: usize| u128::from_be_bytes(request[at..at + 16].try_into().unwrap());
-    let attempt = Attempt {
+    let attempt = lucifer_xfer::recovery::checkpoint::batch::Attempt {
         job: id(4),
         nonce: id(20),
     };
     let accepted = [&41u32.to_be_bytes()[..], &request[4..44], &[0]].concat();
     output.write_all(&accepted).unwrap();
-    RootedSource::plan(&File::open(root).unwrap(), "source", None)
+    (input, output, attempt, request[44])
+}
+
+/// Serve `source` beneath `root` for one `xfer pull` of the remote name `file`.
+fn serve_pull_peer(root: &File) {
+    use lucifer_xfer::sender::linux::rooted::RootedSource;
+
+    let (mut input, mut output, attempt, _) = accept_cli_request::<4>();
+    RootedSource::plan(root, "source", None)
         .unwrap()
         .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut output)
         .unwrap();
 }
 
+/// Answer one `xfer push` to the remote name `result` beneath `root`, new or repeated.
+fn serve_push_peer(root: &File) {
+    use lucifer_xfer::{
+        agent::AuthenticatedPush, recovery::checkpoint::publication::linux::RootedDestination,
+    };
+
+    const QUERY: u8 = 3;
+    let (mut input, mut output, attempt, operation) = accept_cli_request::<6>();
+    let push = AuthenticatedPush {
+        initiator: &[1; 16],
+        agent: &[2; 16],
+        expected: None,
+    };
+    let destination = RootedDestination::open(root, "result").unwrap();
+    let (served, code) = if operation == QUERY {
+        let served = push.answer_query_over_stdio(destination, attempt, &mut input, &mut output);
+        (served, 4)
+    } else {
+        let served = push.receive_over_stdio(destination, attempt, &mut input, &mut output);
+        (served, 6)
+    };
+    if served.is_err() {
+        std::process::exit(code);
+    }
+}
+
 #[test]
 fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
+    completes_once_the_refusing_file_is_gone(
+        "pull_refused_by_an_existing_file_completes_once_the_file_is_gone",
+        ["pull", "lab:file", "result"],
+        serve_pull_peer,
+    );
+}
+
+#[test]
+fn push_refused_by_an_existing_file_completes_once_the_file_is_gone() {
+    completes_once_the_refusing_file_is_gone(
+        "push_refused_by_an_existing_file_completes_once_the_file_is_gone",
+        ["push", "source", "lab:result"],
+        serve_push_peer,
+    );
+}
+
+/// Run `xfer` twice against an existing `result`, remove it and run the same command again.
+/// The fake `ssh` runs `test` in this binary, where `peer` answers as the agent.
+fn completes_once_the_refusing_file_is_gone(test: &str, args: [&str; 3], peer: fn(&File)) {
     use lucifer_xfer::initiator::open_index_directory;
     use std::os::unix::fs::PermissionsExt;
 
-    const PEER: &str = "LUCIFER_TEST_PULL_PEER";
+    const PEER: &str = "LUCIFER_TEST_CLI_PEER";
     if let Some(root) = std::env::var_os(PEER) {
-        return serve_pull_peer(root.as_ref());
+        return peer(&File::open(root).unwrap());
     }
-    let home = std::env::temp_dir().join(format!("xfer-cli-refused-{}", std::process::id()));
+    let operation = args[0];
+    let home = std::env::temp_dir().join(format!(
+        "xfer-cli-refused-{operation}-{}",
+        std::process::id()
+    ));
     fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
     let home = fs::canonicalize(home).unwrap();
     open_index_directory(&home).unwrap();
@@ -1092,8 +1154,7 @@ fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
     fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
     fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
     let ssh = home.join("ssh");
-    let name = "pull_refused_by_an_existing_file_completes_once_the_file_is_gone";
-    let script = format!("#!/bin/sh\nexec \"$TEST_BINARY\" --exact {name} 3<&0 4>&1 >/dev/null\n");
+    let script = format!("#!/bin/sh\nexec \"$TEST_BINARY\" --exact {test} 3<&0 4>&1 >/dev/null\n");
     fs::write(&ssh, script).unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(home.join("source"), b"payload").unwrap();
@@ -1102,7 +1163,7 @@ fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
 
     let run = || {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
-            .args(["pull", "lab:file", "result"])
+            .args(args)
             .current_dir(&home)
             .env("HOME", &home)
             .env("PATH", &home)
@@ -1119,7 +1180,10 @@ fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
     let (code, refused) = run();
     let job = refused.lines().next().unwrap().to_owned();
     assert!(job.starts_with("xfer: job "), "{refused}");
-    assert_eq!(refused, format!("{job}\nxfer: pull destination conflict\n"));
+    assert_eq!(
+        refused,
+        format!("{job}\nxfer: {operation} destination conflict\n")
+    );
     assert_eq!(code, Some(6));
     assert_eq!(run(), (Some(6), refused));
     assert_eq!(fs::read(&result).unwrap(), b"existing");
