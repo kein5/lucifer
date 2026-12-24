@@ -21,7 +21,8 @@ a transfer record.
 On Windows, `xfer agent --stdio` accepts import, inspect, pull and push
 with progress records over pipes. Pull requires the outer 0x13 greeting and
 the inner 0x03 greeting. Push requires 0x15 with 0x05, or 0x35 with 0x25
-when the request carries an expected hash. The agent reports planning
+when the request carries an expected hash. Its greetings carry version 2,
+all others version 1. The agent reports planning
 progress and sends the file only if the configured policy allows reads.
 It receives a new push or answers a result query only if the policy allows
 create. The Windows agent requires `.xfer-agent/principals` even for
@@ -60,7 +61,9 @@ through the helper thread of its output pipe, under the same deadlines as
 its other writes. It sends none while it waits for chunks.
 `PushDestination::receive_over_stdio` receives a new
 push beneath the Windows agent root. It answers SRCE with PRNT for the
-configured principals and waits for STRT 3 before it locks the parent.
+configured principals. It locks the parent, checks the final name and the
+free space, and answers manifest 2 with HELD, TAKN or FULL. After HELD it
+keeps the lock and waits for STRT 3 before it creates a stage.
 `PushDestination::answer_query_over_stdio` answers a result query for a
 started push. It checks the journal and the final file under the parent
 lock and releases the lock. Then it sends DONE 3 for a verified receipt or
@@ -76,10 +79,12 @@ For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.
 On Windows, `PreparedPush::transfer_over_ssh` starts a fresh push and returns
-the locked job even if the transfer fails after the start record. Only an
-unexpected transport EOF before CONF lets the sender report receiver exit
-6 as a destination conflict or 7 as insufficient space. A missing DONE
-leaves publication unconfirmed.
+the locked job even if the transfer fails after the start record. It saves
+the plan and the start record only after HELD. TAKN leaves the job unstarted
+and exits with code 6, FULL with 7. After the start, only an unexpected
+transport EOF before CONF lets the sender report receiver exit 6 as a
+destination conflict or 7 as insufficient space. A missing DONE leaves
+publication unconfirmed.
 The Windows CLI uses system OpenSSH to request a pull with progress
 records. It does not check the agent's operating system.
 Use `xfer pull [--hash blake3:HEX] HOST:FILE LOCAL`. Repeat the same command

@@ -54,7 +54,7 @@ the correct bytes there.
 | Another file appears just before rename | Enter conflict. Preserve the other file, the original stage and the synced intent. Do not write a receipt. |
 | Resume a published job as staging | Reject the attempt. Leave the published file intact. |
 
-Conflict ends the modeled job, except when it refuses a new pull. That job
+Conflict ends the modeled job, except when it refuses a new one. That job
 was never started, so a repeat can start it. The design allows rechecking a
 matching stage after durable intent when the final name is absent.
 [DiskJournal::reopen](../src/recovery/checkpoint/publication/linux/receiver/disk.rs)
