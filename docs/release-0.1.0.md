@@ -14,7 +14,7 @@ without required versions such as `GLIBC_2.34`.
 ## First use
 
 Verify the SSH host key and configure key-based access to an alias such
-as `lab`. Follow the [setup guide](../README.md#first-setup).
+as `lab`. Follow the [setup guide](https://github.com/kein5/lucifer#first-setup).
 The owner runs `xfer setup --access create` and verifies the result with
 `xfer setup --check`. The initiator runs `xfer setup --import lab`. Confirm
 each change with `yes` or press Enter to cancel. Only grant the access
@@ -41,3 +41,32 @@ files and journals if the result is unclear. Local pull confirmation needs
 a journal less than seven days old by modification time and rejects future
 timestamps. Exit 6 can indicate a conflict, 7 insufficient space and 10 a
 changed source. An alias without an imported setup returns 8 and names the `xfer setup --import` command to run, even when SSH itself works.
+
+## Permissions
+
+The account directory, transfer root and destination parent must belong to
+the effective user with `0700` permissions. Symlinks and mount crossings are
+refused, parents must already exist, and remote names must be UTF-8. These
+rules are strict on purpose: the agent runs as your SSH login, so the tree it
+can touch has to be exactly the tree you chose, with no path able to redirect
+an operation outside it.
+
+## Known limitations
+
+- One immutable file per command. No directories, multiple files, Windows
+  transfers or QUIC.
+- No WAN, multi-host or slow-disk measurements yet. The deadline values are
+  provisional.
+- The binary is not code-signed, and there is no package-manager release.
+- Everyone using the same SSH login shares its access policy and IDs.
+
+## Verification
+
+Silent greeting, silent request, blocked chunk and residual child cases
+returned exit 4 at their stage deadlines with the ssh child removed. A 1 GiB
+pull whose response was held for 32 seconds still succeeded, and an
+interrupted push resumed under the same job with byte equality. The published
+archive was extracted and passed setup, push and pull checks, including the
+missing-setup diagnostic.
+
+Apache-2.0. The archive contains `xfer`, `LICENSE` and `README.md`.

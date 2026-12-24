@@ -140,9 +140,7 @@ skips verification.
 
 1.0 is not a feature release. It fixes the promises, finishes the
 evidence, settles distribution, and brings the documents in line with the
-program. The README's stale "No release is available" line is the kind of
-drift this release clears out, though that particular line should not wait
-for 1.0.
+program.
 
 The bar, per decisions 4 and 7:
 
