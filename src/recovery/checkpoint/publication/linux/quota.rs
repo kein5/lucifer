@@ -21,6 +21,11 @@ pub(super) fn query(parent: &File, bytes: u128, new_inodes: u64) -> io::Result<(
     require_quota(&record, bytes, new_inodes)
 }
 
+/// A new job adds a stage and a journal.
+pub(super) fn query_new_job(parent: &File, bytes: u128) -> io::Result<()> {
+    query(parent, bytes, 2)
+}
+
 // Only absence or an unsupported query permits skipping the effective-user check.
 pub(super) fn allow_unavailable(error: io::Error) -> io::Result<()> {
     match error.raw_os_error() {

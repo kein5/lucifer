@@ -617,7 +617,12 @@ fn receive_failure(
             return diagnostic(5, &format!("{operation} verification failed"));
         }
     };
-    match io.kind() {
+    store_failure(io.kind(), operation)
+}
+
+#[cfg(target_os = "linux")]
+fn store_failure(kind: std::io::ErrorKind, operation: &str) -> ExitCode {
+    match kind {
         std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock => {
             diagnostic(6, &format!("{operation} destination conflict"))
         }
@@ -649,7 +654,7 @@ fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u
         }
         Manifest(_) => (5, "invalid pull manifest"),
         Destination(e) => local_diagnostic(&PULL, e.kind(), "cannot open pull destination"),
-        Create(e) => local_diagnostic(&PULL, e.kind(), PULL.store),
+        Refused(e) | Create(e) => local_diagnostic(&PULL, e.kind(), PULL.store),
         Receive(e) => receive_diagnostic(&PULL, e),
         Commit(e) => commit_diagnostic(&PULL, e),
         Published { .. } => (4, "pull published but cannot send completion"),
@@ -901,7 +906,7 @@ fn agent_exits_with_the_codes_a_push_sender_reads() {
 #[cfg(all(windows, test))]
 #[test]
 fn new_pull_start_failure_reports_index_persistence() {
-    use lucifer_xfer::windows_volume::NewPullError::{Create, Start};
+    use lucifer_xfer::windows_volume::NewPullError::{Create, Refused, Start};
     use std::io::ErrorKind;
 
     for (kind, start, create) in [
@@ -922,11 +927,9 @@ fn new_pull_start_failure_reports_index_persistence() {
         ),
     ] {
         assert_eq!(new_pull_diagnostic(&Start(kind.into())), start, "{kind:?}");
-        assert_eq!(
-            new_pull_diagnostic(&Create(kind.into())),
-            create,
-            "{kind:?}"
-        );
+        for error in [Refused(kind.into()), Create(kind.into())] {
+            assert_eq!(new_pull_diagnostic(&error), create, "{error:?}");
+        }
     }
 }
 
@@ -1570,6 +1573,7 @@ fn pull(
                 _ => diagnostic(5, "invalid pull manifest"),
             };
         }
+        Err(PullError::Refused(error)) => return store_failure(error.kind(), "pull"),
     };
     pull_result(&outcome.pending, outcome.transfer, status)
 }

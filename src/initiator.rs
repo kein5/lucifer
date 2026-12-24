@@ -15,8 +15,8 @@ use crate::recovery::{
             linux::{
                 FinishError, LinuxStore, RootedDestination,
                 receiver::{
-                    DiskJournal, ReceiveControl, ReceiveNewError, check_publication,
-                    confirm_receipt, receive_and_commit, receive_new_over_stdio, recover_staging,
+                    AdmittedPull, DiskJournal, ReceiveNewError, check_publication, confirm_receipt,
+                    receive_and_commit, recover_staging,
                 },
             },
         },
@@ -305,6 +305,9 @@ impl PendingJob {
     /// Supply the authenticated binding and destination after reading manifest 2
     /// with the attempt from request 1. The sender must expect completion 3.
     /// Query a started job before requesting another manifest.
+    /// The destination lock is held from its checks through publication, and the
+    /// start record is synced in between. A refusal after that record would leave
+    /// no journal to resolve the job with.
     pub fn pull_over_stdio(
         self,
         binding: Binding<'_>,
@@ -313,24 +316,27 @@ impl PendingJob {
         canonical: &[u8],
         input: &mut impl Read,
         output: &mut impl Write,
-    ) -> Result<StdioOutcome<ReceiveNewError>, PreparationError> {
-        if let Err(error) = destination.validate_binding(&binding) {
-            return Err(PreparationError {
-                exchange: false,
-                error,
-                _index: self.index,
-            });
+    ) -> Result<StdioOutcome<ReceiveNewError>, PullError> {
+        let pending = self
+            .check_new_attempt(attempt)
+            .map_err(PullError::Preparation)?;
+        let refusal = |error, index| PreparationError {
+            exchange: false,
+            error,
+            _index: index,
+        };
+        // Report a changed source even if the destination would refuse the file too.
+        if let Err(error) = pending.state.check_plan(pending.job, &binding, canonical) {
+            return Err(PullError::Preparation(refusal(error, pending.index)));
         }
-        let pending = self.prepare_stdio(Direction::Pull, &binding, attempt, canonical)?;
-        let transfer = receive_new_over_stdio(
-            destination,
-            binding,
-            canonical,
-            attempt.nonce,
-            ReceiveControl::Pull { completion: 3 },
-            input,
-            output,
-        );
+        let admitted = match AdmittedPull::check(destination, binding, canonical) {
+            Ok(admitted) => admitted,
+            Err(error) => return Err(PullError::Refused(refusal(error, pending.index))),
+        };
+        let pending = pending
+            .prepare_stdio(Direction::Pull, &binding, attempt, canonical)
+            .map_err(PullError::Preparation)?;
+        let transfer = admitted.receive_over_stdio(attempt.nonce, 3, input, output);
         Ok(StdioOutcome { pending, transfer })
     }
 
@@ -352,6 +358,8 @@ pub struct AuthenticatedPull<'a> {
 pub enum PullError {
     /// The job was neither planned nor started by this attempt.
     Manifest(PullManifestError),
+    /// The destination refused the file. This attempt neither planned nor started the job.
+    Refused(PreparationError),
     Preparation(PreparationError),
 }
 
@@ -418,9 +426,7 @@ impl AuthenticatedPull<'_> {
         };
         let parent = *destination.parent_id();
         let binding = self.binding(attempt.job, &parent, destination.final_name(), manifest_id);
-        pending
-            .pull_over_stdio(binding, attempt, destination, &canonical, input, output)
-            .map_err(PullError::Preparation)
+        pending.pull_over_stdio(binding, attempt, destination, &canonical, input, output)
     }
 
     fn started_plan<'a>(

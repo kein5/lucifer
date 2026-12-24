@@ -613,9 +613,15 @@ fn interrupted_push_requires_a_query_before_another_start() {
 
 #[test]
 fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
-    use lucifer_xfer::recovery::{
-        checkpoint::publication::linux::{RootedDestination, receiver::ReceiveNewError},
-        reconcile::Direction,
+    use lucifer_xfer::{
+        initiator::PullError,
+        recovery::{
+            checkpoint::{
+                batch::ReceiveError,
+                publication::linux::{RootedDestination, receiver::ReceiveNewError},
+            },
+            reconcile::Direction,
+        },
     };
     let path = std::env::temp_dir().join(format!("xfer-pull-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -654,7 +660,9 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
             &mut std::io::empty(),
             &mut output,
         );
-        assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(
+            matches!(&result, Err(PullError::Preparation(e) | PullError::Refused(e)) if e.kind() == ErrorKind::InvalidInput)
+        );
         assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         drop(result);
     }
@@ -672,54 +680,80 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
         &mut output,
     );
     fs::rename(&displaced, &index).unwrap();
-    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::NotFound));
+    assert!(matches!(&result, Err(PullError::Preparation(e)) if e.kind() == ErrorKind::NotFound));
     assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
     drop(result);
     assert!(open().unwrap().plan().unwrap().is_none());
+    let staged = || {
+        let count = |dir, prefix| {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with(prefix))
+                .count()
+        };
+        (
+            count(path.clone(), ".lucifer-partial-"),
+            count(path.join(".lucifer"), "job-"),
+        )
+    };
+    assert_eq!(staged(), (0, 0));
 
     drop(open().unwrap().save_plan(&binding, &canonical).unwrap());
-    let pending = open().unwrap();
-    let attempt = pending.new_attempt().unwrap();
     let destination = path.join(binding.final_name);
     fs::write(&destination, b"existing").unwrap();
-    use lucifer_xfer::{
-        initiator::AuthenticatedPull,
-        manifest::{Manifest, wire},
+    let changed = lucifer_xfer::recovery::reconcile::Binding {
+        source: b"changed",
+        ..binding
     };
-    let mut frames = Vec::new();
-    wire::write(
-        &mut frames,
-        attempt,
-        2,
-        &Manifest::parse(&canonical, None).unwrap(),
-    )
-    .unwrap();
-    let outcome = AuthenticatedPull {
-        initiator: binding.initiator,
-        agent: binding.agent,
-        source: binding.source,
-        expected: binding.expected,
+    for (request, conflict) in [(changed, true), (binding, false)] {
+        let pending = open().unwrap();
+        let attempt = pending.new_attempt().unwrap();
+        let result = pending.pull_over_stdio(
+            request,
+            attempt,
+            target(),
+            &canonical,
+            &mut std::io::empty(),
+            &mut output,
+        );
+        let error = match &result {
+            Err(PullError::Preparation(error)) if conflict => error,
+            Err(PullError::Refused(error)) if !conflict => error,
+            _ => panic!("saved plan conflict: {conflict}"),
+        };
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        drop(result);
+        assert!(!open().unwrap().has_started());
     }
-    .receive_over_stdio(
-        pending,
-        attempt,
-        target(),
-        &mut frames.as_slice(),
-        &mut output,
-    )
-    .unwrap();
-    assert!(
-        matches!(outcome.transfer, Err(ReceiveNewError::Create(e)) if e.kind() == ErrorKind::AlreadyExists)
-    );
     assert_eq!(fs::read(&destination).unwrap(), b"existing");
+    fs::remove_file(&destination).unwrap();
+
+    let pending = open().unwrap();
+    let attempt = pending.new_attempt().unwrap();
+    let outcome = pending
+        .pull_over_stdio(
+            binding,
+            attempt,
+            target(),
+            &canonical,
+            &mut std::io::empty(),
+            &mut output,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome.transfer, Err(ReceiveNewError::Receive(ReceiveError::Transport(e))) if e.kind() == ErrorKind::UnexpectedEof)
+    );
+    assert_eq!(staged(), (1, 1));
+    assert!(!destination.exists());
     assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
     drop(outcome.pending);
 
-    fs::remove_file(destination).unwrap();
     let retry = open().unwrap();
     assert!(retry.has_started());
     assert!(retry.plan().unwrap().unwrap().binding == binding);
     let next = retry.new_attempt().unwrap();
+    output.clear();
     let result = retry.pull_over_stdio(
         binding,
         next,
@@ -728,7 +762,9 @@ fn pull_records_start_before_receiver_creation_and_refuses_a_second_start() {
         &mut std::io::empty(),
         &mut output,
     );
-    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(
+        matches!(&result, Err(PullError::Preparation(e)) if e.kind() == ErrorKind::AlreadyExists)
+    );
     assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
     drop(result);
     assert!(output.is_empty());
@@ -993,12 +1029,121 @@ fn started_pull_confirms_an_unexpired_receipt_locally_without_ssh() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// Wraps each write in one SSH record, as the agent does after the 0x13 greeting.
+struct Records(File);
+
+impl std::io::Write for Records {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(&(data.len() as u32).to_be_bytes())?;
+        self.0.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serve `source` beneath `root` for one `xfer pull` of the remote name `file`.
+/// The fake `ssh` passes its own pipes as descriptors 3 and 4.
+fn serve_pull_peer(root: &std::path::Path) {
+    use lucifer_xfer::{recovery::checkpoint::batch::Attempt, sender::linux::rooted::RootedSource};
+    use std::io::{Read, Write};
+
+    let mut input = File::open("/proc/self/fd/3").unwrap();
+    let mut output = File::options().write(true).open("/proc/self/fd/4").unwrap();
+    let mut hello = [0; 10];
+    input.read_exact(&mut hello).unwrap();
+    output.write_all(&hello).unwrap();
+    let mut output = Records(output);
+    input.read_exact(&mut hello).unwrap();
+    output.write_all(&hello).unwrap();
+
+    // Length, job, nonce, request number, operation and the four-byte name.
+    let mut request = [0; 4 + 40 + 1 + 4];
+    input.read_exact(&mut request).unwrap();
+    let id = |at: usize| u128::from_be_bytes(request[at..at + 16].try_into().unwrap());
+    let attempt = Attempt {
+        job: id(4),
+        nonce: id(20),
+    };
+    let accepted = [&41u32.to_be_bytes()[..], &request[4..44], &[0]].concat();
+    output.write_all(&accepted).unwrap();
+    RootedSource::plan(&File::open(root).unwrap(), "source", None)
+        .unwrap()
+        .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut output)
+        .unwrap();
+}
+
+#[test]
+fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
+    use lucifer_xfer::initiator::open_index_directory;
+    use std::os::unix::fs::PermissionsExt;
+
+    const PEER: &str = "LUCIFER_TEST_PULL_PEER";
+    if let Some(root) = std::env::var_os(PEER) {
+        return serve_pull_peer(root.as_ref());
+    }
+    let home = std::env::temp_dir().join(format!("xfer-cli-refused-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let home = fs::canonicalize(home).unwrap();
+    open_index_directory(&home).unwrap();
+    let pair = home.join(format!(".xfer/principals-{}", blake3::hash(b"lab")));
+    fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
+    fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
+    let ssh = home.join("ssh");
+    let name = "pull_refused_by_an_existing_file_completes_once_the_file_is_gone";
+    let script = format!("#!/bin/sh\nexec \"$TEST_BINARY\" --exact {name} 3<&0 4>&1 >/dev/null\n");
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("source"), b"payload").unwrap();
+    let result = home.join("result");
+    fs::write(&result, b"existing").unwrap();
+
+    let run = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+            .args(["pull", "lab:file", "result"])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("PATH", &home)
+            .env("TEST_BINARY", std::env::current_exe().unwrap())
+            .env(PEER, &home)
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (code, refused) = run();
+    let job = refused.lines().next().unwrap().to_owned();
+    assert!(job.starts_with("xfer: job "), "{refused}");
+    assert_eq!(refused, format!("{job}\nxfer: pull destination conflict\n"));
+    assert_eq!(code, Some(6));
+    assert_eq!(run(), (Some(6), refused));
+    assert_eq!(fs::read(&result).unwrap(), b"existing");
+
+    fs::remove_file(&result).unwrap();
+    let digest = blake3::hash(b"payload");
+    let id = job.strip_prefix("xfer: job ").unwrap();
+    assert_eq!(
+        run(),
+        (
+            Some(0),
+            format!("{job}\nxfer: completed: job {id} blake3:{digest}\n")
+        )
+    );
+    assert_eq!(fs::read(&result).unwrap(), b"payload");
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn authenticated_pull_reads_only_for_its_unstarted_job_and_stays_locked_on_refusal() {
     use lucifer_xfer::{
         initiator::{AuthenticatedPull, PullError},
         manifest::{Error, Manifest, wire},
-        recovery::checkpoint::publication::linux::{RootedDestination, receiver::ReceiveNewError},
+        recovery::checkpoint::publication::linux::RootedDestination,
     };
     let path = std::env::temp_dir().join(format!("xfer-pull-refused-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -1050,15 +1195,8 @@ fn authenticated_pull_reads_only_for_its_unstarted_job_and_stays_locked_on_refus
     ] {
         let mut pending = open().unwrap();
         if started {
-            let dest = path.join("result");
-            fs::write(&dest, b"existing").unwrap();
-            let outcome = receive(pending, attempt, &mut frames.as_slice(), None).unwrap();
-            assert!(
-                matches!(outcome.transfer, Err(ReceiveNewError::Create(e)) if e.kind() == ErrorKind::AlreadyExists)
-            );
-            assert_eq!(fs::read(&dest).unwrap(), b"existing");
-            fs::remove_file(dest).unwrap();
-            drop(outcome.pending);
+            let planned = pending.save_plan(&binding, &canonical).unwrap();
+            drop(planned.record_start().unwrap());
             pending = open().unwrap();
             assert!(pending.has_started());
             assert!(pending.plan().unwrap().unwrap().binding == binding);
@@ -1072,6 +1210,70 @@ fn authenticated_pull_reads_only_for_its_unstarted_job_and_stays_locked_on_refus
     }
     assert!(output.is_empty());
     assert!(!path.join("result").exists());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn pull_refused_by_its_destination_stays_unstarted() {
+    use lucifer_xfer::{
+        initiator::{AuthenticatedPull, PullError},
+        layout::{CHUNK_SIZE, Layout, MAX_SIZE},
+        manifest::{Manifest, encode, wire},
+        recovery::checkpoint::publication::linux::RootedDestination,
+    };
+    // A tmpfs cannot hold the largest file, whatever the size of the disk.
+    let path = std::path::PathBuf::from(format!(
+        "/dev/shm/xfer-pull-unstarted-{}",
+        std::process::id()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = File::open(&path).unwrap();
+    let open = || PendingJob::open(&dir, b"pull\0server:source\0result");
+    let receive = |canonical: &[u8]| {
+        let pending = open().unwrap();
+        let attempt = pending.new_attempt().unwrap();
+        let mut frames = Vec::new();
+        let manifest = Manifest::parse(canonical, None).unwrap();
+        wire::write(&mut frames, attempt, 2, &manifest).unwrap();
+        AuthenticatedPull {
+            initiator: b"alice",
+            agent: b"server",
+            source: b"source",
+            expected: None,
+        }
+        .receive_over_stdio(
+            pending,
+            attempt,
+            RootedDestination::open(&dir, "result").unwrap(),
+            &mut frames.as_slice(),
+            &mut std::io::sink(),
+        )
+    };
+    let refuse = |canonical: &[u8], kind| {
+        let result = receive(canonical);
+        assert!(matches!(&result, Err(PullError::Refused(e)) if e.kind() == kind));
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        drop(result);
+        let pending = open().unwrap();
+        assert!(!pending.has_started());
+        assert!(pending.plan().unwrap().is_none());
+    };
+    let (_, small) = plan(0);
+    let chunks = vec![[7; 32]; (MAX_SIZE / u64::from(CHUNK_SIZE)) as usize];
+    let large = encode(Layout::new(MAX_SIZE).unwrap(), &[7; 32], &chunks).unwrap();
+
+    refuse(&large, ErrorKind::StorageFull);
+    fs::write(path.join("result"), b"existing").unwrap();
+    refuse(&small, ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(path.join("result")).unwrap(), b"existing");
+    fs::remove_file(path.join("result")).unwrap();
+    let lock = File::open(path.join(format!(".lucifer/lock-{}", blake3::hash(b"result")))).unwrap();
+    lock.try_lock().unwrap();
+    refuse(&small, ErrorKind::WouldBlock);
+    drop(lock);
+
+    let outcome = receive(&small).unwrap();
+    assert!(outcome.pending.has_started());
     fs::remove_dir_all(path).unwrap();
 }
 

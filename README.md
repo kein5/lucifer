@@ -245,8 +245,15 @@ On success it prints the original job ID and digest and exits with code `0`.
 A missing or future-dated journal leaves the outcome unknown, as does a
 journal last modified seven or more days ago.
 If the journal cannot prove publication or a resumable stage, the CLI
-exits with code `4` and leaves the files in place. If an existing destination
-prevented staging, removing it cannot restore the missing journal.
+exits with code `4` and leaves the files in place.
+
+A new `pull` checks the destination before it records the start. If the name
+exists or another copy holds the lock, the CLI exits with code `6`. If the
+file does not fit, it exits with code `7`. Either way the job stays unstarted.
+Remove the cause and repeat the same command. The 0.1.0 release lacks this
+check, and `push` has no equivalent. There, a refusal before staging leaves a
+started job without a journal. Every repeat reports an unknown outcome with
+code `4`, even after you remove the cause.
 
 A Windows build from this branch does more than check syntax. It runs
 `xfer setup`, `xfer agent --stdio`, `push` and `pull`, with `--hash` and

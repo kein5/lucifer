@@ -37,6 +37,8 @@ pub enum NewPullError {
     Manifest(wire::ReadError),
     /// The destination or its parent lock failed. The job was not saved.
     Destination(io::Error),
+    /// The locked destination refused the file. This attempt saved nothing.
+    Refused(io::Error),
     /// Saving the plan or start record failed. The job may have started.
     Start(io::Error),
     /// Creating the stage or journal failed after the start.
@@ -146,8 +148,9 @@ impl<'j> NewPull<'j, '_> {
     }
 
     /// Supply the streams after request 1. Check manifest 2 against the
-    /// expected hash before touching the destination, then lock its parent,
-    /// save the plan and start record, receive and commit with completion 3.
+    /// expected hash before touching the destination, then lock its parent and
+    /// check that it accepts the file. Save the plan and start record, receive
+    /// and commit with completion 3.
     /// Keep the returned index lock through SSH shutdown and status reporting.
     pub fn receive_over_stdio(
         mut self,
@@ -186,11 +189,22 @@ impl<'j> NewPull<'j, '_> {
             expected,
             no_replace: true,
         };
+        // Report a changed source even if the destination would refuse the file too.
+        self.job
+            .state
+            .check_plan(attempt.job, &request, &canonical)
+            .map_err(NewPullError::Start)?;
+        // A refusal after the start record would leave no journal to resolve the
+        // job with. Hold the lock and do not ask again after that record.
+        let admitted = held
+            .admit(&request, &canonical)
+            .map_err(NewPullError::Refused)?;
         self.job
             .save_plan_locked(&request, &canonical)
             .and_then(|()| self.job.record_start_locked())
             .map_err(NewPullError::Start)?;
-        held.create_receiver(&request, &canonical, attempt.nonce)
+        admitted
+            .create_receiver(attempt.nonce)
             .map_err(NewPullError::Create)?
             .receive_all(&manifest, &mut *input, &mut *output)
             .map_err(NewPullError::Receive)?

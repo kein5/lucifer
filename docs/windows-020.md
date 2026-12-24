@@ -115,6 +115,8 @@ Enable each CLI direction only after its entire recovery path passes.
 
 On Windows, `NewPull::transfer_over_ssh` uses the alias from the locked
 request and one attempt for progress records, request 1 and manifest 2.
+Under the parent lock, it checks the final name and the free space before it
+saves the plan. A refusal leaves the job unstarted.
 It returns the index lock even on failure. After DONE 3, it returns the
 file digest and the SSH shutdown result separately.
 

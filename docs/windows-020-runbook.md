@@ -401,10 +401,10 @@ The push reads the exit code of `ssh` for one second. If the code arrives
 later, the push prints `xfer: push exchange failed` and exits with code 4.
 Record which line you saw.
 
-Do not repeat the two copy commands. In the Linux rehearsal a repeat
-printed an `unknown` line and exit code 4, even after the existing file was
-removed. The README says the same about a destination that prevented
-staging.
+Do not repeat the push. In the Linux rehearsal a repeat printed an
+`unknown` line and exit code 4, even after the existing file was removed. A
+refused pull stays unstarted, so a repeat prints the same two lines while
+the file exists.
 
 ### Windows file system
 
@@ -769,9 +769,9 @@ $copy = 'mid'; $limit = 192MB; $filler = 96MB
 
    Expect exit code 7 after `xfer: job JOB` and `xfer: insufficient space`.
    The list must show neither `wl-quota-refused.bin` nor a
-   `.lucifer-partial-` file. Do not repeat this copy. In a Linux rehearsal
-   on a small file system, a repeat printed an `unknown` line and exit code
-   4, even after the space was free again.
+   `.lucifer-partial-` file. Do not repeat this copy. The refused job stays
+   unstarted, so a repeat without the filler would complete and use up the
+   quota that item 5 needs.
 5. Let the quota run out during a copy. `Race` comes from step 11. Set
    `$half` for WL-pull, as in step 8.
 

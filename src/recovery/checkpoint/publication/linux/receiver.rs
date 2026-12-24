@@ -36,14 +36,85 @@ pub enum ReceiveNewError {
     Commit(StdioError),
 }
 
+/// Request numbers for STRT and the completion of a push.
 #[derive(Clone, Copy)]
-pub enum ReceiveControl {
-    Push { start: u64, completion: u64 },
-    Pull { completion: u64 },
+pub struct ReceiveControl {
+    pub start: u64,
+    pub completion: u64,
 }
 
-/// Supply the authenticated binding, destination and stream after manifest exchange.
-/// Push waits for STRT before staging. For pull, sync the local start record first.
+/// The most journal bytes that a new job can need.
+fn new_journal_bytes(request: &Binding<'_>, manifest: &Manifest<'_>) -> io::Result<u64> {
+    let header = header::encoded_len(request, manifest.canonical().len())?;
+    Ok(journal_limit(header, manifest.layout()))
+}
+
+/// A new pull that its destination accepted. Holds the destination lock, so that
+/// syncing the start record cannot let another job take the name.
+pub(crate) struct AdmittedPull<'a> {
+    admission: stage::Admission,
+    request: Binding<'a>,
+    canonical: &'a [u8],
+    manifest: Manifest<'a>,
+}
+
+impl<'a> AdmittedPull<'a> {
+    /// Supply the authenticated binding and destination after manifest exchange.
+    /// A refusal creates neither a stage nor a journal.
+    pub(crate) fn check(
+        destination: RootedDestination<'_>,
+        request: Binding<'a>,
+        canonical: &'a [u8],
+    ) -> io::Result<Self> {
+        destination.validate_binding(&request)?;
+        let manifest = Manifest::parse(canonical, request.expected.as_ref())
+            .ok()
+            .filter(|_| request.direction == Direction::Pull)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let admission = stage::Admission::check(
+            destination.into_parent(),
+            &request,
+            &manifest,
+            new_journal_bytes(&request, &manifest)?,
+            super::quota::query_new_job,
+        )?;
+        Ok(Self {
+            admission,
+            request,
+            canonical,
+            manifest,
+        })
+    }
+
+    /// Sync the local start record first.
+    pub(crate) fn receive_over_stdio(
+        self,
+        nonce: u128,
+        completion: u64,
+        input: &mut impl io::Read,
+        output: &mut impl io::Write,
+    ) -> Result<(), ReceiveNewError> {
+        let Self {
+            admission,
+            request,
+            canonical,
+            manifest,
+        } = self;
+        let receiver = LinuxStore::create_admitted(
+            admission,
+            &request,
+            &manifest,
+            nonce,
+            |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
+        )
+        .map_err(ReceiveNewError::Create)?;
+        let expected = request.expected.as_ref();
+        receive_and_commit(receiver, &manifest, expected, completion, input, output)
+    }
+}
+
+/// Supply the authenticated push binding, destination and stream after manifest
+/// exchange. Wait for STRT before staging.
 pub fn receive_new_over_stdio(
     destination: RootedDestination<'_>,
     request: Binding<'_>,
@@ -58,26 +129,23 @@ pub fn receive_new_over_stdio(
         .map_err(ReceiveNewError::Start)?;
     let manifest =
         Manifest::parse(canonical, request.expected.as_ref()).map_err(ReceiveNewError::Manifest)?;
-    let header = header::encoded_len(&request, canonical.len()).map_err(ReceiveNewError::Create)?;
-    let number = match (request.direction, control) {
-        (Direction::Pull, ReceiveControl::Pull { completion }) => completion,
-        (Direction::Push, ReceiveControl::Push { start, completion }) if start != completion => {
-            let attempt = Attempt {
-                job: request.job,
-                nonce,
-            };
-            confirmation::read_start(input, attempt, start, request.manifest_id)
-                .map_err(ReceiveNewError::Start)?;
-            completion
-        }
-        _ => return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into())),
+    let metadata = new_journal_bytes(&request, &manifest).map_err(ReceiveNewError::Create)?;
+    let ReceiveControl { start, completion } = control;
+    if request.direction != Direction::Push || start == completion {
+        return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into()));
+    }
+    let attempt = Attempt {
+        job: request.job,
+        nonce,
     };
+    confirmation::read_start(input, attempt, start, request.manifest_id)
+        .map_err(ReceiveNewError::Start)?;
     let receiver = LinuxStore::create(
         destination.into_parent(),
         &request,
         &manifest,
         nonce,
-        journal_limit(header, manifest.layout()),
+        metadata,
         |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
     )
     .map_err(ReceiveNewError::Create)?;
@@ -85,7 +153,7 @@ pub fn receive_new_over_stdio(
         receiver,
         &manifest,
         request.expected.as_ref(),
-        number,
+        completion,
         input,
         output,
     )
@@ -448,6 +516,37 @@ mod tests {
     }
 
     #[test]
+    fn admitted_pull_keeps_its_lock_and_can_resume_after_the_name_was_taken() -> io::Result<()> {
+        let local = LocalDir::create("admitted-pull")?;
+        let root = File::open(&local.0)?;
+        let destination = || RootedDestination::open(&root, "final");
+        let parent = *destination()?.parent_id();
+        let canonical = plan(&mut &b"x"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let request = Binding {
+            parent: &parent,
+            direction: Direction::Pull,
+            ..fixture_binding(&manifest)
+        };
+        let admitted = AdmittedPull::check(destination()?, request, &canonical)?;
+        let other = Binding { job: 8, ..request };
+        let rival = AdmittedPull::check(destination()?, other, &canonical);
+        assert!(matches!(rival, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        // A program that ignores the lock takes the name after the start record.
+        fs::write(local.0.join("final"), b"other")?;
+        let result = admitted.receive_over_stdio(90, 3, &mut io::empty(), &mut io::sink());
+        assert!(
+            matches!(result, Err(ReceiveNewError::Create(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(local.0.join("final"))?, b"other");
+        fs::remove_file(local.0.join("final"))?;
+        let resumed = recover_staging(destination()?, request, &manifest, 91).unwrap();
+        assert!(resumed.bitmap().missing().eq([0]));
+        Ok(())
+    }
+
+    #[test]
     fn oversized_binding_leaves_the_destination_directory_empty() -> io::Result<()> {
         let dir =
             std::env::temp_dir().join(format!("lucifer-oversize-binding-{}", std::process::id()));
@@ -468,7 +567,7 @@ mod tests {
             request,
             &canonical,
             91,
-            ReceiveControl::Push {
+            ReceiveControl {
                 start: 1,
                 completion: 2,
             },
@@ -1039,7 +1138,7 @@ mod tests {
             ..request
         };
         let current = start(91, request.manifest_id);
-        let push = ReceiveControl::Push {
+        let push = ReceiveControl {
             start: 1,
             completion: 2,
         };
@@ -1069,7 +1168,7 @@ mod tests {
             (
                 "other number",
                 request,
-                ReceiveControl::Push {
+                ReceiveControl {
                     start: 3,
                     completion: 2,
                 },
@@ -1078,19 +1177,13 @@ mod tests {
             (
                 "reused number",
                 request,
-                ReceiveControl::Push {
+                ReceiveControl {
                     start: 1,
                     completion: 1,
                 },
                 current.clone(),
             ),
-            ("pull", pull, push, current.clone()),
-            (
-                "local authorization",
-                request,
-                ReceiveControl::Pull { completion: 2 },
-                current,
-            ),
+            ("pull", pull, push, current),
         ] {
             let mut output = Vec::new();
             let result = receive_new_over_stdio(
