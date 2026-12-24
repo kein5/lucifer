@@ -4027,7 +4027,7 @@ pub(super) mod tests {
         use crate::{
             chunk,
             job_format::{JobState, Retry, WindowsPullDestination},
-            layout::Layout,
+            layout::{Layout, MAX_SIZE},
             manifest::{self, Manifest, wire},
             push_binding::Principals,
             recovery::{
@@ -4036,7 +4036,7 @@ pub(super) mod tests {
                     batch::{Attempt, Request},
                     confirmation,
                 },
-                reconcile::Action,
+                reconcile::{Action, Binding, Direction},
             },
         };
 
@@ -4218,29 +4218,88 @@ pub(super) mod tests {
             Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
 
-        let collision = || {
+        let other =
+            WindowsPullDestination::resolve(r"destination\other".as_ref(), path.as_os_str())
+                .unwrap();
+        let open_other = || {
             chain
-                .open_pull(&account, &destination, "host", "other", None)
+                .open_pull(&account, &other, "host", "out/file", None)
                 .unwrap()
         };
-        let pull = collision()
+        let receive_other = |replies: &dyn Fn(Attempt) -> Vec<u8>| {
+            let pull = open_other()
+                .0
+                .new_pull(&other, "host", principals, "out/file", None)
+                .unwrap();
+            let replies = replies(pull.attempt());
+            pull.receive_over_stdio(&mut replies.as_slice(), &mut io::sink())
+                .1
+        };
+        let refuse = |replies: &dyn Fn(Attempt) -> Vec<u8>, kind| {
+            let result = receive_other(replies);
+            assert!(
+                matches!(&result, Err(NewPullError::Refused(e)) if e.kind() == kind),
+                "{result:?}"
+            );
+            let (job, retry) = open_other();
+            assert_eq!(retry, Retry::Transfer);
+            assert!(matches!(job.state(), JobState::Requested));
+        };
+        let small = |attempt| exchange(attempt, Vec::new()).1;
+        let large = |attempt| {
+            let layout = Layout::new(MAX_SIZE).unwrap();
+            let chunks = vec![digest; layout.count() as usize];
+            let encoded = manifest::encode(layout, &digest, &chunks).unwrap();
+            let mut replies = Vec::new();
+            let manifest = Manifest::parse(&encoded, None).unwrap();
+            wire::write(&mut replies, attempt, 2, &manifest).unwrap();
+            replies
+        };
+        let taken = path.join("destination/other");
+        fs::write(&taken, b"existing").unwrap();
+        refuse(&small, io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"existing");
+        fs::remove_file(&taken).unwrap();
+        refuse(&large, io::ErrorKind::StorageFull);
+        assert_eq!(receive_other(&small).unwrap(), digest);
+        assert_eq!(fs::read(&taken).unwrap(), b"abc");
+        assert_eq!(open_other().1, Retry::Query);
+
+        let planned =
+            WindowsPullDestination::resolve(r"destination\planned".as_ref(), path.as_os_str())
+                .unwrap();
+        let open_planned = || {
+            chain
+                .open_pull(&account, &planned, "host", "out/file", None)
+                .unwrap()
+        };
+        let job = open_planned().0;
+        let changed = Binding {
+            job: job.job(),
+            initiator: principals.initiator,
+            agent: principals.agent,
+            direction: Direction::Pull,
+            source: b"changed",
+            parent: &[0; 16],
+            final_name: "planned",
+            manifest_id: manifest.id(),
+            expected: None,
+            no_replace: true,
+        };
+        drop(job.save_plan(&changed, &encoded).unwrap());
+        fs::write(path.join("destination/planned"), b"existing").unwrap();
+        let pull = open_planned()
             .0
-            .new_pull(&destination, "host", principals, "other", None)
+            .new_pull(&planned, "host", principals, "out/file", None)
             .unwrap();
-        let mut replies = Vec::new();
-        wire::write(&mut replies, pull.attempt(), 2, &manifest).unwrap();
-        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut Vec::new());
-        assert!(
-            matches!(result, Err(NewPullError::Create(e)) if e.kind() == io::ErrorKind::AlreadyExists)
-        );
-        drop(lock);
-        let (job, retry) = collision();
-        assert_eq!(retry, Retry::Query);
+        let replies = small(pull.attempt());
+        let (lock, result) = pull.receive_over_stdio(&mut replies.as_slice(), &mut io::sink());
         assert!(matches!(
-            job.new_pull(&destination, "host", principals, "other", None),
-            Err(NewPullError::Index(e)) if e.kind() == io::ErrorKind::AlreadyExists
+            result,
+            Err(NewPullError::Start(e)) if e.kind() == io::ErrorKind::AlreadyExists
         ));
-        assert_eq!(fs::read(path.join("destination/file")).unwrap(), b"abc");
+        drop(lock);
+        assert_eq!(open_planned().1, Retry::Transfer);
 
         let lost = WindowsPullDestination::resolve(r"destination\lost".as_ref(), path.as_os_str())
             .unwrap();

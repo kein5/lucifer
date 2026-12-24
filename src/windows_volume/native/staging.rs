@@ -2,6 +2,7 @@ use super::{
     LockedReceiverParent, ReceiverHeader, StageFile, append_receipt, child, full_size_information,
     journal_io, receiver, stage_record,
 };
+use crate::layout::Layout;
 use crate::manifest::Digest;
 use crate::recovery::checkpoint::{
     CheckpointStore, Coordinator, SourceConfirmation,
@@ -15,6 +16,63 @@ use std::{
     fs::File,
     io::{self, Seek, SeekFrom, Write},
 };
+
+/// A new job that passed every check under the held parent lock.
+pub(super) struct Admission<'p, 'r> {
+    parent: &'p LockedReceiverParent<'p>,
+    request: Binding<'r>,
+    canonical: &'r [u8],
+    layout: Layout,
+    map: Bitmap,
+    name: String,
+}
+
+impl<'p> Admission<'p, '_> {
+    /// For a pull, first sync the local start record.
+    /// A failed initialization can leave private files for reconciliation.
+    pub(super) fn create_receiver(
+        self,
+        nonce: u128,
+    ) -> io::Result<Coordinator<impl StageStore + PublicationStore + 'p>> {
+        self.create_with_sync(nonce, File::sync_all)
+    }
+
+    fn create_with_sync(
+        self,
+        nonce: u128,
+        mut sync: impl FnMut(&File) -> io::Result<()>,
+    ) -> io::Result<Coordinator<ResumedStore<'p>>> {
+        let Self {
+            parent,
+            request,
+            canonical,
+            layout,
+            map,
+            name,
+        } = self;
+        let id = u128::from_be_bytes(super::random_bytes()?);
+        let stage = StageFile::create(parent.parent(), id, parent.account)?;
+        sync(stage.file())?;
+        let header = stage.receiver_header(&request, canonical)?;
+        let mut journal = child::create_journal(parent.metadata(), &name, parent.account)?;
+        journal.write_all(&header)?;
+        let store = ResumedStore {
+            parent,
+            stage,
+            journal,
+            name,
+            layout,
+            final_name: request.final_name.to_owned(),
+            header,
+            #[cfg(test)]
+            before_checkpoint_sync: None,
+            intent: None,
+        };
+        sync(&store.journal)?;
+        store.recheck()?;
+        Ok(Coordinator::new(store, map, 0, nonce))
+    }
+}
 
 impl LockedReceiverParent<'_> {
     /// Reopen and flush the stage for an unexpired intent, then verify all bytes.
@@ -107,7 +165,32 @@ impl LockedReceiverParent<'_> {
         Ok((store.stage, map, generation))
     }
 
-    /// For a fresh authenticated job, first read STRT on push or sync the local start record on pull.
+    /// Run every check that can refuse a new stage. Create nothing.
+    pub(super) fn admit<'r>(
+        &self,
+        request: &Binding<'r>,
+        canonical: &'r [u8],
+    ) -> io::Result<Admission<'_, 'r>> {
+        if request.parent != self.parent_id() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (layout, metadata_bytes, map) = journal_io::plan_new_receiver(request, canonical)?;
+        self.recheck()?;
+        child::require_absent(self.parent(), request.final_name)?;
+        let name = format!("job-{:032x}", request.job);
+        child::require_absent(self.metadata(), &name)?;
+        full_size_information(&self.parent)?.require_space(layout, metadata_bytes)?;
+        Ok(Admission {
+            parent: self,
+            request: *request,
+            canonical,
+            layout,
+            map,
+            name,
+        })
+    }
+
+    /// For a fresh authenticated push, first read STRT.
     /// A failed initialization can leave private files for reconciliation.
     pub fn create_receiver(
         &self,
@@ -123,39 +206,10 @@ impl LockedReceiverParent<'_> {
         request: &Binding<'_>,
         canonical: &[u8],
         nonce: u128,
-        mut sync: impl FnMut(&File) -> io::Result<()>,
+        sync: impl FnMut(&File) -> io::Result<()>,
     ) -> io::Result<Coordinator<impl StageStore + PublicationStore + '_>> {
-        if request.parent != self.parent_id() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let (layout, metadata_bytes, map) = journal_io::plan_new_receiver(request, canonical)?;
-        self.recheck()?;
-        child::require_absent(self.parent(), request.final_name)?;
-        let name = format!("job-{:032x}", request.job);
-        child::require_absent(self.metadata(), &name)?;
-        full_size_information(&self.parent)?.require_space(layout, metadata_bytes)?;
-
-        let id = u128::from_be_bytes(super::random_bytes()?);
-        let stage = StageFile::create(self.parent(), id, self.account)?;
-        sync(stage.file())?;
-        let header = stage.receiver_header(request, canonical)?;
-        let mut journal = child::create_journal(self.metadata(), &name, self.account)?;
-        journal.write_all(&header)?;
-        let store = ResumedStore {
-            parent: self,
-            stage,
-            journal,
-            name,
-            layout,
-            final_name: request.final_name.to_owned(),
-            header,
-            #[cfg(test)]
-            before_checkpoint_sync: None,
-            intent: None,
-        };
-        sync(&store.journal)?;
-        store.recheck()?;
-        Ok(Coordinator::new(store, map, 0, nonce))
+        self.admit(request, canonical)?
+            .create_with_sync(nonce, sync)
     }
 
     /// Resume a staging job with a fresh authenticated attempt nonce.
