@@ -241,7 +241,10 @@ for each job in its private index.
 1. Sync the job ID and request before the first connection attempt.
 2. After planning, sync the original `Binding` and canonical `Manifest` in
    the same index. A manifest ID alone cannot supply the inputs to
-   `reconcile` if the source disappears.
+   `reconcile` if the source disappears. For a pull, first run every check
+   that can refuse the stage. A refusal then leaves the job unstarted. Hold
+   the destination lock from those checks through publication, and do not
+   repeat them after the start record.
 3. Append and sync a start record for that job before allowing the remote
    push receiver or local pull receiver to act. Stop on any sync failure.
    A start record means the receiver could have acted, even if the
