@@ -198,6 +198,21 @@ impl JobState {
         Ok(Self::Started(bytes))
     }
 
+    /// Refuse what [`Self::save_plan`] would refuse without touching the index.
+    pub fn check_plan(&self, job: u128, binding: &Binding, canonical: &[u8]) -> io::Result<()> {
+        if binding.job != job {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        match self {
+            Self::Planned(saved) | Self::Started(saved)
+                if *saved != header::encode(binding, canonical)? =>
+            {
+                Err(io::ErrorKind::AlreadyExists.into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Recheck the locked index on every call to `persist`. For `Some`, also
     /// append the bytes, sync and recheck before returning success.
     /// Reopen the job after any persistence error.

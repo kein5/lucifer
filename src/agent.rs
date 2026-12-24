@@ -124,7 +124,7 @@ impl AuthenticatedPush<'_> {
             binding,
             &canonical,
             attempt.nonce,
-            ReceiveControl::Push {
+            ReceiveControl {
                 start: 3,
                 completion: 4,
             },

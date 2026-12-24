@@ -1,7 +1,7 @@
 use super::super::{PARTIAL_PREFIX as PREFIX, is_staging_name, stage_record::validate_name};
 use super::{Binding, Coordinator, Journal, LinuxStore, Manifest, component, recovery};
 use crate::linux::{create_private, nonce};
-use std::{fs::File, io, os::fd::AsRawFd};
+use std::{ffi::CString, fs::File, io, os::fd::AsRawFd};
 
 fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
     let name = format!("{PREFIX}{nonce:032x}");
@@ -9,16 +9,63 @@ fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
     Ok((name, create_private(parent, &path)?))
 }
 
-pub(super) fn partial_name(name: &str) -> io::Result<std::ffi::CString> {
+pub(super) fn partial_name(name: &str) -> io::Result<CString> {
     validate_name(name)?;
     component(name)
 }
 
-pub(super) fn destination_name(name: &str) -> io::Result<std::ffi::CString> {
+pub(super) fn destination_name(name: &str) -> io::Result<CString> {
     if is_staging_name(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     component(name)
+}
+
+/// A destination that accepts one new job, held under its lock.
+pub(super) struct Admission {
+    parent: File,
+    destination: CString,
+    namespace: File,
+    lock: super::namespace::DestinationLock,
+    entry: CString,
+}
+
+impl Admission {
+    /// Run every check that can refuse a new stage. Create only the namespace and its lock.
+    pub(super) fn check(
+        parent: File,
+        request: &Binding<'_>,
+        manifest: &Manifest<'_>,
+        metadata_bytes: u64,
+        quota: impl FnOnce(&File, u128) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        request
+            .validate_manifest(manifest)
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let destination = destination_name(request.final_name)?;
+        let namespace = super::namespace::open(&parent)?;
+        let lock = super::namespace::lock(&namespace, &destination)?;
+        // Reject known conflicts before staging. Publication still uses RENAME_NOREPLACE.
+        super::require_absent(&parent, &destination)?;
+        let entry = super::journal_name(request.job)?;
+        // Avoid an orphan stage on ordinary retries. Exclusive creation
+        // still handles a concurrent claim under another destination lock.
+        super::require_absent(&namespace, &entry)?;
+        let layout = manifest.layout();
+        super::capacity::check(parent.as_raw_fd(), layout, metadata_bytes)?;
+        quota(
+            &parent,
+            u128::from(layout.size()) + u128::from(metadata_bytes),
+        )
+        .or_else(super::quota::allow_unavailable)?;
+        Ok(Self {
+            parent,
+            destination,
+            namespace,
+            lock,
+            entry,
+        })
+    }
 }
 
 impl<J: Journal> LinuxStore<J> {
@@ -38,19 +85,31 @@ impl<J: Journal> LinuxStore<J> {
         metadata_bytes: u64,
         initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Coordinator<Self>> {
-        let store = Self::create_checked(
+        let admission = Admission::check(
             parent,
             request,
             manifest,
             metadata_bytes,
-            |parent, bytes| super::quota::query(parent, bytes, 2),
-            initialize,
+            super::quota::query_new_job,
         )?;
+        Self::create_admitted(admission, request, manifest, attempt_nonce, initialize)
+    }
+
+    /// Create the store like [`Self::create`] under the lock of a passed admission.
+    pub(super) fn create_admitted(
+        admission: Admission,
+        request: &Binding<'_>,
+        manifest: &Manifest<'_>,
+        attempt_nonce: u128,
+        initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
+    ) -> io::Result<Coordinator<Self>> {
+        let store = Self::stage_admitted(admission, request, initialize)?;
         let map =
             recovery::Bitmap::new(manifest.layout().count(), request.job, request.manifest_id);
         Ok(Coordinator::new(store, map, 0, attempt_nonce))
     }
 
+    #[cfg(test)]
     pub(super) fn create_checked(
         parent: File,
         request: &Binding<'_>,
@@ -59,25 +118,22 @@ impl<J: Journal> LinuxStore<J> {
         quota: impl FnOnce(&File, u128) -> io::Result<()>,
         initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Self> {
-        request
-            .validate_manifest(manifest)
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        let destination = destination_name(request.final_name)?;
-        let namespace = super::namespace::open(&parent)?;
-        let lock = super::namespace::lock(&namespace, &destination)?;
-        // Reject known conflicts before staging. Publication still uses RENAME_NOREPLACE.
-        super::require_absent(&parent, &destination)?;
-        let entry = super::journal_name(request.job)?;
-        // Avoid an orphan stage on ordinary retries. Exclusive creation below
-        // still handles a concurrent claim under another destination lock.
-        super::require_absent(&namespace, &entry)?;
-        let layout = manifest.layout();
-        super::capacity::check(parent.as_raw_fd(), layout, metadata_bytes)?;
-        quota(
-            &parent,
-            u128::from(layout.size()) + u128::from(metadata_bytes),
-        )
-        .or_else(super::quota::allow_unavailable)?;
+        let admission = Admission::check(parent, request, manifest, metadata_bytes, quota)?;
+        Self::stage_admitted(admission, request, initialize)
+    }
+
+    fn stage_admitted(
+        admission: Admission,
+        request: &Binding<'_>,
+        initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
+    ) -> io::Result<Self> {
+        let Admission {
+            parent,
+            destination,
+            namespace,
+            lock,
+            entry,
+        } = admission;
         let (name, stage) = create_stage(&parent, nonce()?)?;
         stage.sync_all()?;
         parent.sync_all()?;

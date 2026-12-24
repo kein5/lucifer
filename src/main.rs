@@ -617,7 +617,12 @@ fn receive_failure(
             return diagnostic(5, &format!("{operation} verification failed"));
         }
     };
-    match io.kind() {
+    store_failure(io.kind(), operation)
+}
+
+#[cfg(target_os = "linux")]
+fn store_failure(kind: std::io::ErrorKind, operation: &str) -> ExitCode {
+    match kind {
         std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock => {
             diagnostic(6, &format!("{operation} destination conflict"))
         }
@@ -1570,6 +1575,7 @@ fn pull(
                 _ => diagnostic(5, "invalid pull manifest"),
             };
         }
+        Err(PullError::Refused(error)) => return store_failure(error.kind(), "pull"),
     };
     pull_result(&outcome.pending, outcome.transfer, status)
 }
