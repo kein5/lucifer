@@ -263,8 +263,10 @@ unsupported until that runbook passes.
 Builds for other platforms still check syntax only.
 Options such as `--transport ssh` produce a usage error and exit code `2`.
 
-No release is available. The registry packages named `xfer` and `lucifer`
-belong to other projects.
+[GitHub Releases](https://github.com/kein5/lucifer/releases) has the
+published Linux x86-64 archive and its `SHA256SUMS`. No package registry
+carries Lucifer. The registry packages named `xfer` and `lucifer` belong to
+other projects.
 
 ## Usage
 
