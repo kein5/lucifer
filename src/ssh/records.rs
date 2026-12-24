@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn verified_progress_extends_both_pipes_before_status() -> io::Result<()> {
         let attempt = Attempt { job: 1, nonce: 2 };
-        let mut wire = b"\0\0\0\x06XFER\x01\x15".to_vec();
+        let mut wire = b"\0\0\0\x06XFER\x02\x15".to_vec();
         wire.extend(1u32.to_be_bytes());
         wire.push(3);
         wire.extend([0; 4]);

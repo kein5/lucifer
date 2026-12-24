@@ -10,7 +10,6 @@ use super::{
 use crate::recovery::{
     checkpoint::{
         batch::{ReceiveError, STREAM_BATCH},
-        confirmation,
         publication::{
             StdioError,
             journal_io::{
@@ -29,18 +28,9 @@ pub use stage_record::STAGE_BYTES;
 
 #[derive(Debug)]
 pub enum ReceiveNewError {
-    Start(io::Error),
-    Manifest(crate::manifest::Error),
     Create(io::Error),
     Receive(ReceiveError),
     Commit(StdioError),
-}
-
-/// Request numbers for STRT and the completion of a push.
-#[derive(Clone, Copy)]
-pub struct ReceiveControl {
-    pub start: u64,
-    pub completion: u64,
 }
 
 /// The most journal bytes that a new job can need.
@@ -49,16 +39,16 @@ fn new_journal_bytes(request: &Binding<'_>, manifest: &Manifest<'_>) -> io::Resu
     Ok(journal_limit(header, manifest.layout()))
 }
 
-/// A new pull that its destination accepted. Holds the destination lock, so that
-/// syncing the start record cannot let another job take the name.
-pub(crate) struct AdmittedPull<'a> {
+/// A new job that its destination accepted. Holds the destination lock, so that
+/// syncing the initiator's start record cannot let another job take the name.
+pub(crate) struct AdmittedJob<'a> {
     admission: stage::Admission,
     request: Binding<'a>,
     canonical: &'a [u8],
     manifest: Manifest<'a>,
 }
 
-impl<'a> AdmittedPull<'a> {
+impl<'a> AdmittedJob<'a> {
     /// Supply the authenticated binding and destination after manifest exchange.
     /// A refusal creates neither a stage nor a journal.
     pub(crate) fn check(
@@ -68,9 +58,7 @@ impl<'a> AdmittedPull<'a> {
     ) -> io::Result<Self> {
         destination.validate_binding(&request)?;
         let manifest = Manifest::parse(canonical, request.expected.as_ref())
-            .ok()
-            .filter(|_| request.direction == Direction::Pull)
-            .ok_or(io::ErrorKind::InvalidInput)?;
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
         let admission = stage::Admission::check(
             destination.into_parent(),
             &request,
@@ -86,7 +74,7 @@ impl<'a> AdmittedPull<'a> {
         })
     }
 
-    /// Sync the local start record first.
+    /// First sync the local start record of a pull, or read STRT for a push.
     pub(crate) fn receive_over_stdio(
         self,
         nonce: u128,
@@ -111,52 +99,6 @@ impl<'a> AdmittedPull<'a> {
         let expected = request.expected.as_ref();
         receive_and_commit(receiver, &manifest, expected, completion, input, output)
     }
-}
-
-/// Supply the authenticated push binding, destination and stream after manifest
-/// exchange. Wait for STRT before staging.
-pub fn receive_new_over_stdio(
-    destination: RootedDestination<'_>,
-    request: Binding<'_>,
-    canonical: &[u8],
-    nonce: u128,
-    control: ReceiveControl,
-    input: &mut impl io::Read,
-    output: &mut impl io::Write,
-) -> Result<(), ReceiveNewError> {
-    destination
-        .validate_binding(&request)
-        .map_err(ReceiveNewError::Start)?;
-    let manifest =
-        Manifest::parse(canonical, request.expected.as_ref()).map_err(ReceiveNewError::Manifest)?;
-    let metadata = new_journal_bytes(&request, &manifest).map_err(ReceiveNewError::Create)?;
-    let ReceiveControl { start, completion } = control;
-    if request.direction != Direction::Push || start == completion {
-        return Err(ReceiveNewError::Start(io::ErrorKind::InvalidInput.into()));
-    }
-    let attempt = Attempt {
-        job: request.job,
-        nonce,
-    };
-    confirmation::read_start(input, attempt, start, request.manifest_id)
-        .map_err(ReceiveNewError::Start)?;
-    let receiver = LinuxStore::create(
-        destination.into_parent(),
-        &request,
-        &manifest,
-        nonce,
-        metadata,
-        |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
-    )
-    .map_err(ReceiveNewError::Create)?;
-    receive_and_commit(
-        receiver,
-        &manifest,
-        request.expected.as_ref(),
-        completion,
-        input,
-        output,
-    )
 }
 
 pub(crate) fn receive_and_commit(
@@ -391,6 +333,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<ReceiverHeader<'_>> {
 mod tests {
     use super::super::tests::{LocalDir, Log, create_fixture, fixture_binding};
     use super::*;
+    use crate::recovery::checkpoint::confirmation;
     use crate::recovery::checkpoint::publication::PARTIAL_PREFIX;
     use crate::{
         layout::Layout,
@@ -528,9 +471,9 @@ mod tests {
             direction: Direction::Pull,
             ..fixture_binding(&manifest)
         };
-        let admitted = AdmittedPull::check(destination()?, request, &canonical)?;
+        let admitted = AdmittedJob::check(destination()?, request, &canonical)?;
         let other = Binding { job: 8, ..request };
-        let rival = AdmittedPull::check(destination()?, other, &canonical);
+        let rival = AdmittedJob::check(destination()?, other, &canonical);
         assert!(matches!(rival, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 
         // A program that ignores the lock takes the name after the start record.
@@ -561,26 +504,11 @@ mod tests {
             source: &source,
             ..fixture_binding(&manifest)
         };
-        let mut output = Vec::new();
-        let result = receive_new_over_stdio(
-            target,
-            request,
-            &canonical,
-            91,
-            ReceiveControl {
-                start: 1,
-                completion: 2,
-            },
-            &mut io::empty(),
-            &mut output,
-        );
+        let result = AdmittedJob::check(target, request, &canonical);
         let empty = fs::read_dir(&dir)?.next().is_none();
         fs::remove_dir_all(dir)?;
-        assert!(
-            matches!(result, Err(ReceiveNewError::Create(e)) if e.kind() == io::ErrorKind::InvalidInput)
-        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
         assert!(empty);
-        assert!(output.is_empty());
         Ok(())
     }
 
@@ -1113,92 +1041,113 @@ mod tests {
     }
 
     #[test]
-    fn receive_push_requires_current_permission_before_staging() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("lucifer-push-start-{}", std::process::id()));
-        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let root = File::open(&dir)?;
-        let target = || RootedDestination::open(&root, "final");
-        let parent = *target()?.parent_id();
-        let request = Binding {
-            parent: &parent,
-            ..fixture_binding(&Manifest::parse(&canonical, None).unwrap())
-        };
-        let start = |nonce, manifest_id| {
-            let mut frame = Vec::new();
-            let attempt = Attempt {
-                job: request.job,
-                nonce,
-            };
-            confirmation::write_start(&mut frame, attempt, 1, manifest_id).unwrap();
-            frame
-        };
-        let pull = Binding {
-            direction: Direction::Pull,
-            ..request
-        };
-        let current = start(91, request.manifest_id);
-        let push = ReceiveControl {
-            start: 1,
-            completion: 2,
-        };
-        let mut input = current.as_slice();
+    fn push_that_cannot_fit_is_refused_before_staging() -> io::Result<()> {
+        use crate::agent::{AuthenticatedPush, PushError};
+        use crate::layout::{CHUNK_SIZE, MAX_SIZE};
+        use crate::manifest::{encode, wire};
+
+        // A tmpfs cannot hold the largest file, whatever the size of the disk.
+        let path = format!("/dev/shm/lucifer-push-full-{}", std::process::id());
+        let local = LocalDir(path.into());
+        fs::DirBuilder::new().mode(0o700).create(&local.0)?;
+        let root = File::open(&local.0)?;
+        let chunks = vec![[7; 32]; (MAX_SIZE / u64::from(CHUNK_SIZE)) as usize];
+        let canonical = encode(Layout::new(MAX_SIZE).unwrap(), &[7; 32], &chunks).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let attempt = Attempt { job: 7, nonce: 91 };
+        let mut input = source_frame(attempt);
+        wire::write(&mut input, attempt, 2, &manifest)?;
         let mut output = Vec::new();
-        let result = receive_new_over_stdio(
-            target()?,
-            Binding {
-                final_name: "other",
-                ..request
-            },
-            &canonical,
-            91,
-            push,
-            &mut input,
+        let result = AuthenticatedPush {
+            initiator: PRINCIPALS.initiator,
+            agent: PRINCIPALS.agent,
+            expected: None,
+        }
+        .receive_over_stdio(
+            RootedDestination::open(&root, "final")?,
+            attempt,
+            &mut input.as_slice(),
             &mut output,
         );
         assert!(
-            matches!(result, Err(ReceiveNewError::Start(e)) if e.kind() == io::ErrorKind::InvalidInput)
+            matches!(&result, Err(PushError::Refused(e)) if e.kind() == io::ErrorKind::StorageFull),
+            "{result:?}"
         );
-        assert_eq!(input, current);
-        assert!(output.is_empty() && fs::read_dir(&dir)?.next().is_none());
-        for (case, request, control, input) in [
-            ("missing", request, push, Vec::new()),
-            ("stale", request, push, start(90, request.manifest_id)),
-            ("other manifest", request, push, start(91, [0; 32])),
-            (
-                "other number",
-                request,
-                ReceiveControl {
-                    start: 3,
-                    completion: 2,
-                },
-                current.clone(),
-            ),
-            (
-                "reused number",
-                request,
-                ReceiveControl {
-                    start: 1,
-                    completion: 1,
-                },
-                current.clone(),
-            ),
-            ("pull", pull, push, current),
+        let mut full = Vec::new();
+        confirmation::write_refusal(
+            &mut full,
+            attempt,
+            2,
+            manifest.id(),
+            io::ErrorKind::StorageFull,
+        )?;
+        assert!(!full.is_empty() && output.ends_with(&full));
+        for entry in fs::read_dir(&local.0)? {
+            assert_eq!(entry?.file_name(), ".lucifer");
+        }
+        for entry in fs::read_dir(local.0.join(".lucifer"))? {
+            let name = entry?.file_name().into_string().unwrap();
+            assert!(name.starts_with("lock-"), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receive_push_requires_current_permission_before_staging() -> io::Result<()> {
+        use crate::agent::{AuthenticatedPush, PushError};
+        use crate::manifest::wire;
+
+        let local = LocalDir::create("push-start")?;
+        let root = File::open(&local.0)?;
+        let canonical = plan(&mut io::empty(), Layout::new(0).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let id = manifest.id();
+        let attempt = Attempt { job: 7, nonce: 91 };
+        let stale = Attempt {
+            nonce: 90,
+            ..attempt
+        };
+        for (case, start) in [
+            ("missing", None),
+            ("stale", Some((stale, 3, id))),
+            ("other manifest", Some((attempt, 3, [0; 32]))),
+            ("other number", Some((attempt, 2, id))),
         ] {
+            let mut input = source_frame(attempt);
+            wire::write(&mut input, attempt, 2, &manifest)?;
+            if let Some((attempt, number, id)) = start {
+                confirmation::write_start(&mut input, attempt, number, id)?;
+            }
             let mut output = Vec::new();
-            let result = receive_new_over_stdio(
-                target()?,
-                request,
-                &canonical,
-                91,
-                control,
+            let result = AuthenticatedPush {
+                initiator: PRINCIPALS.initiator,
+                agent: PRINCIPALS.agent,
+                expected: None,
+            }
+            .receive_over_stdio(
+                RootedDestination::open(&root, "final")?,
+                attempt,
                 &mut input.as_slice(),
                 &mut output,
             );
-            let empty = fs::read_dir(&dir)?.next().is_none();
-            assert!(empty && output.is_empty(), "{case}: {result:?}");
-            assert!(matches!(result, Err(ReceiveNewError::Start(_))), "{case}");
+            assert!(
+                matches!(result, Err(PushError::Start(_))),
+                "{case}: {result:?}"
+            );
+            let mut held = Vec::new();
+            confirmation::write_held(&mut held, attempt, 2, id)?;
+            assert!(output.ends_with(&held), "{case}");
+            let mut names = vec![];
+            for directory in [local.0.clone(), local.0.join(".lucifer")] {
+                for entry in fs::read_dir(directory)? {
+                    names.push(entry?.file_name().into_string().unwrap());
+                }
+            }
+            names.sort();
+            assert_eq!(names.len(), 2, "{case}: {names:?}");
+            assert_eq!(names[0], ".lucifer");
+            assert!(names[1].starts_with("lock-"), "{case}: {names:?}");
         }
-        fs::remove_dir_all(dir)
+        Ok(())
     }
 }

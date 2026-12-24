@@ -472,6 +472,7 @@ fn copy_retry_reuses_only_the_job_id_without_opening_the_source() {
 #[test]
 fn interrupted_push_requires_a_query_before_another_start() {
     use lucifer_xfer::{
+        initiator::PushError,
         manifest::{Manifest, wire},
         recovery::checkpoint::confirmation,
         sender::linux::rooted::RootedSource,
@@ -518,7 +519,9 @@ fn interrupted_push_requires_a_query_before_another_start() {
             &mut std::io::empty(),
             &mut output,
         );
-        assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(
+            matches!(&result, Err(PushError::Preparation(e)) if e.kind() == ErrorKind::InvalidInput)
+        );
         assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         drop(result);
         assert!(output.is_empty());
@@ -528,13 +531,16 @@ fn interrupted_push_requires_a_query_before_another_start() {
         let mut sent = Vec::new();
         let result =
             push().send_over_stdio(open().unwrap(), attempt, source(), &mut input, &mut sent);
-        assert!(matches!(&result, Err(e) if e.kind() == expected));
+        assert!(matches!(
+            &result,
+            Err(PushError::Preparation(e)) if e.is_exchange() && e.kind() == expected
+        ));
         assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         drop(result);
         assert!(open().unwrap().plan().unwrap().is_none());
         sent
     };
-    let hello = b"\0\0\0\x06XFER\x01\x05";
+    let hello = b"\0\0\0\x06XFER\x02\x05";
     assert_eq!(exchange(b"", ErrorKind::UnexpectedEof), hello);
     assert_eq!(
         exchange(b"\0\0\0\x06XFER\x01\x03", ErrorKind::Unsupported),
@@ -560,6 +566,47 @@ fn interrupted_push_requires_a_query_before_another_start() {
     assert_eq!(&binding_frame[4..44], identity);
     assert_eq!(&binding_frame[44..48], b"SRCE");
 
+    // The answer to manifest 2 decides whether this job may start.
+    let frame = |number: u64, tag: &[u8; 4], value: &[u8]| {
+        let mut frame = (40 + 4 + value.len() as u32).to_be_bytes().to_vec();
+        frame.extend(&identity[..32]);
+        frame.extend(number.to_be_bytes());
+        frame.extend(tag);
+        frame.extend(value);
+        frame
+    };
+    reply.extend(frame(1, b"PRNT", &[7; 16]));
+    let offered = exchange(&reply, ErrorKind::UnexpectedEof);
+    let mut offer = offered.strip_prefix(sent.as_slice()).unwrap();
+    assert_eq!(
+        wire::read(&mut offer, attempt, 2, None).unwrap(),
+        file.canonical()
+    );
+    assert!(offer.is_empty());
+    let answer = |tag, id: &[u8]| [&reply[..], &frame(2, tag, id)].concat();
+    for (tag, id) in [(b"HELD", &[0; 32]), (b"STAG", &binding.manifest_id)] {
+        assert_eq!(exchange(&answer(tag, id), ErrorKind::InvalidData), offered);
+    }
+    for (tag, expected) in [
+        (b"TAKN", ErrorKind::AlreadyExists),
+        (b"FULL", ErrorKind::StorageFull),
+    ] {
+        let replies = answer(tag, &binding.manifest_id);
+        let mut sent = Vec::new();
+        let result = push().send_over_stdio(
+            open().unwrap(),
+            attempt,
+            source(),
+            &mut replies.as_slice(),
+            &mut sent,
+        );
+        assert!(matches!(&result, Err(PushError::Refused(e)) if e.kind() == expected));
+        assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        drop(result);
+        assert!(open().unwrap().plan().unwrap().is_none());
+        assert_eq!(sent, offered);
+    }
+
     let pull = lucifer_xfer::recovery::reconcile::Binding {
         direction: lucifer_xfer::recovery::reconcile::Direction::Pull,
         ..binding
@@ -571,7 +618,9 @@ fn interrupted_push_requires_a_query_before_another_start() {
         &mut std::io::empty(),
         &mut output,
     );
-    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(
+        matches!(result, Err(PushError::Preparation(e)) if e.kind() == ErrorKind::InvalidInput)
+    );
     assert!(output.is_empty());
 
     drop(
@@ -582,8 +631,10 @@ fn interrupted_push_requires_a_query_before_another_start() {
     );
     let planned = open().unwrap();
     let attempt = planned.new_attempt().unwrap();
+    let mut held = frame(2, b"HELD", &binding.manifest_id);
+    held[20..36].copy_from_slice(&attempt.nonce.to_be_bytes());
     let outcome = planned
-        .push_over_stdio(&binding, attempt, file, &mut std::io::empty(), &mut output)
+        .push_over_stdio(&binding, attempt, file, &mut held.as_slice(), &mut output)
         .unwrap();
     assert!(outcome.transfer.is_err());
     assert!(outcome.pending.has_started());
@@ -604,7 +655,9 @@ fn interrupted_push_requires_a_query_before_another_start() {
     let next = retry.new_attempt().unwrap();
     output.clear();
     let result = push().send_over_stdio(retry, next, source(), &mut std::io::empty(), &mut output);
-    assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+    assert!(
+        matches!(&result, Err(PushError::Preparation(e)) if e.kind() == ErrorKind::AlreadyExists)
+    );
     assert!(matches!(open(), Err(e) if e.kind() == ErrorKind::WouldBlock));
     drop(result);
     assert!(output.is_empty());
@@ -832,10 +885,11 @@ fn started_cli_request_cannot_report_unpublished() {
             .unwrap()
             .job()
     };
-    let run = |args: [&str; 3], expected: &str| {
+    let run_against = |old: &str, args: [&str; 3], code: i32, expected: &str| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
             .args(args)
             .env("HOME", &home)
+            .env("OLD_AGENT", old)
             .env(
                 "PATH",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
@@ -843,13 +897,14 @@ fn started_cli_request_cannot_report_unpublished() {
             .env("XFER", env!("CARGO_BIN_EXE_xfer"))
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(output.status.code(), Some(code));
         assert!(output.stdout.is_empty());
         assert_eq!(
             output.stderr,
             format!("xfer: unknown: {expected}\n").as_bytes()
         );
     };
+    let run = |args, expected: &str| run_against("0", args, 4, expected);
     start(Direction::Pull, "result", "capture", "source");
     run(
         ["pull", "capture:source", "result"],
@@ -915,9 +970,14 @@ fn started_cli_request_cannot_report_unpublished() {
     fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
     let hello = home.join("hello");
     let configured = ["push", "source", "configured:result"];
+    let greeted = || {
+        assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x02\x15");
+        fs::remove_file(&hello).unwrap();
+    };
     run(configured, "push completion unconfirmed");
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x15");
-    fs::remove_file(&hello).unwrap();
+    greeted();
+    run_against("1", configured, 8, "unsupported SSH agent protocol");
+    greeted();
     fs::write(&pair, [[1; 16], [3; 16]].concat()).unwrap();
     run(configured, "push result query failed");
     assert!(!hello.exists());

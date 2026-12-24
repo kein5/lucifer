@@ -109,7 +109,7 @@ mod native {
             reconcile::{Action, Binding, Direction, Record, reconcile},
         },
         sender::{
-            SourceError,
+            OfferError, SourceError,
             windows::{RootedSource, StdioError},
         },
         windows_account::{Account, generate_push_principals, random_bytes},
@@ -1094,9 +1094,13 @@ mod native {
     /// Either error releases the lock. Reopen the job before retrying.
     #[derive(Debug)]
     pub enum TransferPushError {
-        /// SSH setup, request 1, SRCE or PRNT failed. Nothing was saved or started.
+        /// SSH setup, request 1, SRCE, PRNT or the answer to manifest 2 failed.
+        /// Nothing was saved or started.
         Handshake(io::Error),
-        /// The plan or the locked job failed before manifest 2.
+        /// The receiver answered that its destination conflicts or lacks space.
+        /// Nothing was saved or started.
+        Refused(io::Error),
+        /// The plan or the locked job failed before start 3 was sent.
         Index(io::Error),
     }
 
@@ -1137,9 +1141,9 @@ mod native {
         }
 
         /// Supply fresh SSH streams. Request 1 negotiates push before SRCE and
-        /// PRNT, then the binding and start record are saved before manifest 2
-        /// and start 3. The returned job holds the lock even if the transfer
-        /// fails. Query it before retrying.
+        /// PRNT. The receiver answers manifest 2, then the binding and start
+        /// record are saved before start 3. The returned job holds the lock
+        /// even if the transfer fails. Query it before retrying.
         pub fn transfer_over_stdio(
             self,
             input: &mut impl io::Read,
@@ -1168,7 +1172,6 @@ mod native {
             );
             self.job
                 .push_over_stdio(&binding, self.attempt, self.file, input, output)
-                .map_err(TransferPushError::Index)
         }
     }
 
@@ -1582,6 +1585,8 @@ mod native {
         }
 
         /// Supply the authenticated binding and attempt from request 1.
+        /// The receiver keeps its destination locked from its answer to
+        /// manifest 2 while the start record is synced.
         /// The returned job holds the lock even if the transfer fails.
         pub fn push_over_stdio(
             self,
@@ -1590,17 +1595,32 @@ mod native {
             source: RootedSource<'_>,
             input: &mut impl io::Read,
             output: &mut impl Write,
-        ) -> io::Result<(Self, Result<(), StdioError>)> {
+        ) -> Result<(Self, Result<(), StdioError>), TransferPushError> {
+            use TransferPushError::{Handshake, Index, Refused};
+
             if binding.direction != Direction::Push || attempt.job != self.id {
-                return Err(io::ErrorKind::InvalidInput.into());
+                return Err(Index(io::ErrorKind::InvalidInput.into()));
             }
             if matches!(self.state, JobState::Started(_)) {
-                return Err(io::ErrorKind::AlreadyExists.into());
+                return Err(Index(io::ErrorKind::AlreadyExists.into()));
             }
+            // Report a changed source even if the receiver would refuse the file too.
+            self.state
+                .check_plan(self.id, binding, source.canonical())
+                .map_err(Index)?;
+            // A refusal after the start record would leave no journal to resolve
+            // the job with, so save nothing before the receiver holds the file.
+            let held = source
+                .offer_push(attempt, input, output)
+                .map_err(|error| match error {
+                    OfferError::Exchange(error) => Handshake(error),
+                    OfferError::Refused(error) => Refused(error),
+                })?;
             let pending = self
-                .save_plan(binding, source.canonical())?
-                .record_start()?;
-            let transfer = source.serve_push_over_stdio(attempt, 2, 3, 4, input, output);
+                .save_plan(binding, held.canonical())
+                .and_then(Self::record_start)
+                .map_err(Index)?;
+            let transfer = held.serve_over_stdio(input, output);
             Ok((pending, transfer))
         }
     }

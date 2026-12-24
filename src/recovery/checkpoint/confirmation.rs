@@ -2,8 +2,9 @@
 //! A big-endian u32 body length precedes the job, nonce, control request number
 //! (all big-endian), then `STRT` or `CONF` and the manifest ID, or `DONE` and the file digest.
 //! A result query reads `DONE` and the file digest for a receipt, or `STAG` and the
-//! manifest ID for a job that only staged. Abort the attempt on error. Without a valid
-//! completion, the sender must query the receiver.
+//! manifest ID for a job that only staged. The receiver of a new push answers its
+//! manifest with `HELD`, `TAKN` or `FULL` and the manifest ID before the job may start.
+//! Abort the attempt on error. Without a valid completion, the sender must query the receiver.
 
 use super::{Digest, SourceConfirmation, batch::Attempt};
 #[cfg(any(target_os = "linux", windows, test))]
@@ -122,6 +123,67 @@ pub(crate) fn read_start_or_eof(
         manifest_id,
     )?;
     Ok(true)
+}
+
+/// How the receiver of a new push answered its manifest.
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// The receiver keeps the destination locked and waits for start permission.
+    Held,
+    /// `AlreadyExists` or `StorageFull`. The receiver created no stage or journal.
+    Refused(io::ErrorKind),
+}
+
+/// Answer the manifest of a new push after every check that can refuse it.
+/// Hold the destination lock from those checks until the attempt ends.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn write_held(
+    output: &mut impl Write,
+    attempt: Attempt,
+    number: u64,
+    manifest_id: Digest,
+) -> io::Result<()> {
+    send(output, attempt, number, b"HELD", manifest_id)
+}
+
+/// Answer the manifest of a new push that the destination refused. Only a
+/// conflict and missing space have an answer. For any other kind send nothing,
+/// so that the closed stream ends the attempt.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn write_refusal(
+    output: &mut impl Write,
+    attempt: Attempt,
+    number: u64,
+    manifest_id: Digest,
+    kind: io::ErrorKind,
+) -> io::Result<()> {
+    let tag = match kind {
+        io::ErrorKind::AlreadyExists | io::ErrorKind::WouldBlock => b"TAKN",
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => b"FULL",
+        _ => return Ok(()),
+    };
+    send(output, attempt, number, tag, manifest_id)
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn read_answer(
+    input: &mut impl Read,
+    attempt: Attempt,
+    number: u64,
+    manifest_id: Digest,
+) -> io::Result<Answer> {
+    let frame = read_frame(input)?;
+    for (tag, answer) in [
+        (b"HELD", Answer::Held),
+        (b"TAKN", Answer::Refused(io::ErrorKind::AlreadyExists)),
+        (b"FULL", Answer::Refused(io::ErrorKind::StorageFull)),
+    ] {
+        if frame == encode(attempt, number, tag, manifest_id) {
+            return Ok(answer);
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
 }
 
 /// What the receiver proved about a started job, bound to one query attempt.
@@ -268,6 +330,51 @@ mod tests {
         assert_eq!(rejected(&start), (io::ErrorKind::InvalidData, 80));
         let conf = read_start(&mut frame().as_slice(), attempt(), NUMBER, manifest_id());
         assert_eq!(conf.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn answer_accepts_only_a_held_or_refused_manifest_of_this_attempt() {
+        use io::ErrorKind::*;
+
+        let read = |frame: &[u8]| read_answer(&mut &frame[..], attempt(), NUMBER, manifest_id());
+        let mut held = io::BufWriter::new(Vec::new());
+        write_held(&mut held, attempt(), NUMBER, manifest_id()).unwrap();
+        assert!(held.buffer().is_empty());
+        let mut answers = vec![(held.into_inner().unwrap(), b"HELD", Answer::Held)];
+        for (kind, tag, read_as) in [
+            (AlreadyExists, b"TAKN", AlreadyExists),
+            (WouldBlock, b"TAKN", AlreadyExists),
+            (StorageFull, b"FULL", StorageFull),
+            (QuotaExceeded, b"FULL", StorageFull),
+        ] {
+            let mut frame = Vec::new();
+            write_refusal(&mut frame, attempt(), NUMBER, manifest_id(), kind).unwrap();
+            answers.push((frame, tag, Answer::Refused(read_as)));
+        }
+        for (answer, tag, expected) in answers {
+            let mut plain = frame();
+            plain[44..48].copy_from_slice(tag);
+            assert_eq!(answer, plain);
+            assert_eq!(read(&answer).unwrap(), expected);
+            for at in 4..80 {
+                let mut other = answer.clone();
+                other[at] ^= 1;
+                assert_eq!(read(&other).unwrap_err().kind(), InvalidData);
+            }
+            assert_eq!(read(&answer[..79]).unwrap_err().kind(), UnexpectedEof);
+        }
+        assert_eq!(read(&frame()).unwrap_err().kind(), InvalidData);
+
+        let mut none = Vec::new();
+        write_refusal(
+            &mut none,
+            attempt(),
+            NUMBER,
+            manifest_id(),
+            PermissionDenied,
+        )
+        .unwrap();
+        assert!(none.is_empty());
     }
 
     #[test]

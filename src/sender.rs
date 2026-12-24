@@ -5,7 +5,7 @@ mod stdio;
 #[cfg(windows)]
 pub(crate) use stdio::Sent;
 #[cfg(any(target_os = "linux", windows))]
-pub use stdio::{StartedPush, StdioError};
+pub use stdio::{HeldPush, OfferError, StartedPush, StdioError};
 #[cfg(windows)]
 pub mod windows;
 

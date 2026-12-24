@@ -547,7 +547,8 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     let hash = format!("blake3:{}", blake3::hash(b"file"));
     for (flags, greeting) in [
         (&["--dry-run"][..], b"\0\0\0\x06XFER\x01\x41"),
-        (&["--hash", hash.as_str()][..], b"\0\0\0\x06XFER\x01\x35"),
+        (&["--hash", hash.as_str()][..], b"\0\0\0\x06XFER\x02\x35"),
+        (&[][..], b"\0\0\0\x06XFER\x02\x15"),
     ] {
         let failed = xfer()
             .current_dir(&home.0)
@@ -567,7 +568,7 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     assert!(failed.stdout.is_empty());
     assert!(failed.stderr.starts_with(b"xfer: job "));
     assert!(failed.stderr.ends_with(b"xfer: push preparation failed\n"));
-    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x01\x15");
+    assert_eq!(fs::read(&hello).unwrap(), b"\0\0\0\x06XFER\x02\x15");
     fs::remove_file(&hello).unwrap();
     let missing = run(["pull", "configured:file", "missing/destination"]);
     assert_eq!(missing.status.code(), Some(9));

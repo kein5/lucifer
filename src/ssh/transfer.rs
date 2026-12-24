@@ -202,9 +202,9 @@ pub(crate) mod tests {
         time::Duration,
     };
 
-    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x15";
+    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x02\x15";
     const PULL_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x13";
-    const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x35";
+    const HASH_HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x02\x35";
     const ATTEMPT: Attempt = Attempt { job: 1, nonce: 2 };
     pub(crate) const PULL_DATA: &[u8] = b"\0\r\n\x1a\xff";
     const PUSH_SIZE: u64 = 0x01_0203_0405;
@@ -274,9 +274,9 @@ pub(crate) mod tests {
                 "pull-inner-mixed" => (
                     PULL_HELLO,
                     b"\0\0\0\x06XFER\x01\x03",
-                    b"\0\0\0\x06XFER\x01\x05",
+                    b"\0\0\0\x06XFER\x02\x05",
                 ),
-                "push-inner-mixed" => (HELLO, b"\0\0\0\x06XFER\x01\x05", b"\0\0\0\x06XFER\x01\x01"),
+                "push-inner-mixed" => (HELLO, b"\0\0\0\x06XFER\x02\x05", b"\0\0\0\x06XFER\x01\x01"),
                 _ => unreachable!(),
             };
             assert_eq!(&request, outer);
@@ -562,7 +562,7 @@ pub(crate) mod tests {
                     assert_eq!(child.stdout.read(&mut byte, deadline)?, 1);
                     assert_eq!(byte, [expected]);
                 }
-                let prefix = b"\0\0\0\x06XFER\x01";
+                let prefix = b"\0\0\0\x06XFER\x02";
                 assert_eq!(stdin.write(prefix, deadline)?, prefix.len());
                 let timeout = Instant::now() + Duration::from_millis(20);
                 let error = child.stdout.read(&mut byte, timeout).unwrap_err();

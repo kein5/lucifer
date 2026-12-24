@@ -477,7 +477,7 @@ fn agent_push_diagnostic(
     match error {
         Binding(_) | Start(_) | Manifest(ReadError::Io(_)) => (4, PUSH.exchange),
         Manifest(_) => (5, "invalid push manifest"),
-        Create(e) => local_diagnostic(&PUSH, e.kind(), PUSH.store),
+        Refused(e) | Create(e) => local_diagnostic(&PUSH, e.kind(), PUSH.store),
         Receive(e) => receive_diagnostic(&PUSH, e),
         Commit(e) => commit_diagnostic(&PUSH, e),
     }
@@ -569,10 +569,11 @@ fn recovery_capacity_error(error: &FinishError) -> bool {
 fn push_failure(error: lucifer_xfer::agent::PushError) -> ExitCode {
     use lucifer_xfer::{agent::PushError, manifest::wire::ReadError};
     match error {
-        PushError::Binding(_) | PushError::Manifest(ReadError::Io(_)) => {
+        PushError::Binding(_) | PushError::Manifest(ReadError::Io(_)) | PushError::Start(_) => {
             diagnostic(4, "push exchange failed")
         }
         PushError::Manifest(_) => diagnostic(5, "invalid push manifest"),
+        PushError::Refused(error) => store_failure(error.kind(), "push"),
         PushError::Receive(error) => receive_failure(error, "push"),
         PushError::Query(error) if recovery_capacity_error(&error) => {
             unknown(7, "insufficient space for push recovery")
@@ -594,7 +595,7 @@ fn receive_failure(
         readback,
     };
     let io = match error {
-        Start(_) | Receive(ReceiveError::Transport(_)) | Commit(StdioError::Confirmation(_)) => {
+        Receive(ReceiveError::Transport(_)) | Commit(StdioError::Confirmation(_)) => {
             return diagnostic(4, &format!("{operation} exchange failed"));
         }
         Commit(
@@ -611,8 +612,7 @@ fn receive_failure(
         | Commit(StdioError::Publication(
             Error::Unpublished(e) | Error::Verification(readback::Error::Io(e)),
         )) => e,
-        Manifest(_)
-        | Receive(ReceiveError::Batch(_))
+        Receive(ReceiveError::Batch(_))
         | Commit(StdioError::Publication(Error::Verification(_))) => {
             return diagnostic(5, &format!("{operation} verification failed"));
         }
@@ -853,6 +853,15 @@ fn agent_exits_with_the_codes_a_push_sender_reads() {
     let full = || std::io::Error::from(ErrorKind::StorageFull);
     let taken = || std::io::Error::from(ErrorKind::AlreadyExists);
     for (error, expected) in [
+        (
+            ReceivePushError::Refused(taken()),
+            (6, "push destination conflict"),
+        ),
+        (
+            ReceivePushError::Refused(ErrorKind::WouldBlock.into()),
+            (6, "push destination conflict"),
+        ),
+        (ReceivePushError::Refused(full()), (7, "insufficient space")),
         (
             ReceivePushError::Create(taken()),
             (6, "push destination conflict"),
@@ -1352,7 +1361,10 @@ fn push(
     pair: lucifer_xfer::agent::PushPrincipals,
     expected: Option<Digest>,
 ) -> ExitCode {
-    use lucifer_xfer::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
+    use lucifer_xfer::{
+        initiator::{AuthenticatedPush, PushError},
+        sender::linux::rooted::RootedSource,
+    };
 
     let Ok(absolute) = std::path::absolute(path) else {
         return diagnostic(9, "cannot resolve push source");
@@ -1381,6 +1393,10 @@ fn push(
         Ok(outcome) => push_result(&outcome.pending, outcome.transfer, child, input),
         Err(error) => {
             let _ = finish(child, input, false);
+            let error = match error {
+                PushError::Refused(error) => return store_failure(error.kind(), "push"),
+                PushError::Preparation(error) => error,
+            };
             if let Some(reason) = error.refusal() {
                 return diagnostic(4, reason);
             }
@@ -1483,7 +1499,7 @@ fn recover_push(
     let (mut child, mut input, mut output) =
         match session::open(alias, Some((Transfer::push(expected), query.attempt()))) {
             Ok(streams) => streams,
-            Err(error) if expected.is_some() && error.kind() == std::io::ErrorKind::Unsupported => {
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
                 return unknown(8, "unsupported SSH agent protocol");
             }
             Err(_) => return unknown(4, "push completion unconfirmed"),
@@ -1993,6 +2009,7 @@ fn write_new_push_outcome(
         Err(TransferPushError::Handshake(error)) => {
             handshake_diagnostic(&error, "push preparation failed")
         }
+        Err(TransferPushError::Refused(error)) => local_diagnostic(&PUSH, error.kind(), PUSH.store),
         Err(TransferPushError::Index(error)) => push_index_diagnostic(error.kind()),
     };
     let _ = writeln!(output, "xfer: {message}");
@@ -2904,7 +2921,7 @@ fn push_retry_reports_the_published_job() -> std::io::Result<()> {
     ] {
         output.clear();
         let returned = write_recovered_push(&mut output, query()?, |push, staged| {
-            let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+            let mut replies = b"\0\0\0\x06XFER\x02\x05".to_vec();
             let mut frame = |number: u64, payload: &[u8]| {
                 replies.extend((40 + payload.len() as u32).to_be_bytes());
                 replies.extend(id.to_be_bytes());
@@ -2994,6 +3011,16 @@ fn new_push_reports_failures_without_claiming_completion() {
             Err(TransferPushError::Handshake(ErrorKind::BrokenPipe.into())),
             "xfer: push preparation failed\n",
             4,
+        ),
+        (
+            Err(TransferPushError::Refused(ErrorKind::AlreadyExists.into())),
+            "xfer: push destination conflict\n",
+            6,
+        ),
+        (
+            Err(TransferPushError::Refused(ErrorKind::StorageFull.into())),
+            "xfer: insufficient space\n",
+            7,
         ),
         (
             Err(TransferPushError::Index(ErrorKind::AlreadyExists.into())),
@@ -3108,6 +3135,20 @@ mod push_peer {
         replies
     }
 
+    /// Answer manifest 2 for a one-chunk source with these bytes.
+    pub fn answer(replies: &mut Vec<u8>, attempt: Attempt, tag: &[u8; 4], data: &[u8]) {
+        use lucifer_xfer::{
+            layout::Layout,
+            manifest::{self, Manifest},
+        };
+
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let digest = *blake3::hash(data).as_bytes();
+        let encoded = manifest::encode(layout, &digest, &[digest]).unwrap();
+        let id = Manifest::parse(&encoded, None).unwrap().id();
+        frame(replies, attempt, 2, &[tag.as_slice(), &id].concat());
+    }
+
     pub fn run_push(
         args: &[&str],
         output: &mut Vec<u8>,
@@ -3150,9 +3191,9 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
         windows_account::Account,
         windows_volume::IndexChain,
     };
-    use push_peer::{accepted, frame, refuse, run_push};
+    use push_peer::{accepted, answer, frame, refuse, run_push};
 
-    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x05";
+    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x02\x05";
 
     assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
     let account = Account::current()?;
@@ -3190,7 +3231,8 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
 
     let args = ["push", local, "lab:pushed"];
     assert!(!job_exists("lab")?);
-    let start = |old_peer: bool| {
+    // Without a tag the peer offers only the base greeting.
+    let start = |tag: Option<&[u8; 4]>| {
         let mut output = Vec::new();
         let mut started = None;
         let mut sent = Vec::new();
@@ -3200,10 +3242,9 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
             |prepared| {
                 let attempt = prepared.attempt();
                 started = Some(attempt.job);
-                let replies = if old_peer {
-                    b"\0\0\0\x06XFER\x01\x01".to_vec()
-                } else {
+                let replies = if let Some(tag) = tag {
                     let mut replies = accepted(HELLO, attempt);
+                    answer(&mut replies, attempt, tag, &data);
                     let request = Request {
                         attempt,
                         number: 1,
@@ -3218,6 +3259,8 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
                         &[b"DONE".as_slice(), digest.as_bytes()].concat(),
                     );
                     replies
+                } else {
+                    b"\0\0\0\x06XFER\x01\x01".to_vec()
                 };
                 let (pending, transfer) =
                     prepared.transfer_over_stdio(&mut replies.as_slice(), &mut sent)?;
@@ -3230,14 +3273,23 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
         (code, String::from_utf8(output).unwrap(), job, sent)
     };
 
-    let (code, output, job, _) = start(true);
+    let (code, output, job, _) = start(None);
     assert_eq!(code, ExitCode::from(8));
     assert_eq!(
         output,
         format!("xfer: job {job:032x}\nxfer: unsupported SSH agent protocol\n")
     );
+    for (tag, status, message) in [
+        (b"TAKN", 6, "push destination conflict"),
+        (b"FULL", 7, "insufficient space"),
+    ] {
+        let (code, output, refused, _) = start(Some(tag));
+        assert_eq!(refused, job, "a refused push must stay unstarted");
+        assert_eq!(code, ExitCode::from(status));
+        assert_eq!(output, format!("xfer: job {job:032x}\nxfer: {message}\n"));
+    }
 
-    let (code, output, retried, sent) = start(false);
+    let (code, output, retried, sent) = start(Some(b"HELD"));
     assert_eq!(retried, job);
     assert_eq!(code, ExitCode::SUCCESS);
     let completed = format!("xfer: completed: job {job:032x} blake3:{digest}\n");
@@ -3359,13 +3411,14 @@ fn push_retry_queries_the_job_it_started() -> std::io::Result<()> {
 #[ignore = "uses the disposable Windows runner profile configured by windows_dry_run"]
 fn push_with_hash_sends_the_hash_and_requires_it_on_retry() -> std::io::Result<()> {
     use lucifer_xfer::{chunk, recovery::checkpoint::batch::Request, windows_account::Account};
-    use push_peer::{accepted, frame, refuse, run_push};
+    use push_peer::{accepted, answer, frame, refuse, run_push};
 
-    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x01\x25";
+    const HELLO: &[u8; 10] = b"\0\0\0\x06XFER\x02\x25";
 
     assert_eq!(env::var("XFER_TEST_RUNNER").as_deref(), Ok("github-hosted"));
     let local = Account::current()?.profile().join(".xfer").join("local");
-    let digest = blake3::hash(&std::fs::read(&local)?);
+    let data = std::fs::read(&local)?;
+    let digest = blake3::hash(&data);
     let local = local.to_str().unwrap();
     let hash = format!("blake3:{digest}");
     let other = format!("blake3:{}", blake3::hash(b"other"));
@@ -3393,6 +3446,7 @@ fn push_with_hash_sends_the_hash_and_requires_it_on_retry() -> std::io::Result<(
             let attempt = prepared.attempt();
             started = Some(attempt.job);
             let mut replies = accepted(HELLO, attempt);
+            answer(&mut replies, attempt, b"HELD", &data);
             let request = Request {
                 attempt,
                 number: 1,

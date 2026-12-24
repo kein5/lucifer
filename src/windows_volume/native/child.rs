@@ -3123,7 +3123,7 @@ pub(super) mod tests {
                 .unwrap();
             let attempt = query.attempt();
             assert_eq!(attempt.job, id);
-            let mut replies = b"\0\0\0\x06XFER\x01\x05".to_vec();
+            let mut replies = b"\0\0\0\x06XFER\x02\x05".to_vec();
             let frame = |replies: &mut Vec<u8>, number: u64, payload: Vec<u8>| {
                 replies.extend((40 + payload.len() as u32).to_be_bytes());
                 replies.extend(id.to_be_bytes());
@@ -3684,7 +3684,7 @@ pub(super) mod tests {
             manifest::{Manifest, wire},
             push_binding::Principals,
             recovery::{
-                checkpoint::confirmation,
+                checkpoint::{batch::Attempt, confirmation},
                 reconcile::{Binding, Direction},
             },
         };
@@ -3735,7 +3735,9 @@ pub(super) mod tests {
         let mut wrong = attempt;
         wrong.job ^= 1;
         let rejected = job.push_over_stdio(&binding, wrong, file, &mut io::empty(), &mut output);
-        assert!(matches!(rejected, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert!(
+            matches!(rejected, Err(TransferPushError::Index(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
         assert!(output.is_empty());
 
         let prepared = open()
@@ -3749,6 +3751,44 @@ pub(super) mod tests {
         ));
         output.clear();
 
+        let hello = b"\0\0\0\x06XFER\x02\x05";
+        let identity = |attempt: Attempt, number: u64| {
+            let mut identity = attempt.job.to_be_bytes().to_vec();
+            identity.extend(attempt.nonce.to_be_bytes());
+            identity.extend(number.to_be_bytes());
+            identity
+        };
+        let answered = |attempt, tag: &[u8; 4]| {
+            let mut replies = hello.to_vec();
+            replies.extend(41u32.to_be_bytes());
+            replies.extend(identity(attempt, 1));
+            replies.push(0);
+            replies.extend(60u32.to_be_bytes());
+            replies.extend(identity(attempt, 1));
+            replies.extend(b"PRNT");
+            replies.extend([7; 16]);
+            replies.extend(76u32.to_be_bytes());
+            replies.extend(identity(attempt, 2));
+            replies.extend(tag);
+            replies.extend(binding.manifest_id);
+            replies
+        };
+        for (tag, kind) in [
+            (b"TAKN", io::ErrorKind::AlreadyExists),
+            (b"FULL", io::ErrorKind::StorageFull),
+        ] {
+            let prepared = open()
+                .unwrap()
+                .0
+                .prepare_push(&source, "host", principals, "in/file", None)
+                .unwrap();
+            let replies = answered(prepared.attempt(), tag);
+            assert!(matches!(
+                prepared.transfer_over_stdio(&mut replies.as_slice(), &mut io::sink()),
+                Err(TransferPushError::Refused(e)) if e.kind() == kind
+            ));
+        }
+
         let (job, _) = open().unwrap();
         assert!(matches!(job.state(), JobState::Requested));
         let prepared = job
@@ -3756,18 +3796,8 @@ pub(super) mod tests {
             .unwrap();
         let attempt = prepared.attempt();
         assert_eq!(attempt.job, binding.job);
-        let hello = b"\0\0\0\x06XFER\x01\x05";
-        let mut identity = attempt.job.to_be_bytes().to_vec();
-        identity.extend(attempt.nonce.to_be_bytes());
-        identity.extend(1u64.to_be_bytes());
-        let mut replies = hello.to_vec();
-        replies.extend(41u32.to_be_bytes());
-        replies.extend(&identity);
-        replies.push(0);
-        replies.extend(60u32.to_be_bytes());
-        replies.extend(&identity);
-        replies.extend(b"PRNT");
-        replies.extend([7; 16]);
+        let replies = answered(attempt, b"HELD");
+        let identity = identity(attempt, 1);
         let (locked, transfer) = prepared
             .transfer_over_stdio(&mut replies.as_slice(), &mut output)
             .unwrap();
@@ -5319,7 +5349,7 @@ pub(super) mod tests {
 
     type Pushed = (
         crate::push_binding::PushBinding,
-        Result<(), crate::sender::windows::StdioError>,
+        Result<Result<(), crate::sender::windows::StdioError>, crate::sender::OfferError>,
     );
 
     fn push_to_agent(
@@ -5343,14 +5373,9 @@ pub(super) mod tests {
                     &mut sender_input,
                     &mut sender_output,
                 )?;
-                let sent = source.serve_push_over_stdio(
-                    attempt,
-                    2,
-                    3,
-                    4,
-                    &mut sender_input,
-                    &mut sender_output,
-                );
+                let sent = source
+                    .offer_push(attempt, &mut sender_input, &mut sender_output)
+                    .map(|held| held.serve_over_stdio(&mut sender_input, &mut sender_output));
                 Ok((push, sent))
             });
             let received = destination.receive_over_stdio(
@@ -5420,7 +5445,7 @@ pub(super) mod tests {
                 push_to_agent(destination, source, principals, expected, attempt)?;
             received.unwrap();
             let (push, sent) = sent?;
-            sent.unwrap();
+            sent.unwrap().unwrap();
             assert_eq!(push.parent, named, "{name}");
             assert_eq!(fs::read(root.join(name))?, b"contents", "{name}");
 
@@ -5445,15 +5470,24 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn agent_refuses_a_push_before_creating_anything() -> io::Result<()> {
+    fn agent_refuses_a_push_before_it_may_start() -> io::Result<()> {
         use super::super::{ProfilePath, ReceivePushError};
         use crate::{
             account_format::Access,
-            manifest::{Manifest, wire},
+            layout::{Layout, MAX_SIZE},
+            manifest::{self, Manifest, wire},
             push_binding::{self, Principals},
             recovery::checkpoint::{batch::Attempt, confirmation},
-            sender::windows::{RootedSource, StdioError},
+            sender::{OfferError, windows::RootedSource},
         };
+
+        /// Run the check once the agent waits for STRT 3, then end the input.
+        struct AtStart<F>(Option<F>);
+        impl<F: FnOnce() -> io::Result<()>> Read for AtStart<F> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.take().map_or(Ok(()), |check| check()).map(|()| 0)
+            }
+        }
 
         let scratch = Scratch::new("agent-push-refusal");
         let canonical = scratch.0.canonicalize()?;
@@ -5525,13 +5559,11 @@ pub(super) mod tests {
         assert!(output.is_empty());
 
         let local = scratch.open();
-        let source = RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
-        let planned = source.canonical().to_vec();
+        let plan_source = || RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
+        let planned = plan_source().canonical().to_vec();
         let manifest = Manifest::parse(&planned, None).unwrap();
         let mut input = srce(own);
         wire::write(&mut input, attempt, 2, &manifest)?;
-        let before_start = input.len();
-        confirmation::write_start(&mut input, attempt, 3, manifest.id())?;
         let refused = open("new")?.receive_over_stdio(
             Some([9; 32]),
             attempt,
@@ -5542,23 +5574,55 @@ pub(super) mod tests {
             refused,
             Err(ReceivePushError::Manifest(wire::ReadError::Manifest(_)))
         ));
-        let refused = open("new")?.receive_over_stdio(
-            None,
-            attempt,
-            &mut &input[..before_start],
-            &mut io::sink(),
-        );
-        assert!(
-            matches!(refused, Err(ReceivePushError::Start(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
-        );
         assert_eq!(names(&root)?, ["shared", "taken"]);
 
-        let (received, sent) = push_to_agent(open("taken")?, source, own, None, attempt)?;
-        assert!(
-            matches!(received, Err(ReceivePushError::Create(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+        let refuse = |name: &'static str, kind| -> io::Result<()> {
+            let rival = Attempt { job: 4, nonce: 7 };
+            let (received, sent) = push_to_agent(open(name)?, plan_source(), own, None, rival)?;
+            assert!(
+                matches!(received, Err(ReceivePushError::Refused(error)) if error.kind() == kind)
+            );
+            assert!(
+                matches!(sent?.1, Err(OfferError::Refused(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+            );
+            Ok(())
+        };
+        // The agent holds the parent lock from its answer until the attempt ends.
+        let mut output = Vec::new();
+        let unstarted = open("new")?.receive_over_stdio(
+            None,
+            attempt,
+            &mut input
+                .as_slice()
+                .chain(AtStart(Some(|| refuse("new", io::ErrorKind::WouldBlock)))),
+            &mut output,
         );
-        assert!(matches!(sent?.1, Err(StdioError::Source(_))));
+        assert!(
+            matches!(unstarted, Err(ReceivePushError::Start(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        let mut held = Vec::new();
+        confirmation::write_held(&mut held, attempt, 2, manifest.id())?;
+        assert!(output.ends_with(&held));
+
+        refuse("taken", io::ErrorKind::AlreadyExists)?;
         assert_eq!(fs::read(&taken)?, b"kept");
+
+        let layout = Layout::new(MAX_SIZE).unwrap();
+        let chunks = vec![[7; 32]; layout.count() as usize];
+        let large = manifest::encode(layout, &[7; 32], &chunks).unwrap();
+        let large = Manifest::parse(&large, None).unwrap();
+        let mut input = srce(own);
+        wire::write(&mut input, attempt, 2, &large)?;
+        let mut output = Vec::new();
+        let refused =
+            open("new")?.receive_over_stdio(None, attempt, &mut input.as_slice(), &mut output);
+        assert!(
+            matches!(refused, Err(ReceivePushError::Refused(error)) if error.kind() == io::ErrorKind::StorageFull)
+        );
+        let mut full = Vec::new();
+        let kind = io::ErrorKind::StorageFull;
+        confirmation::write_refusal(&mut full, attempt, 2, large.id(), kind)?;
+        assert!(!full.is_empty() && output.ends_with(&full));
         assert_eq!(names(&root)?, [".lucifer", "shared", "taken"]);
         assert_eq!(names(&root.join(".lucifer"))?, ["lock"]);
         Ok(())
@@ -5911,8 +5975,8 @@ pub(super) mod tests {
         set_acl(&shared, "(A;;FR;;;BU)");
 
         let attempt = Attempt { job: 1, nonce: 2 };
-        let outer = b"\0\0\0\x06XFER\x01\x15";
-        let inner = b"\0\0\0\x06XFER\x01\x05";
+        let outer = b"\0\0\0\x06XFER\x02\x15";
+        let inner = b"\0\0\0\x06XFER\x02\x05";
         let mut id = attempt.job.to_be_bytes().to_vec();
         id.extend(attempt.nonce.to_be_bytes());
         id.extend(1u64.to_be_bytes());
@@ -6016,7 +6080,7 @@ pub(super) mod tests {
             request.push(operation);
             request.extend(expected);
             request.extend(b"new");
-            let mut input = b"\0\0\0\x06XFER\x01\x35\0\0\0\x06XFER\x01\x25".to_vec();
+            let mut input = b"\0\0\0\x06XFER\x02\x35\0\0\0\x06XFER\x02\x25".to_vec();
             input.extend((request.len() as u32).to_be_bytes());
             input.extend(request);
             let unanswered = push_binding::initiate(
@@ -6059,13 +6123,14 @@ pub(super) mod tests {
             Err(AgentError::Query(QueryPushError::Query(publication::Error::Unknown(e))))
                 if e.kind() == io::ErrorKind::NotFound
         ));
-        assert!(names(&root)?.is_empty());
+        assert_eq!(names(&root)?, [".lucifer"]);
+        assert_eq!(names(&root.join(".lucifer"))?, ["lock"]);
         Ok(())
     }
 
     #[test]
     fn push_and_its_result_query_complete_over_agent_pipes() -> io::Result<()> {
-        use super::super::ProfilePath;
+        use super::super::{ProfilePath, TransferPushError};
         use crate::{
             account_format::Access,
             job_format::{Retry, WindowsPushSource},
@@ -6109,15 +6174,26 @@ pub(super) mod tests {
                     .open_push(&account, &source, "host", remote, expected, principals)
                     .unwrap()
             };
-            let (job, retry) = open();
-            assert_eq!(retry, Retry::Transfer, "{remote}");
-            let prepared = job
-                .prepare_push(&source, "host", principals, remote, expected)
-                .unwrap();
-            let (pending, status) = with_peer(&mode, |child, greeting| {
-                prepared.transfer_over_child(child, greeting)
-            })
-            .unwrap();
+            let start = || {
+                let (job, retry) = open();
+                assert_eq!(retry, Retry::Transfer, "{remote}");
+                let prepared = job
+                    .prepare_push(&source, "host", principals, remote, expected)
+                    .unwrap();
+                with_peer(&mode, |child, greeting| {
+                    prepared.transfer_over_child(child, greeting)
+                })
+            };
+            fs::write(root.join(remote), b"kept")?;
+            for _ in 0..2 {
+                assert!(
+                    matches!(start(), Err(TransferPushError::Refused(e)) if e.kind() == io::ErrorKind::AlreadyExists),
+                    "{remote}"
+                );
+            }
+            assert_eq!(fs::read(root.join(remote))?, b"kept", "{remote}");
+            fs::remove_file(root.join(remote))?;
+            let (pending, status) = start().unwrap();
             assert!(
                 matches!(status, PushStatus::Complete(Ok(()))),
                 "{remote}: {status:?}"
@@ -6180,7 +6256,7 @@ pub(super) mod tests {
             frame.extend(value);
             frame
         };
-        let outer = b"\0\0\0\x06XFER\x01\x15";
+        let outer = b"\0\0\0\x06XFER\x02\x15";
         let wire_file = scratch.0.join("wire");
         let serve = |attempt: Attempt, operation: u8, name: &str, frames: &[&[u8]]| {
             let mut request = attempt.job.to_be_bytes().to_vec();
@@ -6188,7 +6264,7 @@ pub(super) mod tests {
             request.extend(1u64.to_be_bytes());
             request.push(operation);
             request.extend(name.as_bytes());
-            let mut input = [outer.as_slice(), b"\0\0\0\x06XFER\x01\x05"].concat();
+            let mut input = [outer.as_slice(), b"\0\0\0\x06XFER\x02\x05"].concat();
             input.extend((request.len() as u32).to_be_bytes());
             input.extend(request);
             let unanswered = push_binding::initiate(
@@ -6356,7 +6432,7 @@ pub(super) mod tests {
             let new = Attempt { job: 1, nonce: 2 };
             let (received, sent) = push_to_agent(destination, source, principals, None, new)?;
             received.unwrap();
-            sent?.1.unwrap();
+            sent?.1.unwrap().unwrap();
         }
 
         // A result query makes the agent read the published file again. Its
@@ -6367,7 +6443,7 @@ pub(super) mod tests {
         request.extend(1u64.to_be_bytes());
         request.push(3);
         request.extend(b"new");
-        let mut input = b"\0\0\0\x06XFER\x01\x15\0\0\0\x06XFER\x01\x05".to_vec();
+        let mut input = b"\0\0\0\x06XFER\x02\x15\0\0\0\x06XFER\x02\x05".to_vec();
         input.extend((request.len() as u32).to_be_bytes());
         input.extend(request);
         let unanswered = push_binding::initiate(
@@ -6505,7 +6581,7 @@ pub(super) mod tests {
             request.extend(1u64.to_be_bytes());
             request.push(operation);
             request.extend(name.as_bytes());
-            let mut sent = b"\0\0\0\x06XFER\x01\x15\0\0\0\x06XFER\x01\x05".to_vec();
+            let mut sent = b"\0\0\0\x06XFER\x02\x15\0\0\0\x06XFER\x02\x05".to_vec();
             sent.extend((request.len() as u32).to_be_bytes());
             sent.extend(request);
             let source = sent.len();
@@ -6582,7 +6658,8 @@ pub(super) mod tests {
             served.unwrap_err();
             assert_eq!(received, expected, "{frame}");
         }
-        assert!(names(&root)?.is_empty());
+        assert_eq!(names(&root)?, [".lucifer"]);
+        assert_eq!(names(&root.join(".lucifer"))?, ["lock"]);
 
         confirmation::write_start(&mut sent, new, 3, manifest.id())?;
         assert_eq!(stall(&sent)?.0, ("chunk", Deadline::Transfer));
@@ -6686,7 +6763,7 @@ pub(super) mod tests {
         assert_eq!(output, [&import[..], b"\0\0\0\x21\x03", &pair].concat());
 
         for (hello, kind) in [
-            (&b"\0\0\0\x06XFER\x01\x05"[..], io::ErrorKind::Unsupported),
+            (&b"\0\0\0\x06XFER\x02\x05"[..], io::ErrorKind::Unsupported),
             (b"\0\0\0\x07XFER\x01\x41\0", io::ErrorKind::InvalidData),
         ] {
             let (result, output) = serve(hello);

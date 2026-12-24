@@ -15,7 +15,7 @@ use crate::recovery::{
             linux::{
                 FinishError, LinuxStore, RootedDestination,
                 receiver::{
-                    AdmittedPull, DiskJournal, ReceiveNewError, check_publication, confirm_receipt,
+                    AdmittedJob, DiskJournal, ReceiveNewError, check_publication, confirm_receipt,
                     receive_and_commit, recover_staging,
                 },
             },
@@ -24,6 +24,7 @@ use crate::recovery::{
     journal::header,
     reconcile::{Binding, Direction},
 };
+use crate::sender::OfferError;
 pub use crate::sender::StartedPush;
 use crate::sender::linux::rooted::{RootedSource, StdioError};
 use std::{
@@ -248,6 +249,15 @@ impl PendingJob {
         })
     }
 
+    /// Keep the request locked for as long as the caller keeps the error.
+    fn fail(self, exchange: bool, error: io::Error) -> PreparationError {
+        PreparationError {
+            exchange,
+            error,
+            _index: self.index,
+        }
+    }
+
     fn check_new_attempt(self, attempt: Attempt) -> Result<Self, PreparationError> {
         let kind = if attempt.job != self.job {
             io::ErrorKind::InvalidInput
@@ -256,39 +266,50 @@ impl PendingJob {
         } else {
             return Ok(self);
         };
-        Err(PreparationError {
-            exchange: false,
-            error: kind.into(),
-            _index: self.index,
-        })
+        Err(self.fail(false, kind.into()))
     }
 
-    fn prepare_stdio(
-        mut self,
+    /// Refuse what [`Self::record_new_start`] would refuse without touching the
+    /// index, so that a changed source is reported before a refusing destination.
+    fn check_new_plan(
+        self,
         direction: Direction,
         binding: &Binding<'_>,
         attempt: Attempt,
         canonical: &[u8],
     ) -> Result<Self, PreparationError> {
-        let result = if binding.direction != direction || attempt.job != self.job {
-            Err(io::ErrorKind::InvalidInput.into())
+        let pending = self.check_new_attempt(attempt)?;
+        let checked = if binding.direction == direction {
+            pending.state.check_plan(pending.job, binding, canonical)
         } else {
-            self.save_plan_inner(binding, canonical)
-                .and_then(|()| self.record_start_inner())
+            Err(io::ErrorKind::InvalidInput.into())
         };
+        match checked {
+            Ok(()) => Ok(pending),
+            Err(error) => Err(pending.fail(false, error)),
+        }
+    }
+
+    /// Save the plan and sync the start record once the destination accepted the
+    /// file. A refusal after that record would leave no journal to resolve the job with.
+    fn record_new_start(
+        mut self,
+        binding: &Binding<'_>,
+        canonical: &[u8],
+    ) -> Result<Self, PreparationError> {
+        let result = self
+            .save_plan_inner(binding, canonical)
+            .and_then(|()| self.record_start_inner());
         match result {
             Ok(()) => Ok(self),
-            Err(error) => Err(PreparationError {
-                exchange: false,
-                error,
-                _index: self.index,
-            }),
+            Err(error) => Err(self.fail(false, error)),
         }
     }
 
     /// Supply the authenticated binding and attempt from request 1.
-    /// The peer must use manifest 2, start 3 and completion 4.
+    /// The peer must answer manifest 2 and use start 3 and completion 4.
     /// Check [`Self::has_started`] before planning the source. Query a started job first.
+    /// The peer keeps its destination locked while the start record is synced.
     pub fn push_over_stdio(
         self,
         binding: &Binding<'_>,
@@ -296,9 +317,17 @@ impl PendingJob {
         source: RootedSource<'_>,
         input: &mut impl Read,
         output: &mut impl Write,
-    ) -> Result<PushOutcome, PreparationError> {
-        let pending = self.prepare_stdio(Direction::Push, binding, attempt, source.canonical())?;
-        let transfer = source.serve_push_over_stdio(attempt, 2, 3, 4, input, output);
+    ) -> Result<PushOutcome, PushError> {
+        let pending = self.check_new_plan(Direction::Push, binding, attempt, source.canonical())?;
+        let held = match source.offer_push(attempt, input, output) {
+            Ok(held) => held,
+            Err(OfferError::Refused(error)) => {
+                return Err(PushError::Refused(pending.fail(false, error)));
+            }
+            Err(OfferError::Exchange(error)) => return Err(pending.fail(true, error).into()),
+        };
+        let pending = pending.record_new_start(binding, held.canonical())?;
+        let transfer = held.serve_over_stdio(input, output);
         Ok(StdioOutcome { pending, transfer })
     }
 
@@ -306,8 +335,7 @@ impl PendingJob {
     /// with the attempt from request 1. The sender must expect completion 3.
     /// Query a started job before requesting another manifest.
     /// The destination lock is held from its checks through publication, and the
-    /// start record is synced in between. A refusal after that record would leave
-    /// no journal to resolve the job with.
+    /// start record is synced in between.
     pub fn pull_over_stdio(
         self,
         binding: Binding<'_>,
@@ -318,23 +346,14 @@ impl PendingJob {
         output: &mut impl Write,
     ) -> Result<StdioOutcome<ReceiveNewError>, PullError> {
         let pending = self
-            .check_new_attempt(attempt)
+            .check_new_plan(Direction::Pull, &binding, attempt, canonical)
             .map_err(PullError::Preparation)?;
-        let refusal = |error, index| PreparationError {
-            exchange: false,
-            error,
-            _index: index,
-        };
-        // Report a changed source even if the destination would refuse the file too.
-        if let Err(error) = pending.state.check_plan(pending.job, &binding, canonical) {
-            return Err(PullError::Preparation(refusal(error, pending.index)));
-        }
-        let admitted = match AdmittedPull::check(destination, binding, canonical) {
+        let admitted = match AdmittedJob::check(destination, binding, canonical) {
             Ok(admitted) => admitted,
-            Err(error) => return Err(PullError::Refused(refusal(error, pending.index))),
+            Err(error) => return Err(PullError::Refused(pending.fail(false, error))),
         };
         let pending = pending
-            .prepare_stdio(Direction::Pull, &binding, attempt, canonical)
+            .record_new_start(&binding, canonical)
             .map_err(PullError::Preparation)?;
         let transfer = admitted.receive_over_stdio(attempt.nonce, 3, input, output);
         Ok(StdioOutcome { pending, transfer })
@@ -554,10 +573,25 @@ pub struct AuthenticatedPush<'a> {
     pub expected: Option<Digest>,
 }
 
+/// Keep this error until the SSH child exits. Drop it before reopening the request.
+#[derive(Debug)]
+pub enum PushError {
+    /// The receiver refused the file. This attempt neither planned nor started the job.
+    Refused(PreparationError),
+    Preparation(PreparationError),
+}
+
+impl From<PreparationError> for PushError {
+    fn from(error: PreparationError) -> Self {
+        Self::Preparation(error)
+    }
+}
+
 impl<'r> AuthenticatedPush<'r> {
     /// Supply fresh SSH streams, a new attempt and the planned local source.
-    /// Negotiates push (0x05, or 0x25 with an expectation) and sends request 1 before SRCE and PRNT.
-    /// Manifest 2, start 3 and completion 4 follow on the same streams.
+    /// Negotiates version 2 of push (0x05, or 0x25 with an expectation) and sends request 1
+    /// before SRCE and PRNT.
+    /// Manifest 2 and its answer, start 3 and completion 4 follow on the same streams.
     /// Query a started job instead.
     pub fn send_over_stdio(
         self,
@@ -566,16 +600,13 @@ impl<'r> AuthenticatedPush<'r> {
         source: RootedSource<'_>,
         input: &mut impl Read,
         output: &mut impl Write,
-    ) -> Result<PushOutcome, PreparationError> {
+    ) -> Result<PushOutcome, PushError> {
         let pending = pending.check_new_attempt(attempt)?;
         let manifest = match Manifest::parse(source.canonical(), self.expected.as_ref()) {
             Ok(manifest) if !self.source.is_empty() => manifest,
             _ => {
-                return Err(PreparationError {
-                    exchange: false,
-                    error: io::ErrorKind::InvalidInput.into(),
-                    _index: pending.index,
-                });
+                let error = io::ErrorKind::InvalidInput.into();
+                return Err(pending.fail(false, error).into());
             }
         };
         let principals = Principals {
@@ -593,13 +624,7 @@ impl<'r> AuthenticatedPush<'r> {
         .and_then(|()| push_binding::initiate(attempt, principals, self.source, input, output));
         let push = match push {
             Ok(push) => push,
-            Err(error) => {
-                return Err(PreparationError {
-                    exchange: true,
-                    error,
-                    _index: pending.index,
-                });
-            }
+            Err(error) => return Err(pending.fail(true, error).into()),
         };
         let binding = push.binding(
             attempt.job,

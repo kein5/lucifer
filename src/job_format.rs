@@ -272,7 +272,7 @@ mod tests {
             initiator: b"client",
             agent: b"server",
         };
-        let hello = b"\0\0\0\x06XFER\x01\x25";
+        let hello = b"\0\0\0\x06XFER\x02\x25";
         let mut identity = attempt.job.to_be_bytes().to_vec();
         identity.extend(attempt.nonce.to_be_bytes());
         identity.extend(1u64.to_be_bytes());
