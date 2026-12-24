@@ -213,13 +213,15 @@ ceil(size / chunk_size) entries, zero for empty input. Derive offsets from
 indices with checked arithmetic. Only the last range may be short. Validate
 all bounds before allocation. Reject trailing data or a conflicting expectation.
 
-Negotiate v1 and required features before accepting a job. Send length-prefixed
-control frames of at most 64 KiB, splitting the manifest across ordered frames.
-After negotiation bind each frame to job, attempt and request number. The
-receiver requests only missing indices. Data records carry that identity,
-index, exact length and bytes. Reject unsolicited ranges, duplicate assignments,
-stale attempts, truncation and invalid state transitions. A sender serves each
-requested index at most once per attempt from the authorized handle.
+Negotiate v1 and required features before accepting a job. A push negotiates
+v2, in which the receiver answers the manifest before the job may start. Send
+length-prefixed control frames of at most 64 KiB, splitting the manifest
+across ordered frames. After negotiation bind each frame to job, attempt and
+request number. The receiver requests only missing indices. Data records
+carry that identity, index, exact length and bytes. Reject unsolicited
+ranges, duplicate assignments, stale attempts, truncation and invalid state
+transitions. A sender serves each requested index at most once per attempt
+from the authorized handle.
 
 Recheck each outgoing chunk against the plan. Compare file identity, size and
 change metadata before and after planning and at completion, including a fresh
@@ -241,10 +243,12 @@ for each job in its private index.
 1. Sync the job ID and request before the first connection attempt.
 2. After planning, sync the original `Binding` and canonical `Manifest` in
    the same index. A manifest ID alone cannot supply the inputs to
-   `reconcile` if the source disappears. For a pull, first run every check
-   that can refuse the stage. A refusal then leaves the job unstarted. Hold
-   the destination lock from those checks through publication, and do not
-   repeat them after the start record.
+   `reconcile` if the source disappears. First let the receiver run every
+   check that can refuse the stage. A push receiver answers the manifest
+   once they pass, or once one finds a conflict or missing space. After
+   any other failure it closes the stream. A refusal then leaves the job
+   unstarted. Hold the destination lock from those checks through
+   publication, and do not repeat them after the start record.
 3. Append and sync a start record for that job before allowing the remote
    push receiver or local pull receiver to act. Stop on any sync failure.
    A start record means the receiver could have acted, even if the

@@ -119,10 +119,13 @@ A locked request returns `6`. If the CLI cannot open the index, it returns `9`.
 
 Configured CLI transfers first require an exact progress feature echo
 (`0x13` for pull, `0x15` for ordinary push and queries, or `0x35` for push
-and queries with `--hash`). Upgrade both ends if an
-older agent refuses this exchange. The agent wraps its subsequent output
-in length-prefixed records, including work counts bound to the job, nonce
-and request number. The following feature bytes describe the inner exchange.
+and queries with `--hash`). Push and its queries use protocol version 2, all
+other greetings version 1. A push between this build and the 0.1.0 release
+therefore stops with exit code `8` before the job starts. Upgrade both ends
+if an older agent refuses this exchange. The agent wraps its subsequent
+output in length-prefixed records, including work counts bound to the job,
+nonce and request number. The following feature bytes describe the inner
+exchange.
 Import uses a separate `0x09` greeting over the same SSH transport.
 Dry-run requires an imported pair and an exact `0x41` greeting. It skips
 the job index and progress records. An incompatible greeting stops the check.
@@ -184,8 +187,18 @@ For a new push, the initiator appends a 32-byte BLAKE3 digest to the
 attempt nonce as big-endian 128-bit integers. Each principal ID follows
 its big-endian 64-bit byte length, initiator first. The agent checks the
 digest against its own configuration before it sends `PRNT`. A mismatch
-or an older, shorter `SRCE` stops the push before the manifest. SSH and
-the account policy still determine access.
+or a shorter `SRCE` stops the push before the manifest. SSH and the
+account policy still determine access.
+
+The agent checks the manifest of a new push against its destination before
+the CLI records the start. It locks the destination, requires the final
+name to be absent and checks the free space. It answers `HELD` with the
+manifest ID and keeps the lock while the CLI syncs the plan and the start
+record. The CLI then sends `STRT`, and only then does the agent create a
+stage. If the name exists or the lock is taken, the agent answers `TAKN`.
+If the file does not fit, it answers `FULL`. After any other failure it
+closes the stream, and the CLI exits with code `4`. The job starts only
+after `HELD`.
 
 If the index contains a start record, `push` sends a result query over SSH
 without opening the source. Without a configured pair, the CLI stops a
@@ -208,8 +221,8 @@ request stream here ends the query without transferring data.
 After `DONE`, the CLI prints the original job ID and digest and exits with
 code `0`. If SSH then fails, it still reports completion and returns `4`.
 An expired receipt, a changed final file or a failed query leaves the
-outcome unknown with code `4`. If the agent rejects the progress feature
-for a query with `--hash`, the outcome stays unknown with code `8`.
+outcome unknown with code `4`. If the agent rejects the greeting of a
+query, the outcome stays unknown with code `8`.
 
 After `STAG` 3, the CLI sends `STRT` 4 on the same stream. The agent locks
 the destination again, checks the journal and requires the final name to
@@ -218,8 +231,8 @@ Only then does it send `STAG` 4 and request missing or damaged chunks.
 Until this second reply, the CLI leaves the source unopened. If it reads
 an unexpected EOF during recovery and the agent exits with code `7`, the
 CLI reports insufficient space and returns `7`. The outcome remains unknown.
-An older agent that ends the query after `STAG` 3 without reporting
-insufficient space still causes exit code `4`.
+If the agent ends the query after `STAG` 3 for another reason, the CLI
+returns `4`.
 
 The CLI opens the source and compares its manifest with the saved one.
 A mismatch stops the push with code `10`. The agent requires `CONF` 5
@@ -247,13 +260,13 @@ journal last modified seven or more days ago.
 If the journal cannot prove publication or a resumable stage, the CLI
 exits with code `4` and leaves the files in place.
 
-A new `pull` checks the destination before it records the start. If the name
-exists or another copy holds the lock, the CLI exits with code `6`. If the
-file does not fit, it exits with code `7`. Either way the job stays unstarted.
-Remove the cause and repeat the same command. The 0.1.0 release lacks this
-check, and `push` has no equivalent. There, a refusal before staging leaves a
-started job without a journal. Every repeat reports an unknown outcome with
-code `4`, even after you remove the cause.
+A new copy checks the destination before the CLI records the start. If the
+name exists or another copy holds the lock, the CLI exits with code `6`. If
+the file does not fit, it exits with code `7`. Either way the job stays
+unstarted. Remove the cause and repeat the same command. The 0.1.0 release
+lacks this check. There, a refusal before staging leaves a started job without
+a journal. Every repeat reports an unknown outcome with code `4`, even after
+you remove the cause.
 
 A Windows build from this branch does more than check syntax. It runs
 `xfer setup`, `xfer agent --stdio`, `push` and `pull`, with `--hash` and

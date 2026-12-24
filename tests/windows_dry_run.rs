@@ -254,6 +254,7 @@ fn binary_agent_publishes_a_push_and_refuses_a_taken_name() -> io::Result<()> {
         push_binding::Principals,
         ssh::{PushStatus, Stage},
         windows_pipe::Child,
+        windows_volume::TransferPushError,
     };
 
     assert_eq!(
@@ -281,19 +282,19 @@ fn binary_agent_publishes_a_push_and_refuses_a_taken_name() -> io::Result<()> {
         let child = Child::spawn(&account, XFER.as_ref(), &["agent", "--stdio"])?;
         Ok((child, Stage::Greeting.deadline()))
     };
-    let push = |remote: &'static str, expected: Option<Digest>| -> io::Result<PushStatus> {
+    let push = |remote: &'static str, expected: Option<Digest>| -> io::Result<_> {
         let (job, retry) = open(remote, expected);
         assert_eq!(retry, Retry::Transfer, "{remote}");
         let prepared = job
             .prepare_push(&source, "lab", principals, remote, expected)
             .unwrap();
         let (child, greeting) = agent()?;
-        let (_job, status) = prepared.transfer_over_child(child, greeting).unwrap();
-        Ok(status)
+        let result = prepared.transfer_over_child(child, greeting);
+        Ok(result.map(|(_job, status)| status))
     };
 
     for (remote, expected) in [("arrived", None), ("arrived-hashed", Some(digest))] {
-        let status = push(remote, expected)?;
+        let status = push(remote, expected)?.unwrap();
         assert!(
             matches!(status, PushStatus::Complete(Ok(()))),
             "{remote}: {status:?}"
@@ -314,9 +315,16 @@ fn binary_agent_publishes_a_push_and_refuses_a_taken_name() -> io::Result<()> {
 
     let taken = root.join("source");
     assert_eq!(fs::read(&taken)?, b"remote");
-    let status = push("source", None)?;
-    assert!(matches!(status, PushStatus::Conflict), "{status:?}");
-    assert_eq!(fs::read(&taken)?, b"remote");
+    // The repeat checks that the first refusal left the job unstarted.
+    for _ in 0..2 {
+        let result = push("source", None)?;
+        assert!(
+            matches!(&result, Err(TransferPushError::Refused(error))
+                if error.kind() == io::ErrorKind::AlreadyExists),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&taken)?, b"remote");
+    }
     Ok(())
 }
 

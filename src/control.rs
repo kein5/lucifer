@@ -8,6 +8,8 @@
 //! pull with status 0 and serves manifest 2 and completion 3 on the same streams.
 //! Feature 0x05 accepts a new push after account authorization and principal lookup.
 //! With the same checks it accepts a result query (operation 3) for a started push.
+//! Push features carry version 2, in which the agent answers manifest 2 of a new push
+//! before the initiator may start the job. Version 1 did not. Every other hello is version 1.
 //! Feature 0x25 requires a 32-byte BLAKE3 digest between the operation and name
 //! for both push and result query.
 //! Other operations and base-only requests get status 8. An absent account,
@@ -53,8 +55,8 @@ pub(crate) use windows::{
 const IMPORT: &[u8; 6] = b"XFER\x01\x09";
 const HELLO: &[u8; 6] = b"XFER\x01\x01";
 const PULL_HELLO: &[u8; 6] = b"XFER\x01\x03";
-const PUSH_HELLO: &[u8; 6] = b"XFER\x01\x05";
-const HASH_PUSH_HELLO: &[u8; 6] = b"XFER\x01\x25";
+const PUSH_HELLO: &[u8; 6] = b"XFER\x02\x05";
+const HASH_PUSH_HELLO: &[u8; 6] = b"XFER\x02\x25";
 const MAX_FRAME: usize = 65536;
 const IDENTITY: usize = 40;
 pub const MAX_NAME: usize = MAX_FRAME - IDENTITY - 1;
@@ -769,7 +771,10 @@ mod tests {
 
     #[test]
     fn hashed_push_refuses_an_ordinary_hello_before_request_or_start() -> io::Result<()> {
-        use crate::{initiator::AuthenticatedPush, sender::linux::rooted::RootedSource};
+        use crate::{
+            initiator::{AuthenticatedPush, PushError},
+            sender::linux::rooted::RootedSource,
+        };
 
         let dir = private_dir_in_cwd("hash-hello")?;
         let account = File::open(&dir.0)?;
@@ -791,10 +796,117 @@ mod tests {
             .send_over_stdio(pending, attempt, source, &mut agent.as_slice(), &mut output)
             .err()
             .unwrap();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
-        assert_eq!(output, b"\0\0\0\x06XFER\x01\x25");
+        assert!(matches!(&error, PushError::Preparation(e) if e.kind() == ErrorKind::Unsupported));
+        assert_eq!(output, b"\0\0\0\x06XFER\x02\x25");
         drop(error);
         assert!(PendingJob::open(&account, b"hash")?.plan()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refused_push_starts_and_completes_once_the_name_is_free() -> io::Result<()> {
+        use crate::{
+            initiator::{AuthenticatedPush, PushError},
+            push_binding::{self, Principals},
+            recovery::checkpoint::confirmation::{self, Answer},
+            sender::linux::rooted::RootedSource,
+        };
+
+        let dir = private_dir_in_cwd("push-refusal")?;
+        let account = private_root(&dir, b"")?;
+        fs::write(dir.0.join("access"), "create\n")?;
+        crate::linux::create_private(&account, c"principals")?
+            .write_all(&[[1; 16], [2; 16]].concat())?;
+        fs::write(dir.0.join("source"), b"payload")?;
+        let root = dir.0.join("root");
+        let result = root.join("result");
+        let push = || {
+            exchange(&account, |peer| {
+                let pending = PendingJob::open(&account, b"refusal").unwrap();
+                let attempt = pending.new_attempt().unwrap();
+                AuthenticatedPush {
+                    initiator: &[1; 16],
+                    agent: &[2; 16],
+                    source: b"/client/source",
+                    remote: "result",
+                    expected: None,
+                }
+                .send_over_stdio(
+                    pending,
+                    attempt,
+                    RootedSource::plan(&account, "source", None).unwrap(),
+                    &mut &*peer,
+                    &mut &*peer,
+                )
+                .map(|outcome| outcome.transfer.is_ok())
+            })
+        };
+        let refused = || -> io::Result<()> {
+            let (served, sent) = push()?;
+            assert!(matches!(
+                served,
+                Err(AgentError::Push(crate::agent::PushError::Refused(_)))
+            ));
+            assert!(
+                matches!(&sent, Err(PushError::Refused(e)) if e.kind() == ErrorKind::AlreadyExists)
+            );
+            drop(sent);
+            assert!(PendingJob::open(&account, b"refusal")?.plan()?.is_none());
+            for directory in [&root, &root.join(".lucifer")] {
+                for entry in fs::read_dir(directory)? {
+                    let name = entry?.file_name().into_string().unwrap();
+                    let created = !name.starts_with("job-") && !name.contains("partial");
+                    assert!(created, "{name}");
+                }
+            }
+            Ok(())
+        };
+
+        fs::write(&result, b"existing")?;
+        refused()?;
+        assert_eq!(fs::read(&result)?, b"existing");
+        fs::remove_file(&result)?;
+
+        // Another push of this name holds the lock from the agent's answer until it ends.
+        let (served, ()) = exchange(&account, |peer| {
+            let attempt = Attempt { job: 9, nonce: 9 };
+            initiate_push(
+                &mut &*peer,
+                &mut &*peer,
+                attempt,
+                Retry::Transfer,
+                "result",
+                None,
+            )
+            .unwrap();
+            let principals = Principals {
+                initiator: &[1; 16],
+                agent: &[2; 16],
+            };
+            push_binding::initiate(
+                attempt,
+                principals,
+                b"/client/other",
+                &mut &*peer,
+                &mut &*peer,
+            )
+            .unwrap();
+            let source = RootedSource::plan(&account, "source", None).unwrap();
+            let manifest = crate::manifest::Manifest::parse(source.canonical(), None).unwrap();
+            crate::manifest::wire::write(&mut &*peer, attempt, 2, &manifest).unwrap();
+            let answer = confirmation::read_answer(&mut &*peer, attempt, 2, manifest.id());
+            assert_eq!(answer.unwrap(), Answer::Held);
+            refused().unwrap();
+        })?;
+        assert!(matches!(
+            served,
+            Err(AgentError::Push(crate::agent::PushError::Start(_)))
+        ));
+
+        let (served, sent) = push()?;
+        served.unwrap();
+        assert!(sent.unwrap());
+        assert_eq!(fs::read(&result)?, b"payload");
         Ok(())
     }
 

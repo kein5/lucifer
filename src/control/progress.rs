@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 const PULL_RECORDS: &[u8; 6] = b"XFER\x01\x13";
-const PUSH_RECORDS: &[u8; 6] = b"XFER\x01\x15";
-const HASH_PUSH_RECORDS: &[u8; 6] = b"XFER\x01\x35";
+const PUSH_RECORDS: &[u8; 6] = b"XFER\x02\x15";
+const HASH_PUSH_RECORDS: &[u8; 6] = b"XFER\x02\x35";
 const LIMIT: usize = 4 * 1024 * 1024;
 
 pub enum Transfer {

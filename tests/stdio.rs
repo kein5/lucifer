@@ -5,6 +5,10 @@ use std::process::{Command, Output, Stdio};
 
 const HELLO: &[u8] = b"\0\0\0\x06XFER\x01\x01";
 
+fn hello(version_and_feature: [u8; 2]) -> Vec<u8> {
+    [&HELLO[..8], &version_and_feature].concat()
+}
+
 fn agent(bytes: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_xfer"))
         .args(["agent", "--stdio"])
@@ -51,18 +55,19 @@ fn agent_replies_only_to_a_valid_bound_request() {
 
 #[test]
 fn agent_rejects_incompatible_hello_before_reading_a_request() {
-    let output = agent(b"\0\0\0\x06XFER\x02\x01");
-    assert_eq!(output.status.code(), Some(8));
-    assert_eq!(output.stdout, HELLO);
+    // Version 1 of push started the job before the receiver answered the manifest.
+    for [version, feature] in [[2, 0x01], [1, 0x05], [1, 0x15], [1, 0x25], [1, 0x35]] {
+        let output = agent(&hello([version, feature]));
+        assert_eq!(output.status.code(), Some(8), "{version} {feature:#x}");
+        assert_eq!(output.stdout, HELLO, "{version} {feature:#x}");
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn hashed_push_requires_a_matching_greeting_and_a_complete_digest() {
-    let hash = b"\0\0\0\x06XFER\x01\x25";
-    for feature in [0x13, 0x15] {
-        let mut outer = HELLO.to_vec();
-        outer[9] = feature;
+    let hash = b"\0\0\0\x06XFER\x02\x25";
+    for outer in [hello([1, 0x13]), hello([2, 0x15])] {
         let output = agent(&[outer.as_slice(), hash].concat());
         assert_eq!(output.status.code(), Some(8));
         assert_eq!(output.stdout, outer);
@@ -82,16 +87,13 @@ fn hashed_push_requires_a_matching_greeting_and_a_complete_digest() {
 #[cfg(windows)]
 #[test]
 fn windows_agent_negotiates_records_for_one_direction_at_a_time() {
-    let pair = |outer: u8, inner: u8| {
-        let mut hellos = [HELLO, HELLO].concat();
-        (hellos[9], hellos[19]) = (outer, inner);
-        hellos
-    };
-    for (outer, inner) in [(0x13, 0x03), (0x15, 0x05), (0x35, 0x25)] {
+    let pair = |outer, inner| [hello(outer), hello(inner)].concat();
+    let inners = [[1, 0x03], [2, 0x05], [2, 0x25]];
+    for (outer, inner) in [[1, 0x13], [2, 0x15], [2, 0x35]].into_iter().zip(inners) {
         let agreed = pair(outer, inner);
         let truncated = agent(&agreed[..10]);
-        assert_eq!(truncated.stdout, agreed[..10], "{outer:#x}");
-        assert_eq!(truncated.status.code(), Some(4), "{outer:#x}");
+        assert_eq!(truncated.stdout, agreed[..10], "{outer:x?}");
+        assert_eq!(truncated.status.code(), Some(4), "{outer:x?}");
 
         let whole = agent(&agreed);
         let mut records = whole.stdout.strip_prefix(&agreed[..10]).unwrap();
@@ -101,22 +103,19 @@ fn windows_agent_negotiates_records_for_one_direction_at_a_time() {
             answered.extend(data);
             records = rest;
         }
-        assert!(records.is_empty(), "{outer:#x}");
-        assert_eq!(answered, agreed[10..], "{outer:#x}");
-        assert_eq!(whole.status.code(), Some(4), "{outer:#x}");
+        assert!(records.is_empty(), "{outer:x?}");
+        assert_eq!(answered, agreed[10..], "{outer:x?}");
+        assert_eq!(whole.status.code(), Some(4), "{outer:x?}");
 
-        for other in [0x03, 0x05, 0x25]
-            .into_iter()
-            .filter(|&other| other != inner)
-        {
+        for other in inners.into_iter().filter(|&other| other != inner) {
             let mixed = agent(&pair(outer, other));
-            assert_eq!(mixed.stdout, agreed[..10], "{outer:#x} {other:#x}");
-            assert_eq!(mixed.status.code(), Some(8), "{outer:#x} {other:#x}");
+            assert_eq!(mixed.stdout, agreed[..10], "{outer:x?} {other:x?}");
+            assert_eq!(mixed.status.code(), Some(8), "{outer:x?} {other:x?}");
         }
 
         let bare = agent(&agreed[10..]);
-        assert_eq!(bare.stdout, HELLO, "{inner:#x}");
-        assert_eq!(bare.status.code(), Some(8), "{inner:#x}");
+        assert_eq!(bare.stdout, HELLO, "{inner:x?}");
+        assert_eq!(bare.status.code(), Some(8), "{inner:x?}");
     }
 }
 

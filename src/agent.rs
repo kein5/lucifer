@@ -9,8 +9,8 @@ use crate::recovery::{
         publication::linux::{
             FinishError, RootedDestination,
             receiver::{
-                ReceiveControl, ReceiveNewError, check_publication, receive_and_commit,
-                receive_new_over_stdio, recover_staging,
+                AdmittedJob, ReceiveNewError, check_publication, receive_and_commit,
+                recover_staging,
             },
         },
     },
@@ -56,6 +56,11 @@ pub struct AuthenticatedPush<'a> {
 pub enum PushError {
     Binding(io::Error),
     Manifest(wire::ReadError),
+    /// The destination refused the file. The job may not start.
+    Refused(io::Error),
+    /// The answer to manifest 2 was not sent or STRT 3 did not arrive.
+    /// No stage or journal was created.
+    Start(io::Error),
     Receive(ReceiveNewError),
     /// The receiver could not verify or send a query result.
     Query(FinishError),
@@ -105,7 +110,9 @@ impl AuthenticatedPush<'_> {
 
     /// Use the authorized destination and attempt for a new push after resolving any prior job.
     /// This answers the initiator's source with the destination parent before manifest 2
-    /// only when the source is bound to these principals.
+    /// only when the source is bound to these principals. It then locks and checks the
+    /// destination and answers manifest 2 before the initiator may sync its start record.
+    /// STRT 3 permits staging under the same lock, and completion 4 ends the transfer.
     pub fn receive_over_stdio(
         self,
         destination: RootedDestination<'_>,
@@ -119,19 +126,21 @@ impl AuthenticatedPush<'_> {
         let parent = *destination.parent_id();
         let final_name = destination.final_name();
         let binding = self.binding(attempt, &source, &parent, final_name, &manifest);
-        receive_new_over_stdio(
-            destination,
-            binding,
-            &canonical,
-            attempt.nonce,
-            ReceiveControl {
-                start: 3,
-                completion: 4,
-            },
-            input,
-            output,
-        )
-        .map_err(PushError::Receive)
+        let id = manifest.id();
+        let admitted = match AdmittedJob::check(destination, binding, &canonical) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                // The refusal stands even if the initiator cannot read it.
+                let _ = confirmation::write_refusal(output, attempt, 2, id, error.kind());
+                return Err(PushError::Refused(error));
+            }
+        };
+        confirmation::write_held(output, attempt, 2, id)
+            .and_then(|()| confirmation::read_start(input, attempt, 3, id))
+            .map_err(PushError::Start)?;
+        admitted
+            .receive_over_stdio(attempt.nonce, 4, input, output)
+            .map_err(PushError::Receive)
     }
 
     /// Answer a result query for a started push with the same authorized destination,

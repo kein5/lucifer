@@ -69,15 +69,8 @@ impl Admission {
 }
 
 impl<J: Journal> LinuxStore<J> {
-    /// Hold the destination lock from before staging through store drop.
-    /// Start with all chunks missing and the fresh authenticated attempt nonce.
-    /// Supply the authenticated request, manifest and estimated additional metadata bytes.
-    /// Check free space and the effective user quota where supported. Later writes can still fail.
-    /// The initializer receives the exclusive journal file, stage name and
-    /// stage handle. Write the initial binding and flush any buffered output
-    /// before returning. Creation syncs the file and its directory.
-    /// Leave the private file intact on any failure for later reconciliation.
-    pub fn create(
+    #[cfg(test)]
+    pub(super) fn create(
         parent: File,
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
@@ -95,7 +88,13 @@ impl<J: Journal> LinuxStore<J> {
         Self::create_admitted(admission, request, manifest, attempt_nonce, initialize)
     }
 
-    /// Create the store like [`Self::create`] under the lock of a passed admission.
+    /// Create the store under the lock of a passed admission and hold that lock through store drop.
+    /// Start with all chunks missing and the fresh authenticated attempt nonce.
+    /// Supply the admitted request and manifest. Later writes can still run out of space.
+    /// The initializer receives the exclusive journal file, stage name and
+    /// stage handle. Write the initial binding and flush any buffered output
+    /// before returning. Creation syncs the file and its directory.
+    /// Leave the private file intact on any failure for later reconciliation.
     pub(super) fn create_admitted(
         admission: Admission,
         request: &Binding<'_>,

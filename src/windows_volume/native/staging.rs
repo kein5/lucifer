@@ -28,7 +28,7 @@ pub(super) struct Admission<'p, 'r> {
 }
 
 impl<'p> Admission<'p, '_> {
-    /// For a pull, first sync the local start record.
+    /// First sync the local start record of a pull, or read STRT for a push.
     /// A failed initialization can leave private files for reconciliation.
     pub(super) fn create_receiver(
         self,
@@ -190,9 +190,8 @@ impl LockedReceiverParent<'_> {
         })
     }
 
-    /// For a fresh authenticated push, first read STRT.
-    /// A failed initialization can leave private files for reconciliation.
-    pub fn create_receiver(
+    #[cfg(test)]
+    pub(super) fn create_receiver(
         &self,
         request: &Binding<'_>,
         canonical: &[u8],
@@ -201,6 +200,7 @@ impl LockedReceiverParent<'_> {
         self.create_with_sync(request, canonical, nonce, File::sync_all)
     }
 
+    #[cfg(test)]
     pub(super) fn create_with_sync(
         &self,
         request: &Binding<'_>,

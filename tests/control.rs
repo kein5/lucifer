@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 #[test]
 fn hashed_query_sends_request_one_and_rejects_a_previous_attempts_acceptance() {
     let attempt = Attempt { job: 7, nonce: 9 };
-    let hello = b"\0\0\0\x06XFER\x01\x25";
+    let hello = b"\0\0\0\x06XFER\x02\x25";
     let mut response = hello.to_vec();
     response.extend(41u32.to_be_bytes());
     response.extend(7u128.to_be_bytes());

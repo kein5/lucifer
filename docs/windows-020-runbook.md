@@ -397,14 +397,8 @@ Run the same four commands on W with `lin:` and the `wl-` names. After
 each command, `b3sum` of the existing file must still give the `chunk1`
 digest.
 
-The push reads the exit code of `ssh` for one second. If the code arrives
-later, the push prints `xfer: push exchange failed` and exits with code 4.
-Record which line you saw.
-
-Do not repeat the push. In the Linux rehearsal a repeat printed an
-`unknown` line and exit code 4, even after the existing file was removed. A
-refused pull stays unstarted, so a repeat prints the same two lines while
-the file exists.
+The receiver refuses the file before the job starts. A refused copy stays
+unstarted, so a repeat prints the same two lines while the file exists.
 
 ### Windows file system
 
@@ -676,7 +670,6 @@ not repeat a copy under the same name.
 | `xfer: completed: job JOB blake3:DIGEST` | 0 | the copy ended first, and the sentinel command overwrote the published file | shorter |
 | `xfer: pull destination conflict` | 6 | the sentinel came before staging | longer |
 | `xfer: push destination conflict` | 6 | the sentinel came before staging | longer |
-| `xfer: push exchange failed` | 4 | the sentinel came before staging | longer |
 
 Record every other line or exit code as a failure. A `completed` line
 with a `.lucifer-partial-` file left is a failure too.

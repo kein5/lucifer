@@ -9,7 +9,7 @@ use crate::{
     manifest::{Digest, Manifest},
     plan, push_binding,
     recovery::{
-        checkpoint::confirmation::{self, QueryResult},
+        checkpoint::confirmation::{self, Answer, QueryResult},
         journal::header,
     },
 };
@@ -171,32 +171,75 @@ impl StartedPush<'_> {
     }
 }
 
-impl RootedSource<'_> {
+/// A new push that did not reach [`HeldPush`]. The receiver did not start.
+#[derive(Debug)]
+pub enum OfferError {
+    /// Manifest 2 was not sent or its answer was not read.
+    Exchange(io::Error),
+    /// The destination conflicts (`AlreadyExists`) or lacks space (`StorageFull`).
+    Refused(io::Error),
+}
+
+/// A planned source whose receiver keeps the destination locked and waits for
+/// start permission. Dropping the streams releases the receiver unstarted.
+#[must_use = "the receiver holds its destination lock until STRT or EOF"]
+pub struct HeldPush<'a> {
+    source: RootedSource<'a>,
+    attempt: Attempt,
+}
+
+fn transport(error: io::Error) -> StdioError {
+    StdioError::Source(Error::Send(crate::sender::Error::Transport(error)))
+}
+
+impl HeldPush<'_> {
+    pub fn canonical(&self) -> &[u8] {
+        self.source.canonical()
+    }
+
+    /// Send STRT 3, then serve requests until completion 4.
+    /// First sync the P-05 request, binding, manifest and start record.
+    pub fn serve_over_stdio<I: Read, O: Write>(
+        self,
+        input: &mut I,
+        output: &mut O,
+    ) -> Result<(), StdioError> {
+        let Self { source, attempt } = self;
+        let manifest = source.manifest()?;
+        confirmation::write_start(output, attempt, 3, manifest.id()).map_err(transport)?;
+        source.transfer_over_stdio(attempt, 4, input, output)
+    }
+}
+
+impl<'a> RootedSource<'a> {
     fn manifest(&self) -> Result<Manifest<'_>, StdioError> {
         Manifest::parse(self.canonical(), None)
             .map_err(|e| StdioError::Source(Error::Plan(plan::Error::Manifest(e))))
     }
 
-    /// Send the manifest and start permission before serving push requests.
-    /// The caller must authenticate the binding and sync the P-05 request,
-    /// binding, manifest and start record before calling this method.
-    pub fn serve_push_over_stdio<I: Read, O: Write>(
+    /// Send manifest 2 of a new push and read the receiver's answer. The caller
+    /// must authenticate the binding first. Do not sync the P-05 start record
+    /// before the answer, because a refused job has no journal to resolve it with.
+    pub fn offer_push<I: Read, O: Write>(
         self,
         attempt: Attempt,
-        manifest_number: u64,
-        start_number: u64,
-        completion_number: u64,
         input: &mut I,
         output: &mut O,
-    ) -> Result<(), StdioError> {
-        let digest = self.announce(
+    ) -> Result<HeldPush<'a>, OfferError> {
+        let manifest = self
+            .manifest()
+            .map_err(|_| OfferError::Exchange(io::ErrorKind::InvalidInput.into()))?;
+        crate::manifest::wire::write(output, attempt, 2, &manifest)
+            .and_then(|()| confirmation::read_answer(input, attempt, 2, manifest.id()))
+            .map_err(OfferError::Exchange)
+            .and_then(|answer| match answer {
+                Answer::Held => Ok(()),
+                Answer::Refused(kind) => Err(OfferError::Refused(kind.into())),
+            })?;
+        Ok(HeldPush {
+            source: self,
             attempt,
-            manifest_number,
-            Some(start_number),
-            completion_number,
-            output,
-        )?;
-        self.serve_chunks(attempt, completion_number, digest, input, output, || ())
+        })
     }
 
     /// Send the planned manifest before waiting for the pull receiver's first request.
@@ -208,7 +251,7 @@ impl RootedSource<'_> {
         input: &mut I,
         output: &mut O,
     ) -> Result<(), StdioError> {
-        let digest = self.announce(attempt, manifest_number, None, completion_number, output)?;
+        let digest = self.announce(attempt, manifest_number, completion_number, output)?;
         self.serve_chunks(attempt, completion_number, digest, input, output, || ())
     }
 
@@ -225,38 +268,29 @@ impl RootedSource<'_> {
         output: &mut O,
         mut sent: impl FnMut(Sent),
     ) -> Result<(), StdioError> {
-        let digest = self.announce(attempt, manifest_number, None, completion_number, output)?;
+        let digest = self.announce(attempt, manifest_number, completion_number, output)?;
         sent(Sent::Manifest);
         self.serve_chunks(attempt, completion_number, digest, input, output, || {
             sent(Sent::Conf)
         })
     }
 
-    /// Send the manifest and, for a push, the start permission. Return the
-    /// planned file digest that DONE must carry.
+    /// Send the manifest of a pull. Return the planned file digest that DONE must carry.
     fn announce(
         &self,
         attempt: Attempt,
         manifest_number: u64,
-        start_number: Option<u64>,
         completion_number: u64,
         output: &mut impl Write,
     ) -> Result<Digest, StdioError> {
-        if manifest_number == completion_number
-            || start_number == Some(manifest_number)
-            || start_number == Some(completion_number)
-        {
+        if manifest_number == completion_number {
             return Err(StdioError::Source(Error::Io(
                 io::ErrorKind::InvalidInput.into(),
             )));
         }
         let manifest = self.manifest()?;
-        let transport = |e| StdioError::Source(Error::Send(crate::sender::Error::Transport(e)));
         crate::manifest::wire::write(output, attempt, manifest_number, &manifest)
             .map_err(transport)?;
-        if let Some(number) = start_number {
-            confirmation::write_start(output, attempt, number, manifest.id()).map_err(transport)?;
-        }
         Ok(*manifest.file_digest())
     }
 

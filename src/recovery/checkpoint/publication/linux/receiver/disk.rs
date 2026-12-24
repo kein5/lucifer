@@ -37,7 +37,7 @@ pub struct DiskJournal<'a> {
 }
 
 impl<'a> DiskJournal<'a> {
-    /// Use as the initializer for LinuxStore::create, which syncs the header
+    /// Use as the initializer for LinuxStore::create_admitted, which syncs the header
     /// and directory. Pass its exclusive empty file and keep the cursor private.
     pub fn initialize(
         mut file: File,

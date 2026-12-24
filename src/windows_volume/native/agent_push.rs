@@ -54,11 +54,15 @@ pub enum ReceivePushError {
     Binding(io::Error),
     /// Manifest 2 was unreadable or missed the expected hash. Nothing changed.
     Manifest(wire::ReadError),
-    /// STRT 3 did not arrive. Nothing changed.
+    /// Locking the parent or checking the destination failed, so the job may
+    /// not start. An existing final name or journal for this job is
+    /// `AlreadyExists`. This can leave `.lucifer` and `lock`.
+    Refused(io::Error),
+    /// The answer to manifest 2 was not sent or STRT 3 did not arrive.
+    /// This can leave `.lucifer` and `lock`.
     Start(io::Error),
-    /// Locking the parent or creating the stage or the journal failed after
-    /// STRT 3. An existing final name or journal for this job is
-    /// `AlreadyExists`. This can leave `.lucifer`, `lock` and private files.
+    /// Creating the stage or the journal failed after STRT 3.
+    /// This can leave private files.
     Create(io::Error),
     /// The transfer stopped after the stage was created.
     Receive(ReceiveError),
@@ -193,9 +197,10 @@ impl PushDestination<'_> {
 
     /// Supply the streams after request 1 accepted a new push with this
     /// expected hash. Answer SRCE with PRNT only for this account's
-    /// principals and check manifest 2 against the expected hash. Wait for
-    /// STRT 3 before locking the parent or creating anything. Then receive
-    /// and commit with completion 4.
+    /// principals and check manifest 2 against the expected hash. Lock the
+    /// parent and check the destination, then answer manifest 2 before the
+    /// sender may sync its start record. Wait for STRT 3 under that lock
+    /// before creating the stage. Then receive and commit with completion 4.
     pub fn receive_over_stdio(
         self,
         expected: Option<Digest>,
@@ -210,11 +215,19 @@ impl PushDestination<'_> {
         let manifest = Manifest::parse(&canonical, expected.as_ref())
             .map_err(|error| ReceivePushError::Manifest(wire::ReadError::Manifest(error)))?;
         let request = self.binding(attempt, &source, &manifest, expected);
-        confirmation::read_start(input, attempt, 3, manifest.id())
-            .map_err(ReceivePushError::Start)?;
+        let mut refuse = |error: io::Error| {
+            // The refusal stands even if the sender cannot read it.
+            let _ = confirmation::write_refusal(output, attempt, 2, manifest.id(), error.kind());
+            ReceivePushError::Refused(error)
+        };
         let held = LockedReceiverParent::open_or_create(self.anchor(), self.parent, self.account)
-            .map_err(ReceivePushError::Create)?;
-        held.create_receiver(&request, &canonical, attempt.nonce)
+            .map_err(&mut refuse)?;
+        let admitted = held.admit(&request, &canonical).map_err(&mut refuse)?;
+        confirmation::write_held(output, attempt, 2, manifest.id())
+            .and_then(|()| confirmation::read_start(input, attempt, 3, manifest.id()))
+            .map_err(ReceivePushError::Start)?;
+        admitted
+            .create_receiver(attempt.nonce)
             .map_err(ReceivePushError::Create)?
             .receive_all(&manifest, &mut *input, &mut *output)
             .map_err(ReceivePushError::Receive)?

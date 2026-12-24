@@ -14,7 +14,7 @@ fn receiver() -> io::Result<()> {
     stdout.flush()?;
     let mut hello = [0; 10];
     stdin.read_exact(&mut hello)?;
-    assert_eq!(&hello, b"\0\0\0\x06XFER\x01\x35");
+    assert_eq!(&hello, b"\0\0\0\x06XFER\x02\x35");
     stdout.write_all(&hello)?;
     stdout.flush()?;
     if code != "6" {

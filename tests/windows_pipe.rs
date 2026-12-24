@@ -306,7 +306,7 @@ fn transfer_pipes_reject_expired_greetings_and_truncated_records() -> io::Result
     let (mut writer, mut stdin) = child_stdin(&account)?;
     let (mut reader, mut stdout) = child_stdout(&account)?;
     let attempt = Attempt { job: 1, nonce: 2 };
-    let hello = b"\0\0\0\x06XFER\x01\x15";
+    let hello = b"\0\0\0\x06XFER\x02\x15";
     stdout.write_all(hello)?;
     stdout.write_all(b"\0\0\0\x02a")?;
     drop(stdout);
