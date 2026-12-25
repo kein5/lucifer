@@ -1178,11 +1178,7 @@ fn open_copy(
 #[cfg(target_os = "linux")]
 fn inspect(direction: Direction, path: &std::path::Path, alias: &str, name: &str) -> ExitCode {
     use control::inspect::{self, Remote};
-    use lucifer_xfer::{
-        initiator::imported_principals,
-        recovery::checkpoint::publication::linux::RootedDestination,
-        sender::linux::rooted::RootedSource,
-    };
+    use lucifer_xfer::{initiator::imported_principals, sender::linux::rooted::RootedSource};
 
     let operation = match direction {
         Direction::Push => "push",
@@ -1211,15 +1207,10 @@ fn inspect(direction: Direction, path: &std::path::Path, alias: &str, name: &str
             Ok(layout) => Remote::Push(layout),
             Err(error) => return source_failure(error, operation),
         },
-        Direction::Pull => {
-            match RootedDestination::open_local(path).and_then(|target| target.require_absent()) {
-                Ok(()) => Remote::Pull,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return diagnostic(6, "pull destination conflict");
-                }
-                Err(_) => return diagnostic(9, "cannot open pull destination"),
-            }
-        }
+        Direction::Pull => match open_new_pull_destination(path) {
+            Ok(_) => Remote::Pull,
+            Err(code) => return code,
+        },
     };
     let (child, mut input, mut output) = match session::open(alias, None) {
         Ok(streams) => streams,
@@ -1541,6 +1532,26 @@ fn open_pull(
 }
 
 #[cfg(target_os = "linux")]
+fn open_new_pull_destination(
+    path: &std::path::Path,
+) -> Result<lucifer_xfer::recovery::checkpoint::publication::linux::RootedDestination<'_>, ExitCode>
+{
+    use lucifer_xfer::recovery::checkpoint::publication::linux::RootedDestination;
+
+    let destination = match RootedDestination::open_local(path) {
+        Ok(destination) => destination,
+        Err(_) => return Err(diagnostic(9, "cannot open pull destination")),
+    };
+    match destination.require_absent() {
+        Ok(()) => Ok(destination),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(diagnostic(6, "pull destination conflict"))
+        }
+        Err(_) => Err(diagnostic(9, "cannot open pull destination")),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn pull(
     alias: &str,
     name: &str,
@@ -1553,11 +1564,11 @@ fn pull(
     use lucifer_xfer::{
         initiator::{AuthenticatedPull, PullError},
         manifest::wire::ReadError,
-        recovery::checkpoint::publication::linux::RootedDestination,
     };
 
-    let Ok(destination) = RootedDestination::open_local(path) else {
-        return diagnostic(9, "cannot open pull destination");
+    let destination = match open_new_pull_destination(path) {
+        Ok(destination) => destination,
+        Err(code) => return code,
     };
     let (child, mut input, mut output) = match open_pull(alias, name, attempt) {
         Ok(streams) => streams,
