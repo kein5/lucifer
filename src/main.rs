@@ -1761,7 +1761,9 @@ fn write_pull(
     match retry {
         Retry::Transfer => write_new_pull(
             output,
-            job.new_pull(destination, alias, principals, remote, expected),
+            lucifer_xfer::windows_volume::inspect_local_destination(destination.path(), &account)
+                .map_err(NewPullError::Destination)
+                .and_then(|()| job.new_pull(destination, alias, principals, remote, expected)),
             start,
         ),
         Retry::Query => write_recovered_pull(
@@ -2329,7 +2331,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         }
     }
 
-    fn run_resume(
+    fn run_without_start(
         resume_args: [&str; 5],
         report: &mut Vec<u8>,
         transfer: impl FnOnce(ResumePull<'_, '_>) -> Result<std::io::Result<()>, PullReceiveError>,
@@ -2343,7 +2345,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
                     alias,
                     name,
                     expected,
-                    |_| panic!("started pull must resume"),
+                    |_| panic!("unexpected new pull"),
                     transfer,
                 )
             },
@@ -2439,7 +2441,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         assert_eq!(peer.stdout.read(&mut byte, startup)?, 1, "peer not ready");
     }
     let mut report = Vec::new();
-    let code = run_resume(resume_args, &mut report, |resume| {
+    let code = run_without_start(resume_args, &mut report, |resume| {
         let attempt = resume.attempt();
         let mut progress = vec![0; 4];
         progress.extend(attempt.job.to_be_bytes());
@@ -2479,7 +2481,7 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
     assert!(!resumed_file.try_exists()?);
 
     let mut report = Vec::new();
-    let code = run_resume(resume_args, &mut report, |resume| {
+    let code = run_without_start(resume_args, &mut report, |resume| {
         let attempt = resume.attempt();
         let replies = confirmed_replies(attempt).unwrap();
         resume.receive_over_stdio(&mut replies.as_slice(), &mut sink())?;
@@ -2506,6 +2508,16 @@ fn pull_retry_reports_the_published_job() -> std::io::Result<()> {
         "lab:source",
         file.to_str().unwrap(),
     ];
+    std::fs::File::create_new(&file)?.write_all(b"sentinel")?;
+    for _ in 0..2 {
+        let mut output = Vec::new();
+        let code = run_without_start(args, &mut output, |_| panic!("unexpected resume"));
+        assert_eq!(code, ExitCode::from(6));
+        assert_eq!(output, b"xfer: pull destination conflict\n");
+        assert_eq!(std::fs::read(&file)?, b"sentinel");
+    }
+    std::fs::remove_file(&file)?;
+
     let run_start = |old_peer: bool| {
         let mut output = Vec::new();
         let mut job = None;

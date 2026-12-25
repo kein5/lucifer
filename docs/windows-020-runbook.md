@@ -393,10 +393,9 @@ makes a new job.
 | LW-pull | `xfer pull --dry-run win:src-allbytes.bin lw-pull-chunk1.bin` | `xfer: pull destination conflict` | 6 |
 | LW-pull | `xfer pull win:src-allbytes.bin lw-pull-chunk1.bin` | `xfer: pull destination conflict` | 6 |
 
-Run the same four commands on W with `lin:` and the `wl-` names. On L,
-the pull stops before SSH and prints no job line. On W, the pull without
-`--dry-run` prints `xfer: job JOB` and connects before it checks the
-destination. After each command, `b3sum` of the existing file must still
+Run the same four commands on W with `lin:` and the `wl-` names.
+On both machines, the pull stops before SSH and prints no job line.
+After each command, `b3sum` of the existing file must still
 give the `chunk1` digest.
 
 The receiver refuses the file before the job starts. A refused copy stays
@@ -640,7 +639,8 @@ Race { ssh lin "echo sentinel > .xfer-agent/root/wl-push-raced.bin" } push mid.b
 Race { Set-Content wl-pull-raced.bin sentinel } pull lin:src-mid.bin wl-pull-raced.bin
 ```
 
-Each copy prints `xfer: job JOB` first. A pull must then print
+Once staging starts, expect `xfer: job JOB` as the first line.
+A pull must then print
 `xfer: pull destination conflict` and exit with code 6. A push must then
 print one of these lines. Record which one.
 
@@ -673,8 +673,8 @@ not repeat a copy under the same name.
 | `xfer: pull destination conflict` | 6 | the sentinel came before staging | longer |
 | `xfer: push destination conflict` | 6 | the sentinel came before staging | longer |
 
-For LW-pull, an early sentinel can stop the copy before SSH and omit the
-`xfer: job` line.
+For LW-pull and WL-pull, an early sentinel can stop the copy before SSH
+and omit the `xfer: job` line.
 
 Record every other line or exit code as a failure. A `completed` line
 with a `.lucifer-partial-` file left is a failure too.
