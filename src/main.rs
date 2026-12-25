@@ -1761,7 +1761,9 @@ fn write_pull(
     match retry {
         Retry::Transfer => write_new_pull(
             output,
-            job.new_pull(destination, alias, principals, remote, expected),
+            lucifer_xfer::windows_volume::inspect_local_destination(destination.path(), &account)
+                .map_err(NewPullError::Destination)
+                .and_then(|()| job.new_pull(destination, alias, principals, remote, expected)),
             start,
         ),
         Retry::Query => write_recovered_pull(
