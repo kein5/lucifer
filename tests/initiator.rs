@@ -865,6 +865,46 @@ fn saved_hash_blocks_changed_and_omitted_values_before_ssh() {
             assert_eq!(output.status.code(), Some(6));
         }
     }
+    let existing = home.join("existing");
+    fs::write(&existing, b"keep").unwrap();
+    let open_pull =
+        || PendingJob::open_copy(&dir, Direction::Pull, &existing, "capture", "source").unwrap();
+    let pull_job = open_pull();
+    let (mut pull_binding, pull_canonical) = plan(pull_job.job());
+    pull_binding.direction = Direction::Pull;
+    drop(pull_job.save_plan(&pull_binding, &pull_canonical).unwrap());
+    for (started, expected_err) in [
+        (
+            false,
+            b"xfer: --hash conflicts with saved plan\n".as_slice(),
+        ),
+        (
+            true,
+            b"xfer: unknown: --hash conflicts with saved plan\n".as_slice(),
+        ),
+    ] {
+        if started {
+            drop(open_pull().record_start().unwrap());
+        }
+        for options in [&[][..], &["--hash", changed.as_str()]] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+                .arg("pull")
+                .args(options)
+                .args(["capture:source", existing.to_str().unwrap()])
+                .env("HOME", &home)
+                .env(
+                    "PATH",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+                )
+                .env("XFER", env!("CARGO_BIN_EXE_xfer"))
+                .output()
+                .unwrap();
+            assert!(!home.join("request").exists());
+            assert_eq!(output.status.code(), Some(6));
+            assert_eq!(output.stderr, expected_err);
+        }
+    }
+    assert_eq!(fs::read(&existing).unwrap(), b"keep");
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -1137,19 +1177,24 @@ fn accept_cli_request<const NAME: usize>() -> (
     (input, output, attempt, request[44])
 }
 
-/// Serve `source` beneath `root` for one `xfer pull` of the remote name `file`.
-fn serve_pull_peer(root: &File) {
+fn serve_pull_peer(root: &std::path::Path) {
     use lucifer_xfer::sender::linux::rooted::RootedSource;
 
     let (mut input, mut output, attempt, _) = accept_cli_request::<4>();
-    RootedSource::plan(root, "source", None)
+    if fs::remove_file(root.join("race")).is_ok() {
+        fs::write(root.join("result"), b"raced").unwrap();
+    }
+    let dir = File::open(root).unwrap();
+    let served = RootedSource::plan(&dir, "source", None)
         .unwrap()
-        .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut output)
-        .unwrap();
+        .serve_pull_over_stdio(attempt, 2, 3, &mut input, &mut output);
+    if served.is_err() {
+        std::process::exit(1);
+    }
 }
 
 /// Answer one `xfer push` to the remote name `result` beneath `root`, new or repeated.
-fn serve_push_peer(root: &File) {
+fn serve_push_peer(root: &std::path::Path) {
     use lucifer_xfer::{
         agent::AuthenticatedPush, recovery::checkpoint::publication::linux::RootedDestination,
     };
@@ -1161,7 +1206,8 @@ fn serve_push_peer(root: &File) {
         agent: &[2; 16],
         expected: None,
     };
-    let destination = RootedDestination::open(root, "result").unwrap();
+    let dir = File::open(root).unwrap();
+    let destination = RootedDestination::open(&dir, "result").unwrap();
     let (served, code) = if operation == QUERY {
         let served = push.answer_query_over_stdio(destination, attempt, &mut input, &mut output);
         (served, 4)
@@ -1174,39 +1220,21 @@ fn serve_push_peer(root: &File) {
     }
 }
 
-#[test]
-fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
-    completes_once_the_refusing_file_is_gone(
-        "pull_refused_by_an_existing_file_completes_once_the_file_is_gone",
-        ["pull", "lab:file", "result"],
-        serve_pull_peer,
-    );
+const CLI_PEER: &str = "LUCIFER_TEST_CLI_PEER";
+
+struct PeerHome(std::path::PathBuf);
+
+impl Drop for PeerHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
-#[test]
-fn push_refused_by_an_existing_file_completes_once_the_file_is_gone() {
-    completes_once_the_refusing_file_is_gone(
-        "push_refused_by_an_existing_file_completes_once_the_file_is_gone",
-        ["push", "source", "lab:result"],
-        serve_push_peer,
-    );
-}
-
-/// Run `xfer` twice against an existing `result`, remove it and run the same command again.
-/// The fake `ssh` runs `test` in this binary, where `peer` answers as the agent.
-fn completes_once_the_refusing_file_is_gone(test: &str, args: [&str; 3], peer: fn(&File)) {
+fn setup_cli_peer_home(label: &str, test: &str) -> PeerHome {
     use lucifer_xfer::initiator::open_index_directory;
     use std::os::unix::fs::PermissionsExt;
 
-    const PEER: &str = "LUCIFER_TEST_CLI_PEER";
-    if let Some(root) = std::env::var_os(PEER) {
-        return peer(&File::open(root).unwrap());
-    }
-    let operation = args[0];
-    let home = std::env::temp_dir().join(format!(
-        "xfer-cli-refused-{operation}-{}",
-        std::process::id()
-    ));
+    let home = std::env::temp_dir().join(format!("xfer-cli-{label}-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
     let home = fs::canonicalize(home).unwrap();
     open_index_directory(&home).unwrap();
@@ -1214,52 +1242,196 @@ fn completes_once_the_refusing_file_is_gone(test: &str, args: [&str; 3], peer: f
     fs::write(&pair, [[1; 16], [2; 16]].concat()).unwrap();
     fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
     let ssh = home.join("ssh");
-    let script = format!("#!/bin/sh\nexec \"$TEST_BINARY\" --exact {test} 3<&0 4>&1 >/dev/null\n");
+    let script = format!(
+        "#!/bin/sh\n: > \"$HOME/ssh-ran\"\nexec \"$TEST_BINARY\" --exact {test} 3<&0 4>&1 >/dev/null\n"
+    );
     fs::write(&ssh, script).unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(home.join("source"), b"payload").unwrap();
-    let result = home.join("result");
+    PeerHome(home)
+}
+
+fn run_cli_with_peer(home: &std::path::Path, args: &[&str]) -> (Option<i32>, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
+        .args(args)
+        .current_dir(home)
+        .env("HOME", home)
+        .env("PATH", home)
+        .env("TEST_BINARY", std::env::current_exe().unwrap())
+        .env(CLI_PEER, home)
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    (
+        output.status.code(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn pull_refused_by_an_existing_file_completes_once_the_file_is_gone() {
+    use std::os::unix::fs::symlink;
+
+    if let Some(root) = std::env::var_os(CLI_PEER) {
+        return serve_pull_peer(root.as_ref());
+    }
+    let home = setup_cli_peer_home(
+        "refused-pull",
+        "pull_refused_by_an_existing_file_completes_once_the_file_is_gone",
+    );
+    let result = home.0.join("result");
+    let ran = home.0.join("ssh-ran");
+    let conflict = (Some(6), "xfer: pull destination conflict\n".to_owned());
+
+    fs::write(&result, b"existing").unwrap();
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        conflict
+    );
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        conflict
+    );
+    let wrong = format!("blake3:{}", "0".repeat(64));
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "--hash", &wrong, "lab:file", "result"]),
+        conflict
+    );
+    assert!(!ran.exists());
+    assert!(!home.0.join(".lucifer").exists());
+    assert_eq!(fs::read(&result).unwrap(), b"existing");
+
+    fs::remove_file(&result).unwrap();
+    symlink("source", &result).unwrap();
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        conflict
+    );
+    assert!(!ran.exists());
+    assert_eq!(
+        fs::read_link(&result).unwrap(),
+        std::path::Path::new("source")
+    );
+    assert_eq!(fs::read(home.0.join("source")).unwrap(), b"payload");
+
+    fs::remove_file(&result).unwrap();
+    symlink("missing", &result).unwrap();
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        conflict
+    );
+    assert!(!ran.exists());
+    assert_eq!(
+        fs::read_link(&result).unwrap(),
+        std::path::Path::new("missing")
+    );
+
+    fs::remove_file(&result).unwrap();
+    fs::create_dir(&result).unwrap();
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        conflict
+    );
+    assert!(!ran.exists());
+    assert!(result.is_dir());
+
+    fs::remove_dir(&result).unwrap();
+    let (code, completed) = run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]);
+    assert!(ran.exists());
+    let job = completed.lines().next().unwrap().to_owned();
+    let id = job.strip_prefix("xfer: job ").unwrap();
+    let digest = blake3::hash(b"payload");
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        completed,
+        format!("{job}\nxfer: completed: job {id} blake3:{digest}\n")
+    );
+    assert_eq!(fs::read(&result).unwrap(), b"payload");
+
+    fs::remove_file(&ran).unwrap();
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        (
+            Some(0),
+            format!("xfer: completed: job {id} blake3:{digest}\n")
+        )
+    );
+    assert!(!ran.exists());
+}
+
+#[test]
+fn pull_refused_after_ssh_starts_completes_once_the_file_is_gone() {
+    if let Some(root) = std::env::var_os(CLI_PEER) {
+        return serve_pull_peer(root.as_ref());
+    }
+    let home = setup_cli_peer_home(
+        "raced-pull",
+        "pull_refused_after_ssh_starts_completes_once_the_file_is_gone",
+    );
+    let result = home.0.join("result");
+    let ran = home.0.join("ssh-ran");
+    fs::write(home.0.join("race"), b"").unwrap();
+
+    let (code, refused) = run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]);
+    assert!(ran.exists());
+    let job = refused.lines().next().unwrap().to_owned();
+    let id = job.strip_prefix("xfer: job ").unwrap();
+    assert_eq!(code, Some(6));
+    assert_eq!(refused, format!("{job}\nxfer: pull destination conflict\n"));
+    assert_eq!(fs::read(&result).unwrap(), b"raced");
+
+    fs::remove_file(&ran).unwrap();
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        (Some(6), "xfer: pull destination conflict\n".to_owned())
+    );
+    assert!(!ran.exists());
+
+    fs::remove_file(&result).unwrap();
+    let digest = blake3::hash(b"payload");
+    assert_eq!(
+        run_cli_with_peer(&home.0, &["pull", "lab:file", "result"]),
+        (
+            Some(0),
+            format!("{job}\nxfer: completed: job {id} blake3:{digest}\n")
+        )
+    );
+    assert!(ran.exists());
+    assert_eq!(fs::read(&result).unwrap(), b"payload");
+}
+
+#[test]
+fn push_refused_by_an_existing_file_completes_once_the_file_is_gone() {
+    if let Some(root) = std::env::var_os(CLI_PEER) {
+        return serve_push_peer(root.as_ref());
+    }
+    let home = setup_cli_peer_home(
+        "refused-push",
+        "push_refused_by_an_existing_file_completes_once_the_file_is_gone",
+    );
+    let result = home.0.join("result");
     fs::write(&result, b"existing").unwrap();
 
-    let run = || {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xfer"))
-            .args(args)
-            .current_dir(&home)
-            .env("HOME", &home)
-            .env("PATH", &home)
-            .env("TEST_BINARY", std::env::current_exe().unwrap())
-            .env(PEER, &home)
-            .output()
-            .unwrap();
-        assert!(output.stdout.is_empty());
-        (
-            output.status.code(),
-            String::from_utf8(output.stderr).unwrap(),
-        )
-    };
-    let (code, refused) = run();
+    let args = ["push", "source", "lab:result"];
+    let (code, refused) = run_cli_with_peer(&home.0, &args);
     let job = refused.lines().next().unwrap().to_owned();
     assert!(job.starts_with("xfer: job "), "{refused}");
-    assert_eq!(
-        refused,
-        format!("{job}\nxfer: {operation} destination conflict\n")
-    );
+    assert_eq!(refused, format!("{job}\nxfer: push destination conflict\n"));
     assert_eq!(code, Some(6));
-    assert_eq!(run(), (Some(6), refused));
+    assert_eq!(run_cli_with_peer(&home.0, &args), (Some(6), refused));
     assert_eq!(fs::read(&result).unwrap(), b"existing");
 
     fs::remove_file(&result).unwrap();
     let digest = blake3::hash(b"payload");
     let id = job.strip_prefix("xfer: job ").unwrap();
     assert_eq!(
-        run(),
+        run_cli_with_peer(&home.0, &args),
         (
             Some(0),
             format!("{job}\nxfer: completed: job {id} blake3:{digest}\n")
         )
     );
     assert_eq!(fs::read(&result).unwrap(), b"payload");
-    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
