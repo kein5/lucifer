@@ -391,14 +391,16 @@ makes a new job.
 | LW-push | `xfer push --dry-run allbytes.bin win:lw-push-chunk1.bin` | `xfer: push destination conflict` | 6 |
 | LW-push | `xfer push allbytes.bin win:lw-push-chunk1.bin` | `xfer: job JOB`, then `xfer: push destination conflict` | 6 |
 | LW-pull | `xfer pull --dry-run win:src-allbytes.bin lw-pull-chunk1.bin` | `xfer: pull destination conflict` | 6 |
-| LW-pull | `xfer pull win:src-allbytes.bin lw-pull-chunk1.bin` | `xfer: job JOB`, then `xfer: pull destination conflict` | 6 |
+| LW-pull | `xfer pull win:src-allbytes.bin lw-pull-chunk1.bin` | `xfer: pull destination conflict` | 6 |
 
-Run the same four commands on W with `lin:` and the `wl-` names. After
-each command, `b3sum` of the existing file must still give the `chunk1`
-digest.
+Run the same four commands on W with `lin:` and the `wl-` names. On L,
+the pull stops before SSH and prints no job line. On W, the pull without
+`--dry-run` prints `xfer: job JOB` and connects before it checks the
+destination. After each command, `b3sum` of the existing file must still
+give the `chunk1` digest.
 
 The receiver refuses the file before the job starts. A refused copy stays
-unstarted, so a repeat prints the same two lines while the file exists.
+unstarted, so a repeat prints the same lines while the file exists.
 
 ### Windows file system
 
@@ -670,6 +672,9 @@ not repeat a copy under the same name.
 | `xfer: completed: job JOB blake3:DIGEST` | 0 | the copy ended first, and the sentinel command overwrote the published file | shorter |
 | `xfer: pull destination conflict` | 6 | the sentinel came before staging | longer |
 | `xfer: push destination conflict` | 6 | the sentinel came before staging | longer |
+
+For LW-pull, an early sentinel can stop the copy before SSH and omit the
+`xfer: job` line.
 
 Record every other line or exit code as a failure. A `completed` line
 with a `.lucifer-partial-` file left is a failure too.

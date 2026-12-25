@@ -260,13 +260,14 @@ journal last modified seven or more days ago.
 If the journal cannot prove publication or a resumable stage, the CLI
 exits with code `4` and leaves the files in place.
 
-A new copy checks the destination before the CLI records the start. If the
-name exists or another copy holds the lock, the CLI exits with code `6`. If
-the file does not fit, it exits with code `7`. Either way the job stays
-unstarted. Remove the cause and repeat the same command. The 0.1.0 release
-lacks this check. There, a refusal before staging leaves a started job without
-a journal. Every repeat reports an unknown outcome with code `4`, even after
-you remove the cause.
+A new copy checks the destination before the CLI records the start. On Linux,
+a new pull checks for an existing destination name before starting SSH and
+prints no job ID when it refuses. If the name exists or another copy holds
+the lock, the CLI exits with code `6`. If the file does not fit, it exits
+with code `7`. Either way the job stays unstarted. Remove the cause and
+repeat the same command. The 0.1.0 release lacks this check. There, a refusal
+before staging leaves a started job without a journal. Every repeat reports
+an unknown outcome with code `4`, even after you remove the cause.
 
 A Windows build from this branch does more than check syntax. It runs
 `xfer setup`, `xfer agent --stdio`, `push` and `pull`, with `--hash` and

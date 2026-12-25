@@ -573,6 +573,12 @@ fn configured_cli_negotiates_file_transfer_and_rejects_invalid_settings() {
     let missing = run(["pull", "configured:file", "missing/destination"]);
     assert_eq!(missing.status.code(), Some(9));
     assert!(!hello.exists());
+    let unconfigured = run(["pull", "lab:file", "source"]);
+    assert_eq!(unconfigured.status.code(), Some(8));
+    assert_eq!(
+        unconfigured.stderr,
+        b"xfer: no setup for lab; run xfer setup --import lab first\n"
+    );
     let failed = run(pull);
     assert!(
         failed
