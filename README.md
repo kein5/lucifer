@@ -260,9 +260,10 @@ journal last modified seven or more days ago.
 If the journal cannot prove publication or a resumable stage, the CLI
 exits with code `4` and leaves the files in place.
 
-A new copy checks the destination before the CLI records the start. On Linux,
-a new pull checks for an existing destination name before starting SSH and
-prints no job ID when it refuses. If the name exists or another copy holds
+A new copy checks the destination before the CLI records the start.
+On Linux and Windows, a new pull checks the destination name before
+starting SSH. If the name already exists, the CLI prints no job ID.
+If the name exists or another copy holds
 the lock, the CLI exits with code `6`. If the file does not fit, it exits
 with code `7`. Either way the job stays unstarted. Remove the cause and
 repeat the same command. The 0.1.0 release lacks this check. There, a refusal
