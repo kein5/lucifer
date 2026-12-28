@@ -645,6 +645,33 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_finishes_with_one_shared_slot_left() {
+        let budget = RequestBudget::default();
+        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
+        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap();
+        let other = Manifest::parse(&encoded, None).unwrap();
+        let mut busy = sharing(&other, &budget);
+        let mut batch = busy.batch(&other).unwrap();
+        for index in 0..7 {
+            batch.request(ATTEMPT, index).unwrap();
+        }
+
+        let data = vec![7; CHUNK_SIZE as usize + 1];
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let encoded = plan(&mut &data[..], layout, None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let frames = replies(&data, &manifest);
+        let mut input = &frames[..];
+        let complete = sharing(&manifest, &budget)
+            .receive_prefetched(&manifest, &mut input, io::sink(), STREAM_BATCH)
+            .unwrap();
+        assert!(input.is_empty());
+        assert_eq!(complete.store.logged, [0, 1]);
+        assert_eq!(complete.store.data.into_inner(), data);
+        batch.request(ATTEMPT, 7).unwrap();
+    }
+
+    #[test]
     fn prefetched_checkpoint_closes_at_count_and_at_end() {
         let size = CHUNK_SIZE as usize;
         let data = vec![7; 2 * size + 1];
