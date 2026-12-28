@@ -40,10 +40,21 @@ the zero-based index of the first invalid entry. For example, in
 The check uses the single-file name rules and, on Windows, the additional
 [Windows wire rules](windows-020.md). It does not rewrite names.
 
-This checks spelling only. Before calling `run`, the caller still needs
-to check the complete paths at both endpoints, verify existing parents
-and detect destination conflicts. The helper does not parse `--files-from`
-or decide how to handle an empty list or repeated names.
+After checking spelling, use
+[`RemoteRequest::check_name_lengths`](../src/multifile.rs) with the
+remote base (without a trailing slash) and the same list. It counts the
+UTF-8 bytes of the base, the separating slash and each relative name.
+An empty prefix adds no separator. The first name exceeding the request
+limit is reported by its zero-based index.
+
+Use `Copy` for pulls and ordinary pushes, `HashedPush` when the push
+request carries an expected digest, and `InspectPush` or `InspectPull`
+for inspection. A pull checks its expected digest locally.
+
+Before calling `run`, the caller still needs to verify the base paths,
+filesystem limits, existing parents and destination conflicts. These
+checks do not parse `--files-from` or decide how to handle an empty list
+or repeated names.
 
 ## Shared request limit
 

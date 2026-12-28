@@ -31,6 +31,45 @@ pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), InvalidName
     Ok(())
 }
 
+/// The request that carries each remote name on the wire.
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoteRequest {
+    /// Ordinary push or pull, including a pull with an expected digest.
+    Copy,
+    HashedPush,
+    InspectPush,
+    InspectPull,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl RemoteRequest {
+    /// Check only the UTF-8 byte length of each remote name in input order.
+    /// Pass a validated wire base without a trailing slash and names checked by
+    /// [`check_relative_names`]. An empty base omits both the prefix and slash.
+    pub fn check_name_lengths(
+        self,
+        base: &str,
+        names: &[impl AsRef<str>],
+    ) -> Result<(), InvalidName> {
+        use crate::control::{self, inspect};
+
+        let limit = match self {
+            Self::Copy => control::MAX_NAME,
+            Self::HashedPush => control::MAX_HASH_NAME,
+            Self::InspectPush => inspect::MAX_PUSH_NAME,
+            Self::InspectPull => inspect::MAX_PULL_NAME,
+        };
+        let prefix = base.len().saturating_add(usize::from(!base.is_empty()));
+        for (index, name) in names.iter().enumerate() {
+            if prefix.saturating_add(name.as_ref().len()) > limit {
+                return Err(InvalidName { index });
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Completed,
@@ -96,6 +135,56 @@ mod tests {
     use super::*;
     use Outcome::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn remote_names_count_base_separator_and_utf8_bytes_for_each_request() {
+        use crate::control::{self, inspect};
+        use RemoteRequest::*;
+        for (request, limit) in [
+            (Copy, control::MAX_NAME),
+            (HashedPush, control::MAX_HASH_NAME),
+            (InspectPush, inspect::MAX_PUSH_NAME),
+            (InspectPull, inspect::MAX_PULL_NAME),
+        ] {
+            let base = "資料/春";
+            let available = limit - "資料/春/画像".len();
+            let name = format!(
+                "{}画像{}",
+                "dir/".repeat(available / 4),
+                "a".repeat(available % 4)
+            );
+            assert_eq!(format!("{base}/{name}").len(), limit);
+            let longer = format!("{name}x");
+            assert_eq!(
+                request.check_name_lengths(base, &[&name]),
+                Ok(()),
+                "{request:?}"
+            );
+            assert_eq!(
+                request.check_name_lengths(base, &["ok", &name, &longer, &longer]),
+                Err(InvalidName { index: 2 }),
+                "{request:?}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn remote_names_handle_empty_and_oversized_bases() {
+        use crate::control::MAX_NAME;
+        let name = "x".repeat(MAX_NAME);
+        let request = RemoteRequest::Copy;
+        assert_eq!(request.check_name_lengths("", &[&name]), Ok(()));
+        assert_eq!(
+            request.check_name_lengths(&name, &["x"]),
+            Err(InvalidName { index: 0 })
+        );
+        assert_eq!(
+            request.check_name_lengths(&format!("{name}x"), &["x"]),
+            Err(InvalidName { index: 0 })
+        );
+    }
 
     #[test]
     fn batch_names_accept_nested_utf8_and_spaces() {
