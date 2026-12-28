@@ -98,7 +98,7 @@ mod native {
         manifest::Manifest,
         recovery::{
             checkpoint::{
-                batch::{Attempt, ReceiveError},
+                batch::{Attempt, ReceiveError, RequestBudget},
                 publication::{
                     self, journal_io,
                     stage_record::{self, ReceiverHeader},
@@ -955,6 +955,7 @@ mod native {
 
     /// A started pull with a fresh attempt for request 1.
     pub struct ResumePull<'j, 'r> {
+        budget: RequestBudget,
         job: &'r PendingJob<'j>,
         destination: &'r job_format::WindowsPullDestination,
         alias: &'r str,
@@ -1182,6 +1183,12 @@ mod native {
     }
 
     impl ResumePull<'_, '_> {
+        /// Share the batch's eight outstanding request slots with other pulls in this process.
+        pub fn with_request_budget(mut self, budget: RequestBudget) -> Self {
+            self.budget = budget;
+            self
+        }
+
         /// Resume over SSH. The inner result reports shutdown after completion.
         pub fn transfer_over_ssh(self) -> Result<io::Result<()>, ResumePullError> {
             let ((), shutdown) = crate::ssh::transfer(
@@ -1244,7 +1251,7 @@ mod native {
                         if canonical != manifest.canonical() {
                             return Err(ResumePullError::SourceChanged);
                         }
-                        held.resume_receiver(request, attempt.nonce)
+                        held.resume_with_request_budget(request, attempt.nonce, self.budget)
                             .map_err(ResumePullError::Resume)?
                             .receive_all(manifest, &mut *input, &mut *output)
                             .map_err(ResumePullError::Receive)?
@@ -1468,6 +1475,7 @@ mod native {
                 .map_err(ResumePullError::Classify)?
                 .require_staging()?;
             Ok(ResumePull {
+                budget: RequestBudget::default(),
                 job: self,
                 destination,
                 alias,

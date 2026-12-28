@@ -6,7 +6,7 @@ use crate::layout::Layout;
 use crate::manifest::Digest;
 use crate::recovery::checkpoint::{
     CheckpointStore, Coordinator, SourceConfirmation,
-    batch::{Attempt, StageStore},
+    batch::{Attempt, RequestBudget, StageStore},
     publication::{self, Completion, PublicationStore, RenameError, RenamePermit},
 };
 use crate::recovery::{
@@ -33,13 +33,15 @@ impl<'p> Admission<'p, '_> {
     pub(super) fn create_receiver(
         self,
         nonce: u128,
+        budget: RequestBudget,
     ) -> io::Result<Coordinator<impl StageStore + PublicationStore + 'p>> {
-        self.create_with_sync(nonce, File::sync_all)
+        self.create_with_sync(nonce, budget, File::sync_all)
     }
 
     fn create_with_sync(
         self,
         nonce: u128,
+        budget: RequestBudget,
         mut sync: impl FnMut(&File) -> io::Result<()>,
     ) -> io::Result<Coordinator<ResumedStore<'p>>> {
         let Self {
@@ -70,7 +72,9 @@ impl<'p> Admission<'p, '_> {
         };
         sync(&store.journal)?;
         store.recheck()?;
-        Ok(Coordinator::new(store, map, 0, nonce))
+        Ok(Coordinator::with_request_budget(
+            store, map, 0, nonce, budget,
+        ))
     }
 }
 
@@ -209,7 +213,7 @@ impl LockedReceiverParent<'_> {
         sync: impl FnMut(&File) -> io::Result<()>,
     ) -> io::Result<Coordinator<impl StageStore + PublicationStore + '_>> {
         self.admit(request, canonical)?
-            .create_with_sync(nonce, sync)
+            .create_with_sync(nonce, RequestBudget::default(), sync)
     }
 
     /// Resume a staging job with a fresh authenticated attempt nonce.
@@ -220,8 +224,19 @@ impl LockedReceiverParent<'_> {
         request: &Binding<'_>,
         nonce: u128,
     ) -> Result<Coordinator<impl StageStore + PublicationStore + '_>, RecoveryError> {
+        self.resume_with_request_budget(request, nonce, RequestBudget::default())
+    }
+
+    pub(super) fn resume_with_request_budget(
+        &self,
+        request: &Binding<'_>,
+        nonce: u128,
+        budget: RequestBudget,
+    ) -> Result<Coordinator<impl StageStore + PublicationStore + '_>, RecoveryError> {
         let (store, map, generation) = self.resume_with_sync(request, File::sync_all)?;
-        Ok(Coordinator::new(store, map, generation, nonce))
+        Ok(Coordinator::with_request_budget(
+            store, map, generation, nonce, budget,
+        ))
     }
 
     pub(super) fn resume_with_sync(

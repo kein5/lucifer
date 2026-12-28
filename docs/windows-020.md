@@ -78,6 +78,15 @@ the same codes as in a new push.
 For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.
+
+For multiple pulls in one Windows process, call `with_request_budget` on
+each `NewPull` or `ResumePull` before starting the transfer. Pass clones of
+the same `RequestBudget` to share eight outstanding chunk requests. If no
+slot is free, the receiver can return `Full` after saving the start record
+and creating the stage. Reopen the job and resume with the same budget.
+The single-file CLI uses an independent budget. Separate SSH agents do
+not share slots.
+
 On Windows, `PreparedPush::transfer_over_ssh` starts a fresh push and returns
 the locked job even if the transfer fails after the start record. It saves
 the plan and the start record only after HELD. TAKN leaves the job unstarted
