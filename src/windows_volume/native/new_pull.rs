@@ -6,7 +6,7 @@ use crate::{
     push_binding::Principals,
     recovery::{
         checkpoint::{
-            batch::{Attempt, ReceiveError},
+            batch::{Attempt, ReceiveError, RequestBudget},
             publication::StdioError,
         },
         reconcile::{Binding, Direction},
@@ -18,6 +18,7 @@ use std::io::{self, Read, Write};
 #[must_use = "dropping the new pull releases the index lock"]
 pub struct NewPull<'j, 'r> {
     job: PendingJob<'j>,
+    budget: RequestBudget,
     attempt: Attempt,
     destination: &'r WindowsPullDestination,
     alias: &'r str,
@@ -79,6 +80,7 @@ impl<'j> PendingJob<'j> {
         Ok(NewPull {
             attempt: self.new_attempt().map_err(NewPullError::Index)?,
             job: self,
+            budget: RequestBudget::default(),
             destination,
             alias,
             principals,
@@ -89,6 +91,12 @@ impl<'j> PendingJob<'j> {
 }
 
 impl<'j> NewPull<'j, '_> {
+    /// Share the batch's eight outstanding request slots with other pulls in this process.
+    pub fn with_request_budget(mut self, budget: RequestBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
     pub fn attempt(&self) -> Attempt {
         self.attempt
     }
@@ -204,7 +212,7 @@ impl<'j> NewPull<'j, '_> {
             .and_then(|()| self.job.record_start_locked())
             .map_err(NewPullError::Start)?;
         admitted
-            .create_receiver(attempt.nonce)
+            .create_receiver(attempt.nonce, self.budget.clone())
             .map_err(NewPullError::Create)?
             .receive_all(&manifest, &mut *input, &mut *output)
             .map_err(NewPullError::Receive)?
