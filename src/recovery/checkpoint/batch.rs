@@ -219,14 +219,16 @@ impl<S: StageStore> Batch<'_, S> {
         policy: Option<(usize, mpsc::SyncSender<()>)>,
     ) -> Result<(), ReceiveError> {
         let layout = shared.lock().unwrap().manifest.layout();
-        let mut indices = 0..layout.count();
+        let mut next_index = 0;
         let mut next = || {
             let mut batch = shared.lock().unwrap();
-            let Some(index) = indices.find(|&i| !batch.receiver.map.has(i)) else {
+            let Some(index) = (next_index..layout.count()).find(|&i| !batch.receiver.map.has(i))
+            else {
                 return Ok(None);
             };
             let attempt = batch.receiver.attempt();
             let request = batch.request(attempt, index).map_err(ReceiveError::Batch)?;
+            next_index = index + 1;
             drop(batch);
             chunk::request(&mut output, request).map_err(ReceiveError::Transport)?;
             Ok::<_, ReceiveError>(Some(request))
@@ -265,7 +267,11 @@ impl<S: StageStore> Batch<'_, S> {
                 let _ = wake.try_send(());
             }
             drop(batch);
-            current = ahead.unwrap_or_else(&mut next)?;
+            current = match ahead {
+                // The current reply is now durable and its shared slot is free to compete for.
+                None | Some(Err(ReceiveError::Batch(Error::Full))) => next()?,
+                Some(result) => result?,
+            };
         }
         Ok(())
     }
@@ -642,6 +648,64 @@ mod tests {
             chunk::serve(&frame[..], &mut bytes, &mut sender).unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn prefetch_finishes_with_one_shared_slot_left() {
+        let budget = RequestBudget::default();
+        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
+        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap();
+        let other = Manifest::parse(&encoded, None).unwrap();
+        let mut busy = sharing(&other, &budget);
+        let mut batch = busy.batch(&other).unwrap();
+        for index in 0..7 {
+            batch.request(ATTEMPT, index).unwrap();
+        }
+
+        let data = vec![7; CHUNK_SIZE as usize + 1];
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let encoded = plan(&mut &data[..], layout, None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let frames = replies(&data, &manifest);
+        let mut failing = sharing(&manifest, &budget);
+        failing.store.fail_sync = true;
+        let mut input = &frames[..];
+        let mut output = Vec::new();
+        assert!(matches!(
+            failing.receive_prefetched(&manifest, &mut input, &mut output, STREAM_BATCH),
+            Err(ReceiveError::Checkpoint(e)) if e.kind() == io::ErrorKind::StorageFull
+        ));
+        let mut first = Vec::new();
+        chunk::request(
+            &mut first,
+            Request {
+                attempt: ATTEMPT,
+                number: 1,
+                index: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(output, first);
+
+        let mut input = &frames[..];
+        let complete = sharing(&manifest, &budget)
+            .receive_prefetched(&manifest, &mut input, io::sink(), STREAM_BATCH)
+            .unwrap();
+        assert!(input.is_empty());
+        assert_eq!(complete.store.logged, [0, 1]);
+        assert_eq!(complete.store.data.into_inner(), data);
+        batch.request(ATTEMPT, 7).unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            sharing(&manifest, &budget).receive_prefetched(
+                &manifest,
+                io::empty(),
+                &mut output,
+                STREAM_BATCH
+            ),
+            Err(ReceiveError::Batch(Error::Full))
+        ));
+        assert!(output.is_empty());
     }
 
     #[test]
