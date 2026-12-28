@@ -13,6 +13,10 @@ requires an explicit list and existing parent directories.
 Run two files concurrently by default. Each file uses a separate
 connection. All files share eight payload slots.
 
+Decision set 641 rejects a batch if the same relative name appears twice.
+For example, `["photos/a.jpg", "b", "photos/a.jpg"]` fails at index 2
+with the name `photos/a.jpg`. No transfer starts, including for `b`.
+
 Decision set 627 settles two rules for a validated batch:
 
 - A failure stops only that file. Continue the other transfers and start
@@ -22,8 +26,9 @@ Decision set 627 settles two rules for a validated batch:
   nonzero code as in [the exit code contract](design.md#2-invocation-and-authorization).
   A later success cannot clear it.
 
-[The batch runner](../src/multifile.rs) applies these rules to a validated
-list. It passes a shared request budget to each transfer and returns the
+[The batch runner](../src/multifile.rs) checks the entire list before
+starting workers. On success it passes each transfer its zero-based
+input index and a shared request budget. The runner returns the
 outcomes in input order. An unknown outcome does not establish that a file
 was unpublished. The CLI does not yet parse a batch or persist its results.
 
@@ -56,6 +61,11 @@ Before joining names to either base, pass the decoded list in input order
 to [`multifile::check_relative_names`](../src/multifile.rs). It reports
 the zero-based index of the first invalid entry. For example, in
 `["photos/a.jpg", "dir/../b", "NUL"]` the error index is 1.
+A repeated name produces `NameError::Duplicate` with the exact relative
+name and the index of its first repetition. This comparison uses the full
+string, so `a/file` and `b/file` are distinct. Filesystem-specific
+conflicts still require destination checks.
+
 The check uses the single-file name rules and, on Windows, the additional
 [Windows wire rules](windows-020.md). It does not rewrite names.
 
@@ -72,8 +82,7 @@ for inspection. A pull checks its expected digest locally.
 
 Before calling `run`, the caller still needs to verify the base paths,
 filesystem limits, existing parents and destination conflicts. These
-checks do not parse `--files-from` or decide how to handle an empty list
-or repeated names.
+checks do not parse `--files-from` or decide how to handle an empty list.
 
 ## Inspecting batch sources
 

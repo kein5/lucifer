@@ -2,6 +2,8 @@
 
 use crate::recovery::checkpoint::batch::RequestBudget;
 use std::{
+    collections::HashSet,
+    fmt,
     num::NonZeroU8,
     process::ExitCode,
     sync::{Mutex, OnceLock},
@@ -10,7 +12,7 @@ use std::{
 
 /// Check destinations for new jobs only under an authorized private base directory.
 /// Returns one result per name in input order without writing or reserving paths.
-/// Callers decide how to handle duplicates and must recheck at execution time.
+/// Use [`check_relative_names`] for duplicates and recheck destinations at execution time.
 #[cfg(target_os = "linux")]
 pub fn check_new_destinations(
     root: &std::fs::File,
@@ -36,18 +38,51 @@ pub struct InvalidName {
     pub index: usize,
 }
 
-/// Check relative names in input order before calling [`run`].
-/// This lexical check leaves names unchanged and stops at the first invalid name.
-/// It does not check list size, collisions, full path length, or the filesystem.
-pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), InvalidName> {
+/// The first invalid or repeated relative name in input order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NameError {
+    Invalid(InvalidName),
+    /// The zero-based index points to the repeated occurrence.
+    Duplicate {
+        index: usize,
+        name: String,
+    },
+}
+
+impl fmt::Display for NameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(InvalidName { index }) => {
+                write!(f, "invalid relative name at index {index}")
+            }
+            Self::Duplicate { index, name } => {
+                write!(f, "duplicate relative name {name:?} at index {index}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NameError {}
+
+/// Check spelling and exact duplicates in input order without rewriting names.
+/// This does not check list size, full path length, or filesystem aliases.
+pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), NameError> {
     #[cfg(not(windows))]
     use crate::valid_name;
     #[cfg(windows)]
     use crate::windows_path::wire as valid_name;
 
+    let mut seen = HashSet::new();
     for (index, name) in names.iter().enumerate() {
-        if !valid_name(name.as_ref()) {
-            return Err(InvalidName { index });
+        let name = name.as_ref();
+        if !valid_name(name) {
+            return Err(NameError::Invalid(InvalidName { index }));
+        }
+        if !seen.insert(name) {
+            return Err(NameError::Duplicate {
+                index,
+                name: name.to_owned(),
+            });
         }
     }
     Ok(())
@@ -182,18 +217,23 @@ pub fn check_new_destinations(
         .collect()
 }
 
-/// Attempt every validated file once, with up to two independent transfers.
+/// Reject invalid or duplicate names before starting any transfers.
+/// Attempt each input index once, with up to two independent transfers.
 /// Each transfer must use the supplied budget for its chunk requests.
 /// Keep results in input order and the first failure observed by either worker.
-pub fn run<T: Sync>(files: &[T], transfer: impl Fn(&T, RequestBudget) -> Outcome + Sync) -> Report {
+pub fn run(
+    names: &[impl AsRef<str>],
+    transfer: impl Fn(usize, RequestBudget) -> Outcome + Sync,
+) -> Result<Report, NameError> {
+    check_relative_names(names)?;
     let budget = RequestBudget::default();
     let first_failure = OnceLock::new();
-    let mut outcomes = vec![None; files.len()];
-    let queue = Mutex::new(files.iter().zip(&mut outcomes));
+    let mut outcomes = vec![None; names.len()];
+    let queue = Mutex::new(outcomes.iter_mut().enumerate());
     let worker = || loop {
         let next = queue.lock().unwrap().next();
-        let Some((file, slot)) = next else { break };
-        let outcome = transfer(file, budget.clone());
+        let Some((index, slot)) = next else { break };
+        let outcome = transfer(index, budget.clone());
         match outcome {
             Outcome::Completed => {}
             Outcome::Unpublished(code)
@@ -205,18 +245,18 @@ pub fn run<T: Sync>(files: &[T], transfer: impl Fn(&T, RequestBudget) -> Outcome
         *slot = Some(outcome);
     };
     thread::scope(|scope| {
-        if files.len() > 1 {
+        if names.len() > 1 {
             // The caller drains the queue alone if a second worker cannot start.
             let _ = thread::Builder::new().spawn_scoped(scope, worker);
         }
         worker();
     });
-    Report {
+    Ok(Report {
         outcomes: outcomes.into_iter().map(Option::unwrap).collect(),
         exit: first_failure
             .into_inner()
             .map_or(ExitCode::SUCCESS, |code| ExitCode::from(code.get())),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -282,6 +322,39 @@ mod tests {
     }
 
     #[test]
+    fn first_repeated_name_stops_validation_at_its_second_occurrence() {
+        assert_eq!(
+            check_relative_names(&["a", "b", "b", "a", ".."]),
+            Err(NameError::Duplicate {
+                index: 2,
+                name: "b".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn late_duplicate_rejects_the_whole_batch_before_any_transfer() {
+        let names = ["first", "資料/春.txt", "other/春.txt", "資料/春.txt"].map(String::from);
+        let calls = AtomicUsize::new(0);
+        let result = run(&names, |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Completed
+        });
+        assert_eq!(calls.into_inner(), 0);
+        let Err(error) = result else {
+            panic!("duplicate batch accepted")
+        };
+        assert_eq!(
+            error,
+            NameError::Duplicate {
+                index: 3,
+                name: "資料/春.txt".into(),
+            }
+        );
+        assert!(error.to_string().contains("資料/春.txt"));
+    }
+
+    #[test]
     fn batch_names_report_the_first_invalid_position() {
         for invalid in [
             "",
@@ -303,17 +376,17 @@ mod tests {
             let names = ["first", invalid, "../later"];
             assert_eq!(
                 check_relative_names(&names),
-                Err(InvalidName { index: 1 }),
+                Err(NameError::Invalid(InvalidName { index: 1 })),
                 "{invalid:?}"
             );
         }
         assert_eq!(
             check_relative_names(&["..", "ok"]),
-            Err(InvalidName { index: 0 })
+            Err(NameError::Invalid(InvalidName { index: 0 }))
         );
         assert_eq!(
             check_relative_names(&["a", "b", "c/.."]),
-            Err(InvalidName { index: 2 })
+            Err(NameError::Invalid(InvalidName { index: 2 }))
         );
     }
 
@@ -329,7 +402,7 @@ mod tests {
         ] {
             assert_eq!(
                 check_relative_names(&["ok", invalid]),
-                Err(InvalidName { index: 1 }),
+                Err(NameError::Invalid(InvalidName { index: 1 })),
                 "{invalid:?}"
             );
         }
@@ -345,7 +418,7 @@ mod tests {
             [Completed, Completed, unknown],
             [unknown, unknown, unknown],
         ] {
-            let report = run(&files, |file, _| *file);
+            let report = run(&["a", "b", "c"], |i, _| files[i]).unwrap();
             assert_eq!(
                 report.exit_code(),
                 ExitCode::from(if files.contains(&unknown) { 4 } else { 0 })
@@ -364,10 +437,11 @@ mod tests {
             Completed,
             Completed,
         ];
-        let report = run(&[0, 1, 2, 3, 4], |&i, _| {
+        let report = run(&["a", "b", "c", "d", "e"], |i, _| {
             calls[i].fetch_add(1, Ordering::Relaxed);
             files[i]
-        });
+        })
+        .unwrap();
         assert_eq!(calls.map(AtomicUsize::into_inner), [1; 5]);
         assert_eq!(report.outcomes(), files);
         assert_ne!(report.exit_code(), ExitCode::SUCCESS);
@@ -380,7 +454,7 @@ mod tests {
         let receive = Mutex::new(receive);
         let conflict = Unpublished(NonZeroU8::new(6).unwrap());
         let unknown = Unknown(NonZeroU8::new(4).unwrap());
-        let report = run(&[0, 1, 2], |&index, _| match index {
+        let report = run(&["a", "b", "c"], |index, _| match index {
             0 => {
                 receive
                     .lock()
@@ -394,7 +468,8 @@ mod tests {
                 send.send(()).unwrap();
                 Completed
             }
-        });
+        })
+        .unwrap();
         assert_eq!(report.outcomes(), [unknown, conflict, Completed]);
         assert_eq!(report.exit_code(), ExitCode::from(6));
     }
@@ -409,7 +484,7 @@ mod tests {
             Unknown(code),
             Unpublished(NonZeroU8::new(6).unwrap()),
         ];
-        let report = run(&files, |file, _| *file);
+        let report = run(&["a", "b", "c", "d", "e"], |i, _| files[i]).unwrap();
         assert_eq!(report.failed_only_indices().collect::<Vec<_>>(), [1, 4]);
         assert_eq!(report.outcomes(), files);
     }
@@ -418,7 +493,7 @@ mod tests {
     fn failed_only_can_be_empty_even_when_the_batch_failed() {
         let code = NonZeroU8::new(4).unwrap();
         let files = [Unknown(code), Completed, PublishedUncertain(code)];
-        let report = run(&files, |file, _| *file);
+        let report = run(&["a", "b", "c"], |i, _| files[i]).unwrap();
         assert_eq!(report.failed_only_indices().next(), None);
         assert_eq!(report.exit_code(), ExitCode::from(4));
     }
