@@ -31,6 +31,20 @@ Keep the principals and file order fixed for `--resume-batch`.
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.
 
+## Checking relative names
+
+Before joining names to either base, pass the decoded list in input order
+to [`multifile::check_relative_names`](../src/multifile.rs). It reports
+the zero-based index of the first invalid entry. For example, in
+`["photos/a.jpg", "dir/../b", "NUL"]` the error index is 1.
+The check uses the single-file name rules and, on Windows, the additional
+[Windows wire rules](windows-020.md). It does not rewrite names.
+
+This checks spelling only. Before calling `run`, the caller still needs
+to check the complete paths at both endpoints, verify existing parents
+and detect destination conflicts. The helper does not parse `--files-from`
+or decide how to handle an empty list or repeated names.
+
 ## Shared request limit
 
 Pass clones of one [`RequestBudget`](../src/recovery/checkpoint/batch.rs)
