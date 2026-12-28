@@ -106,6 +106,17 @@ pub enum Outcome {
     Unknown(NonZeroU8),
 }
 
+/// Compare the saved batch with the current request before filtering for `--failed-only`.
+/// Both authenticated principals and the full list of validated relative names
+/// must match exactly, in their original roles and input order.
+/// This comparison neither authorizes a transfer nor persists a record.
+#[derive(Eq, PartialEq)]
+pub struct ResumeIdentity<'a> {
+    pub initiator: &'a [u8],
+    pub agent: &'a [u8],
+    pub names: &'a [&'a str],
+}
+
 pub struct Report {
     outcomes: Vec<Outcome>,
     exit: ExitCode,
@@ -174,6 +185,45 @@ mod tests {
     use super::*;
     use Outcome::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn resume_requires_both_principals_and_the_full_ordered_list() {
+        let saved = ResumeIdentity {
+            initiator: b"local",
+            agent: b"remote",
+            names: &["a", "dir/b"],
+        };
+        let first = String::from("a");
+        let current = ResumeIdentity {
+            initiator: b"local",
+            agent: b"remote",
+            names: &[&first, "dir/b"],
+        };
+        assert!(saved == current);
+        assert!(
+            saved
+                != ResumeIdentity {
+                    initiator: b"other",
+                    ..current
+                }
+        );
+        assert!(
+            saved
+                != ResumeIdentity {
+                    agent: b"other",
+                    ..current
+                }
+        );
+        for names in [
+            &["dir/b", "a"][..],
+            &["dir/b"],
+            &["a"],
+            &["a", "dir/b", "c"],
+            &["a", "dir/B"],
+        ] {
+            assert!(saved != ResumeIdentity { names, ..current });
+        }
+    }
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]

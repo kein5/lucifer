@@ -33,7 +33,14 @@ positions of `Unpublished` files in the original input order. Neither
 A failed batch can therefore have no retry candidates. Selecting files
 does not change the report or start a transfer.
 
-Keep the principals and file order fixed for `--resume-batch`.
+For `--resume-batch`, compare the saved and current
+[`ResumeIdentity`](../src/multifile.rs) before selecting failed files.
+Both authenticated principals must match in their original roles. Compare
+the full validated list of relative names in order, including completed
+files. For example, if only `b` failed in `[a, b]`, neither `[b]` nor
+`[b, a]` matches the original batch. A match still requires authorization
+and each job's recovery checks.
+
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.
 
