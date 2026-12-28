@@ -219,14 +219,16 @@ impl<S: StageStore> Batch<'_, S> {
         policy: Option<(usize, mpsc::SyncSender<()>)>,
     ) -> Result<(), ReceiveError> {
         let layout = shared.lock().unwrap().manifest.layout();
-        let mut indices = 0..layout.count();
+        let mut next_index = 0;
         let mut next = || {
             let mut batch = shared.lock().unwrap();
-            let Some(index) = indices.find(|&i| !batch.receiver.map.has(i)) else {
+            let Some(index) = (next_index..layout.count()).find(|&i| !batch.receiver.map.has(i))
+            else {
                 return Ok(None);
             };
             let attempt = batch.receiver.attempt();
             let request = batch.request(attempt, index).map_err(ReceiveError::Batch)?;
+            next_index = index + 1;
             drop(batch);
             chunk::request(&mut output, request).map_err(ReceiveError::Transport)?;
             Ok::<_, ReceiveError>(Some(request))
@@ -246,7 +248,11 @@ impl<S: StageStore> Batch<'_, S> {
             // At full capacity defer lookahead until the checkpoint frees its slots.
             let prefetch = policy.is_some() && batch.pending.len() + 1 < MAX_BATCH;
             drop(batch);
-            let ahead = prefetch.then(&mut next);
+            let ahead = match prefetch.then(&mut next) {
+                // Receiving the current reply frees a shared slot. Retry the same index then.
+                Some(Err(ReceiveError::Batch(Error::Full))) => None,
+                other => other,
+            };
             let mut batch = shared.lock().unwrap();
             batch
                 .receive(request, &bytes)
@@ -669,6 +675,17 @@ mod tests {
         assert_eq!(complete.store.logged, [0, 1]);
         assert_eq!(complete.store.data.into_inner(), data);
         batch.request(ATTEMPT, 7).unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            sharing(&manifest, &budget).receive_prefetched(
+                &manifest,
+                io::empty(),
+                &mut output,
+                STREAM_BATCH
+            ),
+            Err(ReceiveError::Batch(Error::Full))
+        ));
+        assert!(output.is_empty());
     }
 
     #[test]
