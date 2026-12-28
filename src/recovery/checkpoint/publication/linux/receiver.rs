@@ -362,7 +362,12 @@ mod tests {
 
     #[test]
     fn recovered_files_share_eight_requests_and_release_them_on_drop() -> io::Result<()> {
-        use crate::{layout::CHUNK_SIZE, recovery::checkpoint::batch::Error};
+        use crate::{
+            initiator::{AuthenticatedPull, PendingJob, ResumePullError, StartedPull},
+            layout::CHUNK_SIZE,
+            manifest::wire,
+            recovery::checkpoint::batch::Error,
+        };
 
         let local = LocalDir::create("recovery-budget")?;
         let root = File::open(&local.0)?;
@@ -411,6 +416,44 @@ mod tests {
         for index in 1..8 {
             b.request(right, index).unwrap();
         }
+
+        let pull = || AuthenticatedPull {
+            initiator: b"client",
+            agent: b"server",
+            source: b"source",
+            expected: None,
+        };
+        let target = || RootedDestination::open(&root, "third");
+        let pending = PendingJob::open(&root, b"pull\0server:source\0third")?;
+        let attempt = pending.new_attempt()?;
+        let mut input = Vec::new();
+        wire::write(&mut input, attempt, 2, &manifest)?;
+        let interrupted = pull()
+            .receive_over_stdio(
+                pending,
+                attempt,
+                target()?,
+                &mut input.as_slice(),
+                &mut io::sink(),
+            )
+            .unwrap();
+        assert!(interrupted.transfer.is_err());
+        let StartedPull::Resume(resume) = pull()
+            .recover_started_with_request_budget(&interrupted.pending, target()?, budget)
+            .unwrap()
+        else {
+            panic!("expected a resumable stage")
+        };
+        input.clear();
+        wire::write(&mut input, resume.attempt(), 2, &manifest)?;
+        let mut output = Vec::new();
+        assert!(matches!(
+            resume.receive_over_stdio(&mut input.as_slice(), &mut output),
+            Err(ResumePullError::Receive(ReceiveNewError::Receive(
+                ReceiveError::Batch(Error::Full)
+            )))
+        ));
+        assert!(output.is_empty());
         Ok(())
     }
 

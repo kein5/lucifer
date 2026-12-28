@@ -1642,13 +1642,8 @@ fn resume_pull(expected: Option<lucifer_xfer::manifest::Digest>) {
 
     for (bytes, confirm) in [(b"xyz", true), (b"abc", false), (b"abc", true)] {
         let pending = open();
-        let started = match expected {
-            Some(_) => {
-                pull().recover_started_with_request_budget(&pending, target(), Default::default())
-            }
-            None => pull().recover_started(&pending, target()),
-        };
-        let StartedPull::Resume(resume) = started.unwrap() else {
+        let StartedPull::Resume(resume) = pull().recover_started(&pending, target()).unwrap()
+        else {
             panic!("missing source confirmation");
         };
         let next = resume.attempt();
