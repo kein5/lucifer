@@ -40,9 +40,16 @@ for all files in a batch. The ninth outstanding request returns
 receiver processes a matching reply, even if verification or writing fails.
 Drop a stopped coordinator promptly to release its remaining slots.
 
-`Coordinator::new` and `LinuxStore::recover` still use a separate budget
-per file. The request limit alone does not bound transport buffers or
-schedule files.
+For a Linux pull that has already started, pass the runner's budget to
+[`AuthenticatedPull::recover_started_with_request_budget`](../src/initiator.rs).
+If the file needs more data, [`LinuxStore::recover_with_request_budget`](../src/recovery/checkpoint/publication/linux.rs)
+uses those same slots after checking the journal and stage. Confirming
+an existing receipt needs no chunk requests.
+
+The single-file entry points still allocate independent budgets. The CLI
+does not yet connect the runner to transfers. New Linux transfers and
+Windows transfers still need shared slots. The request limit alone does
+not bound transport buffers or schedule files.
 
 ## What a caller can run at `7012ba4`
 

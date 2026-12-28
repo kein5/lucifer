@@ -9,7 +9,7 @@ use super::{
 };
 use crate::recovery::{
     checkpoint::{
-        batch::{ReceiveError, STREAM_BATCH},
+        batch::{ReceiveError, RequestBudget, STREAM_BATCH},
         publication::{
             StdioError,
             journal_io::{
@@ -124,12 +124,30 @@ pub fn recover_staging<'a>(
     manifest: &Manifest<'_>,
     nonce: u128,
 ) -> Result<super::Coordinator<LinuxStore<DiskJournal<'a>>>, super::RecoveryError> {
+    recover_staging_with_request_budget(
+        destination,
+        request,
+        manifest,
+        nonce,
+        RequestBudget::default(),
+    )
+}
+
+/// Reopen as in [`recover_staging`] using the batch's shared request slots.
+pub fn recover_staging_with_request_budget<'a>(
+    destination: RootedDestination<'_>,
+    request: Binding<'a>,
+    manifest: &Manifest<'_>,
+    nonce: u128,
+    budget: RequestBudget,
+) -> Result<super::Coordinator<LinuxStore<DiskJournal<'a>>>, super::RecoveryError> {
     destination.validate_binding(&request)?;
-    LinuxStore::recover(
+    LinuxStore::recover_with_request_budget(
         destination.into_parent(),
         &request,
         manifest,
         nonce,
+        budget,
         |file| DiskJournal::reopen(file, request),
     )
 }
@@ -341,6 +359,103 @@ mod tests {
         recovery::{journal, reconcile::Direction},
     };
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn recovered_files_share_eight_requests_and_release_them_on_drop() -> io::Result<()> {
+        use crate::{
+            initiator::{AuthenticatedPull, PendingJob, ResumePullError, StartedPull},
+            layout::CHUNK_SIZE,
+            manifest::wire,
+            recovery::checkpoint::batch::Error,
+        };
+
+        let local = LocalDir::create("recovery-budget")?;
+        let root = File::open(&local.0)?;
+        let parent = *RootedDestination::open(&root, "first")?.parent_id();
+        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
+        let canonical = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let budget = RequestBudget::default();
+        let reopen = |job, final_name| {
+            let request = Binding {
+                job,
+                final_name,
+                direction: Direction::Pull,
+                parent: &parent,
+                ..fixture_binding(&manifest)
+            };
+            let destination = || RootedDestination::open(&root, final_name).unwrap();
+            let admitted = AdmittedJob::check(destination(), request, &canonical).unwrap();
+            let interrupted = admitted.receive_over_stdio(90, 3, &mut io::empty(), &mut io::sink());
+            assert!(
+                matches!(interrupted, Err(ReceiveNewError::Receive(ReceiveError::Transport(e)))
+                if e.kind() == io::ErrorKind::UnexpectedEof)
+            );
+            recover_staging_with_request_budget(
+                destination(),
+                request,
+                &manifest,
+                91,
+                budget.clone(),
+            )
+            .unwrap()
+        };
+        let mut first = reopen(7, "first");
+        let mut second = reopen(8, "second");
+        let mut a = first.batch(&manifest).unwrap();
+        let mut b = second.batch(&manifest).unwrap();
+        let left = Attempt { job: 7, nonce: 91 };
+        let right = Attempt { job: 8, nonce: 91 };
+        for index in 0..7 {
+            a.request(left, index).unwrap();
+        }
+        b.request(right, 0).unwrap();
+        assert!(matches!(b.request(right, 1), Err(Error::Full)));
+        drop(a);
+        drop(first);
+        for index in 1..8 {
+            b.request(right, index).unwrap();
+        }
+
+        let pull = || AuthenticatedPull {
+            initiator: b"client",
+            agent: b"server",
+            source: b"source",
+            expected: None,
+        };
+        let target = || RootedDestination::open(&root, "third");
+        let pending = PendingJob::open(&root, b"pull\0server:source\0third")?;
+        let attempt = pending.new_attempt()?;
+        let mut input = Vec::new();
+        wire::write(&mut input, attempt, 2, &manifest)?;
+        let interrupted = pull()
+            .receive_over_stdio(
+                pending,
+                attempt,
+                target()?,
+                &mut input.as_slice(),
+                &mut io::sink(),
+            )
+            .unwrap();
+        assert!(interrupted.transfer.is_err());
+        let StartedPull::Resume(resume) = pull()
+            .recover_started_with_request_budget(&interrupted.pending, target()?, budget)
+            .unwrap()
+        else {
+            panic!("expected a resumable stage")
+        };
+        input.clear();
+        wire::write(&mut input, resume.attempt(), 2, &manifest)?;
+        let mut output = Vec::new();
+        assert!(matches!(
+            resume.receive_over_stdio(&mut input.as_slice(), &mut output),
+            Err(ResumePullError::Receive(ReceiveNewError::Receive(
+                ReceiveError::Batch(Error::Full)
+            )))
+        ));
+        assert!(output.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn staging_repair_survives_reopen_and_allows_only_the_missing_chunk() -> io::Result<()> {
