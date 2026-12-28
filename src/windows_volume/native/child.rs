@@ -1206,6 +1206,10 @@ pub(super) mod tests {
             RootedSource::inspect_local(&scratch.0.join(r"dir\.\file.txt")),
             Err(Error::Unsupported)
         ));
+        let results = crate::multifile::inspect_sources(&root, &[r"dir\file.txt", "dir/file.txt"]);
+        assert_eq!(results.len(), 2);
+        assert!(matches!(&results[0], Err(Error::Unsupported)));
+        assert_eq!(results[1].as_ref().unwrap().size(), 8);
         drop(locked);
         let _writer = open_with(&path, FILE_WRITE_DATA).unwrap();
         assert!(matches!(

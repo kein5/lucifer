@@ -62,6 +62,18 @@ filesystem limits, existing parents and destination conflicts. These
 checks do not parse `--files-from` or decide how to handle an empty list
 or repeated names.
 
+## Inspecting batch sources
+
+On Linux and Windows, pass an authorized base directory handle and relative
+names to [`multifile::inspect_sources`](../src/multifile.rs). It returns
+one layout or source error per entry in input order. A missing or invalid
+source does not prevent inspection of later files.
+
+Inspection opens files to check access and size without reading their
+contents. It does not retain handles or verify a digest. Plan each source
+again at transfer time. For a started push with an uncertain result,
+query the destination before reopening the source.
+
 ## Shared request limit
 
 Pass clones of one [`RequestBudget`](../src/recovery/checkpoint/batch.rs)
