@@ -248,11 +248,7 @@ impl<S: StageStore> Batch<'_, S> {
             // At full capacity defer lookahead until the checkpoint frees its slots.
             let prefetch = policy.is_some() && batch.pending.len() + 1 < MAX_BATCH;
             drop(batch);
-            let ahead = match prefetch.then(&mut next) {
-                // Receiving the current reply frees a shared slot. Retry the same index then.
-                Some(Err(ReceiveError::Batch(Error::Full))) => None,
-                other => other,
-            };
+            let ahead = prefetch.then(&mut next);
             let mut batch = shared.lock().unwrap();
             batch
                 .receive(request, &bytes)
@@ -271,7 +267,11 @@ impl<S: StageStore> Batch<'_, S> {
                 let _ = wake.try_send(());
             }
             drop(batch);
-            current = ahead.unwrap_or_else(&mut next)?;
+            current = match ahead {
+                // The current reply is now durable and its shared slot is free to compete for.
+                None | Some(Err(ReceiveError::Batch(Error::Full))) => next()?,
+                Some(result) => result?,
+            };
         }
         Ok(())
     }
@@ -667,6 +667,26 @@ mod tests {
         let encoded = plan(&mut &data[..], layout, None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
         let frames = replies(&data, &manifest);
+        let mut failing = sharing(&manifest, &budget);
+        failing.store.fail_sync = true;
+        let mut input = &frames[..];
+        let mut output = Vec::new();
+        assert!(matches!(
+            failing.receive_prefetched(&manifest, &mut input, &mut output, STREAM_BATCH),
+            Err(ReceiveError::Checkpoint(e)) if e.kind() == io::ErrorKind::StorageFull
+        ));
+        let mut first = Vec::new();
+        chunk::request(
+            &mut first,
+            Request {
+                attempt: ATTEMPT,
+                number: 1,
+                index: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(output, first);
+
         let mut input = &frames[..];
         let complete = sharing(&manifest, &budget)
             .receive_prefetched(&manifest, &mut input, io::sink(), STREAM_BATCH)
