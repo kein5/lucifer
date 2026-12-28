@@ -2,6 +2,8 @@
 //! by its exact long name. Callers must retain ancestors and check permissions
 //! before using a child for transfer (docs/windows-020.md, Resolve steps 1, 3 and 4).
 
+#[cfg(windows)]
+pub(crate) use native::require_absent_beneath;
 #[cfg(all(windows, test))]
 pub(crate) use native::{serve_test_pull, serve_test_push};
 
@@ -244,7 +246,7 @@ mod native {
         require_absent_beneath(root.as_handle(), &name, account)
     }
 
-    fn require_absent_beneath(
+    pub(crate) fn require_absent_beneath(
         anchor: BorrowedHandle<'_>,
         name: &str,
         account: &Account,

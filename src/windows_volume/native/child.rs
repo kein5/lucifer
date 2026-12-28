@@ -972,6 +972,59 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn batch_destinations_check_windows_parents_and_names_without_writes() -> io::Result<()> {
+        use crate::multifile::check_new_destinations;
+        use io::ErrorKind::{AlreadyExists, InvalidInput, NotFound, PermissionDenied};
+
+        let scratch = Scratch::new("batch-destinations");
+        let account = Account::current()?;
+        let parent = scratch.0.join("dir");
+        set_acl(&scratch.0, "");
+        set_acl(&parent, "");
+        let open_base = |path: &Path| open_with(path, DIRECTORY_ACCESS | super::READ_CONTROL);
+        let root = open_base(&scratch.0)?;
+        let results = check_new_destinations(
+            &root,
+            &account,
+            &[
+                "dir/FILE.txt",
+                "new",
+                "missing/file",
+                r"dir\file",
+                "dir/NUL",
+                "dir/資料",
+            ],
+        );
+        assert_eq!(
+            results
+                .into_iter()
+                .map(|r| r.map_err(|e| e.kind()))
+                .collect::<Vec<_>>(),
+            [
+                Err(AlreadyExists),
+                Ok(()),
+                Err(NotFound),
+                Err(InvalidInput),
+                Err(InvalidInput),
+                Ok(())
+            ]
+        );
+        assert_eq!(names(&scratch.0)?, ["dir"]);
+        assert_eq!(names(&parent)?, ["file.txt"]);
+
+        fs::write(scratch.0.join("NEW"), b"late")?;
+        set_acl(&parent, "(A;;FR;;;WD)");
+        let after = check_new_destinations(&root, &account, &["dir/other", "new"]);
+        assert_eq!(after[0].as_ref().unwrap_err().kind(), PermissionDenied);
+        assert_eq!(after[1].as_ref().unwrap_err().kind(), AlreadyExists);
+        let direct = check_new_destinations(&open_base(&parent)?, &account, &["other"]);
+        assert_eq!(direct[0].as_ref().unwrap_err().kind(), PermissionDenied);
+        assert_eq!(fs::read(parent.join("file.txt"))?, b"contents");
+        assert_eq!(names(&parent)?, ["file.txt"]);
+        Ok(())
+    }
+
+    #[test]
     fn pull_inspection_requires_a_private_parent_and_leaves_no_records() -> io::Result<()> {
         use crate::windows_volume::inspect_local_destination;
 
