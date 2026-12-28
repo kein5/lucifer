@@ -108,6 +108,83 @@ mod tests {
     }
 
     #[test]
+    fn batch_destinations_report_each_conflict_without_creating_files() -> io::Result<()> {
+        use crate::multifile::check_new_destinations;
+        use io::ErrorKind::{AlreadyExists, NotFound};
+
+        let local = super::super::tests::LocalDir::create("batch-destinations")?;
+        let dir = &local.0;
+        let root = File::open(dir)?;
+        let nested = dir.join("nested");
+        fs::DirBuilder::new().mode(0o700).create(&nested)?;
+        fs::write(nested.join("taken"), b"keep")?;
+        symlink("missing", dir.join("dangling"))?;
+
+        let results = check_new_destinations(
+            &root,
+            &[
+                "nested/taken",
+                "new",
+                "missing/file",
+                "dangling",
+                "nested/資料",
+            ],
+        );
+        assert_eq!(
+            results
+                .into_iter()
+                .map(|r| r.map_err(|e| e.kind()))
+                .collect::<Vec<_>>(),
+            [
+                Err(AlreadyExists),
+                Ok(()),
+                Err(NotFound),
+                Err(AlreadyExists),
+                Ok(())
+            ]
+        );
+        assert_eq!(fs::read(nested.join("taken"))?, b"keep");
+        assert_eq!(fs::read_link(dir.join("dangling"))?, Path::new("missing"));
+        assert_eq!(fs::read_dir(dir)?.count(), 2);
+        assert_eq!(fs::read_dir(nested)?.count(), 1);
+
+        fs::write(dir.join("new"), b"late")?;
+        assert_eq!(
+            check_new_destinations(&root, &["new"])[0]
+                .as_ref()
+                .unwrap_err()
+                .kind(),
+            AlreadyExists
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_destinations_refuse_unsafe_parents_and_reserved_names() -> io::Result<()> {
+        use crate::multifile::check_new_destinations;
+        use io::ErrorKind::{InvalidInput, PermissionDenied};
+
+        let local = super::super::tests::LocalDir::create("batch-parents")?;
+        let dir = &local.0;
+        let root = File::open(dir)?;
+        symlink(".", dir.join("link"))?;
+        fs::create_dir(dir.join("shared"))?;
+        fs::set_permissions(dir.join("shared"), fs::Permissions::from_mode(0o755))?;
+        let results = check_new_destinations(
+            &root,
+            &["link/file", "shared/file", "NUL.txt", "../escape", "ok"],
+        );
+        assert_eq!(results.len(), 5);
+        assert!(results[0].is_err());
+        assert_eq!(results[1].as_ref().unwrap_err().kind(), PermissionDenied);
+        for result in &results[2..4] {
+            assert_eq!(result.as_ref().unwrap_err().kind(), InvalidInput);
+        }
+        assert!(results[4].is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn local_pull_keeps_native_parent_bytes_and_a_utf8_leaf() -> io::Result<()> {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 

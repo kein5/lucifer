@@ -111,6 +111,19 @@ not share it. The single-file entry points still allocate independent
 budgets. The CLI does not yet connect the runner to transfers. The request
 limit alone does not bound transport buffers or schedule files.
 
+## Checking new Linux destinations
+
+On the receiving side, pass an authorized private base directory and the
+relative names to [`multifile::check_new_destinations`](../src/multifile.rs).
+It returns one result per input in order. A missing parent yields
+`NotFound`. An occupied final name, including a dangling symlink, yields
+`AlreadyExists`. Later names are still checked.
+
+This check creates no directories, locks or stages. It does not reserve
+names or detect duplicates within the list. Reopen and recheck each
+destination at transfer time. For a started job, use recovery instead:
+an existing file may be evidence of a completed transfer.
+
 ## What a caller can run at `7012ba4`
 
 [The CLI](../src/main.rs) checks two operands for `push` and `pull`.

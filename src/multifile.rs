@@ -8,6 +8,28 @@ use std::{
     thread,
 };
 
+/// Check destinations for new jobs only under an authorized private base directory.
+/// Returns one result per name in input order without writing or reserving paths.
+/// Callers decide how to handle duplicates and must recheck at execution time.
+#[cfg(target_os = "linux")]
+pub fn check_new_destinations(
+    root: &std::fs::File,
+    names: &[impl AsRef<str>],
+) -> Vec<std::io::Result<()>> {
+    use crate::recovery::checkpoint::publication::linux::RootedDestination;
+
+    names
+        .iter()
+        .map(|name| {
+            let name = name.as_ref();
+            if !crate::valid_name(name) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            RootedDestination::open(root, name)?.require_absent()
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidName {
     /// Zero-based index of the first invalid name in input order.
