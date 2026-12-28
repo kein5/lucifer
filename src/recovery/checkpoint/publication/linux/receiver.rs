@@ -79,6 +79,7 @@ impl<'a> AdmittedJob<'a> {
         self,
         nonce: u128,
         completion: u64,
+        budget: RequestBudget,
         input: &mut impl io::Read,
         output: &mut impl io::Write,
     ) -> Result<(), ReceiveNewError> {
@@ -93,6 +94,7 @@ impl<'a> AdmittedJob<'a> {
             &request,
             &manifest,
             nonce,
+            budget,
             |file, name, stage| DiskJournal::initialize(file, name, stage, request, canonical),
         )
         .map_err(ReceiveNewError::Create)?;
@@ -362,12 +364,7 @@ mod tests {
 
     #[test]
     fn recovered_files_share_eight_requests_and_release_them_on_drop() -> io::Result<()> {
-        use crate::{
-            initiator::{AuthenticatedPull, PendingJob, ResumePullError, StartedPull},
-            layout::CHUNK_SIZE,
-            manifest::wire,
-            recovery::checkpoint::batch::Error,
-        };
+        use crate::{layout::CHUNK_SIZE, recovery::checkpoint::batch::Error};
 
         let local = LocalDir::create("recovery-budget")?;
         let root = File::open(&local.0)?;
@@ -386,7 +383,13 @@ mod tests {
             };
             let destination = || RootedDestination::open(&root, final_name).unwrap();
             let admitted = AdmittedJob::check(destination(), request, &canonical).unwrap();
-            let interrupted = admitted.receive_over_stdio(90, 3, &mut io::empty(), &mut io::sink());
+            let interrupted = admitted.receive_over_stdio(
+                90,
+                3,
+                RequestBudget::default(),
+                &mut io::empty(),
+                &mut io::sink(),
+            );
             assert!(
                 matches!(interrupted, Err(ReceiveNewError::Receive(ReceiveError::Transport(e)))
                 if e.kind() == io::ErrorKind::UnexpectedEof)
@@ -409,6 +412,7 @@ mod tests {
         for index in 0..7 {
             a.request(left, index).unwrap();
         }
+        check_new_push_slots(&root, &manifest, &budget, false)?;
         b.request(right, 0).unwrap();
         assert!(matches!(b.request(right, 1), Err(Error::Full)));
         drop(a);
@@ -417,27 +421,119 @@ mod tests {
             b.request(right, index).unwrap();
         }
 
+        check_new_push_slots(&root, &manifest, &budget, true)?;
+        check_new_and_resumed_pull_full(&root, &manifest, budget)
+    }
+
+    fn check_new_push_slots(
+        root: &File,
+        manifest: &Manifest<'_>,
+        budget: &RequestBudget,
+        full: bool,
+    ) -> io::Result<()> {
+        use crate::{
+            agent::{AuthenticatedPush, PushError},
+            chunk,
+            manifest::wire,
+            recovery::checkpoint::batch::{Error, Request},
+        };
+        let (job, name) = if full {
+            (10, "blocked")
+        } else {
+            (9, "available")
+        };
+        let attempt = Attempt { job, nonce: 92 };
+        let mut input = source_frame(attempt);
+        wire::write(&mut input, attempt, 2, manifest)?;
+        confirmation::write_start(&mut input, attempt, 3, manifest.id())?;
+        let mut output = Vec::new();
+        let result = AuthenticatedPush {
+            initiator: PRINCIPALS.initiator,
+            agent: PRINCIPALS.agent,
+            expected: None,
+        }
+        .receive_with_request_budget(
+            RootedDestination::open(root, name)?,
+            attempt,
+            budget.clone(),
+            &mut input.as_slice(),
+            &mut output,
+        );
+        let mut reply = output.as_slice();
+        crate::push_binding::initiate(
+            attempt,
+            PRINCIPALS,
+            b"/client/source",
+            &mut reply,
+            &mut io::sink(),
+        )?;
+        assert!(matches!(
+            confirmation::read_answer(&mut reply, attempt, 2, manifest.id())?,
+            confirmation::Answer::Held
+        ));
+        if full {
+            assert!(matches!(
+                result,
+                Err(PushError::Receive(ReceiveNewError::Receive(
+                    ReceiveError::Batch(Error::Full)
+                )))
+            ));
+            assert!(reply.is_empty());
+        } else {
+            assert!(
+                matches!(result, Err(PushError::Receive(ReceiveNewError::Receive(ReceiveError::Transport(e)))) if e.kind() == io::ErrorKind::UnexpectedEof)
+            );
+            let mut expected = Vec::new();
+            chunk::request(
+                &mut expected,
+                Request {
+                    attempt,
+                    number: 1,
+                    index: 0,
+                },
+            )?;
+            assert_eq!(reply, expected);
+        }
+        Ok(())
+    }
+
+    fn check_new_and_resumed_pull_full(
+        root: &File,
+        manifest: &Manifest<'_>,
+        budget: RequestBudget,
+    ) -> io::Result<()> {
+        use crate::{
+            initiator::{AuthenticatedPull, PendingJob, ResumePullError, StartedPull},
+            manifest::wire,
+            recovery::checkpoint::batch::Error,
+        };
         let pull = || AuthenticatedPull {
             initiator: b"client",
             agent: b"server",
             source: b"source",
             expected: None,
         };
-        let target = || RootedDestination::open(&root, "third");
-        let pending = PendingJob::open(&root, b"pull\0server:source\0third")?;
+        let target = || RootedDestination::open(root, "third");
+        let pending = PendingJob::open(root, b"pull\0server:source\0third")?;
         let attempt = pending.new_attempt()?;
         let mut input = Vec::new();
-        wire::write(&mut input, attempt, 2, &manifest)?;
+        wire::write(&mut input, attempt, 2, manifest)?;
+        let mut output = Vec::new();
         let interrupted = pull()
-            .receive_over_stdio(
+            .receive_with_request_budget(
                 pending,
                 attempt,
                 target()?,
+                budget.clone(),
                 &mut input.as_slice(),
-                &mut io::sink(),
+                &mut output,
             )
             .unwrap();
-        assert!(interrupted.transfer.is_err());
+        assert!(matches!(
+            interrupted.transfer,
+            Err(ReceiveNewError::Receive(ReceiveError::Batch(Error::Full)))
+        ));
+        assert!(output.is_empty());
         let StartedPull::Resume(resume) = pull()
             .recover_started_with_request_budget(&interrupted.pending, target()?, budget)
             .unwrap()
@@ -445,7 +541,7 @@ mod tests {
             panic!("expected a resumable stage")
         };
         input.clear();
-        wire::write(&mut input, resume.attempt(), 2, &manifest)?;
+        wire::write(&mut input, resume.attempt(), 2, manifest)?;
         let mut output = Vec::new();
         assert!(matches!(
             resume.receive_over_stdio(&mut input.as_slice(), &mut output),
@@ -593,7 +689,13 @@ mod tests {
 
         // A program that ignores the lock takes the name after the start record.
         fs::write(local.0.join("final"), b"other")?;
-        let result = admitted.receive_over_stdio(90, 3, &mut io::empty(), &mut io::sink());
+        let result = admitted.receive_over_stdio(
+            90,
+            3,
+            RequestBudget::default(),
+            &mut io::empty(),
+            &mut io::sink(),
+        );
         assert!(
             matches!(result, Err(ReceiveNewError::Create(e)) if e.kind() == io::ErrorKind::AlreadyExists)
         );

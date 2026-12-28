@@ -345,6 +345,19 @@ impl PendingJob {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<StdioOutcome<ReceiveNewError>, PullError> {
+        let (pending, admitted) = self.start_pull(binding, attempt, destination, canonical)?;
+        let transfer =
+            admitted.receive_over_stdio(attempt.nonce, 3, RequestBudget::default(), input, output);
+        Ok(StdioOutcome { pending, transfer })
+    }
+
+    fn start_pull<'a>(
+        self,
+        binding: Binding<'a>,
+        attempt: Attempt,
+        destination: RootedDestination<'_>,
+        canonical: &'a [u8],
+    ) -> Result<(Self, AdmittedJob<'a>), PullError> {
         let pending = self
             .check_new_plan(Direction::Pull, &binding, attempt, canonical)
             .map_err(PullError::Preparation)?;
@@ -355,8 +368,7 @@ impl PendingJob {
         let pending = pending
             .record_new_start(&binding, canonical)
             .map_err(PullError::Preparation)?;
-        let transfer = admitted.receive_over_stdio(attempt.nonce, 3, input, output);
-        Ok(StdioOutcome { pending, transfer })
+        Ok((pending, admitted))
     }
 
     pub fn job(&self) -> u128 {
@@ -426,6 +438,26 @@ impl AuthenticatedPull<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<StdioOutcome<ReceiveNewError>, PullError> {
+        self.receive_with_request_budget(
+            pending,
+            attempt,
+            destination,
+            RequestBudget::default(),
+            input,
+            output,
+        )
+    }
+
+    /// As in [`Self::receive_over_stdio`], sharing request slots with other files in this process.
+    pub fn receive_with_request_budget(
+        self,
+        pending: PendingJob,
+        attempt: Attempt,
+        destination: RootedDestination<'_>,
+        budget: RequestBudget,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<StdioOutcome<ReceiveNewError>, PullError> {
         let pending = pending
             .check_new_attempt(attempt)
             .map_err(PullError::Preparation)?;
@@ -445,7 +477,9 @@ impl AuthenticatedPull<'_> {
         };
         let parent = *destination.parent_id();
         let binding = self.binding(attempt.job, &parent, destination.final_name(), manifest_id);
-        pending.pull_over_stdio(binding, attempt, destination, &canonical, input, output)
+        let (pending, admitted) = pending.start_pull(binding, attempt, destination, &canonical)?;
+        let transfer = admitted.receive_over_stdio(attempt.nonce, 3, budget, input, output);
+        Ok(StdioOutcome { pending, transfer })
     }
 
     fn started_plan<'a>(
