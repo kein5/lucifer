@@ -73,15 +73,18 @@ This release implements the decisions already recorded in
 [multifile.md](multifile.md). `--batch` takes two base paths and an
 explicit list of relative names, from arguments or `--files-from`, with
 existing parent directories required. Two files run concurrently by
-default, each on its own connection, sharing eight payload slots. The
-cause of a failure decides how much stops, `--resume-batch` keeps the
+default, each on its own connection, sharing eight payload slots.
+Under decision set 627 a failure stops only that file. Other files continue,
+and any unknown outcome makes the batch exit nonzero.
+
+`--resume-batch` keeps the
 principals and file order fixed, `--failed-only` covers only failures
 known to have left the file unpublished, and batch records stay for seven
 days after resolution.
 
-The hard part is the meaning of partial failure rather than the
-parallelism: what to report and which exit code to return when some files
-end in an unknown state, and how far a rerun may proceed on its own.
+The batch record must distinguish confirmed failures before publication
+from unknown outcomes so that a retry cannot silently resend an unresolved
+file.
 
 Recursion, attribute restoration, and mirroring stay out (decision 6).
 
