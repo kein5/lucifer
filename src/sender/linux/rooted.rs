@@ -224,6 +224,27 @@ mod tests {
         ] {
             assert!(RootedSource::plan(&root, path, None).is_err(), "{path}");
         }
+        fs::write(dir.join("empty"), b"").unwrap();
+        fs::write(dir.join("NUL.txt"), b"reserved").unwrap();
+        let results = crate::multifile::inspect_sources(
+            &root,
+            &[
+                "empty",
+                "alias/data",
+                "socket",
+                "missing",
+                "NUL.txt",
+                "sub/data",
+            ],
+        );
+        assert_eq!(results.len(), 6);
+        assert_eq!(results[0].as_ref().unwrap().size(), 0);
+        assert!(matches!(&results[1], Err(Error::Io(_))));
+        assert!(matches!(&results[2], Err(Error::Unsupported)));
+        assert!(matches!(&results[3], Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+        assert!(matches!(&results[4], Err(Error::Unsupported)));
+        assert_eq!(results[5].as_ref().unwrap().size(), 3);
+
         let planned = RootedSource::plan(&root, "sub/data", None).unwrap();
         let id = crate::manifest::Manifest::parse(planned.canonical(), None)
             .unwrap()

@@ -31,6 +31,34 @@ pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), InvalidName
     Ok(())
 }
 
+/// Inspect each source under a caller-authorized root in input order.
+/// This neither reads file contents nor plans transfers. Recheck sources at
+/// execution time. Do not use this for queries about uncertain transfer results.
+#[cfg(any(target_os = "linux", windows))]
+pub fn inspect_sources(
+    root: &std::fs::File,
+    names: &[impl AsRef<str>],
+) -> Vec<Result<crate::layout::Layout, crate::sender::SourceError>> {
+    names
+        .iter()
+        .map(|name| {
+            let name = name.as_ref();
+            #[cfg(target_os = "linux")]
+            {
+                if !crate::valid_name(name) {
+                    return Err(crate::sender::SourceError::Unsupported);
+                }
+                crate::sender::linux::rooted::RootedSource::inspect(root, name)
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsHandle;
+                crate::sender::windows::RootedSource::inspect(root.as_handle(), name)
+            }
+        })
+        .collect()
+}
+
 /// The request that carries each remote name on the wire.
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
