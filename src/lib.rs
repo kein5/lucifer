@@ -13,6 +13,7 @@ pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod manifest;
+pub mod multifile;
 pub mod plan;
 #[cfg(any(target_os = "linux", windows, test))]
 pub mod push_binding;

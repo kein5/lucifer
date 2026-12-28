@@ -11,8 +11,21 @@ as arguments or supply them with `--files-from`. The first version
 requires an explicit list and existing parent directories.
 
 Run two files concurrently by default. Each file uses a separate
-connection. All files share eight payload slots. The cause of a failure
-determines which transfers stop.
+connection. All files share eight payload slots.
+
+Decision set 627 settles two rules for a validated batch:
+
+- A failure stops only that file. Continue the other transfers and start
+  queued files even after a failure or an unknown outcome.
+- Exit zero only when every file has confirmed success. Even one unknown
+  outcome makes the batch fail. Preserve the first observed cause and its
+  nonzero code as in [the exit code contract](design.md#2-invocation-and-authorization).
+  A later success cannot clear it.
+
+[The batch runner](../src/multifile.rs) applies these rules to a validated
+list. It passes a shared request budget to each transfer and returns the
+outcomes in input order. An unknown outcome does not establish that a file
+was unpublished. The CLI does not yet parse a batch or persist its results.
 
 Keep the principals and file order fixed for `--resume-batch`.
 Only failures known to have left the file unpublished qualify for
