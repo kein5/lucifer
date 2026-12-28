@@ -79,11 +79,15 @@ For a staged pull, `ResumePull::transfer_over_ssh` uses the same attempt
 for progress records, request 1 and manifest 2. It reports SSH shutdown
 separately after the receiver confirms completion.
 
-For multiple pulls in one Windows process, call `with_request_budget` on
-each `NewPull` or `ResumePull` before starting the transfer. Pass clones of
-the same `RequestBudget` to share eight outstanding chunk requests. If no
-slot is free, the receiver can return `Full` after saving the start record
-and creating the stage. Reopen the job and resume with the same budget.
+To share eight outstanding chunk requests in one Windows process, pass
+clones of the same `RequestBudget` to `with_request_budget`. For pulls,
+call it on each `NewPull` or `ResumePull`. For incoming pushes, call it on
+each `PushDestination`, including destinations reopened for a result query
+that may resume the transfer.
+
+If no slot is free, the receiver can return `Full` after the initiator
+saves the start record and the receiver creates the stage. Reopen the job
+and resume with the same budget once slots are available.
 The single-file CLI uses an independent budget. Separate SSH agents do
 not share slots.
 

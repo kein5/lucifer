@@ -53,10 +53,19 @@ If the file needs more data, [`LinuxStore::recover_with_request_budget`](../src/
 uses those same slots after checking the journal and stage. Confirming
 an existing receipt needs no chunk requests.
 
+For a started Linux push, pass the budget to
+[`AuthenticatedPush::answer_query_with_request_budget`](../src/agent.rs).
+Only a resume needs chunk requests. A result query alone uses no slots.
+
+On Windows, call `with_request_budget` on each
+[`NewPull`](../src/windows_volume/native/new_pull.rs),
+[`ResumePull`](../src/windows_volume.rs) or
+[`PushDestination`](../src/windows_volume/native/agent_push.rs).
+Use the same budget for a new push and any destination reopened for retry.
+
 The budget spans receivers in one process only. Separate SSH agents do
 not share it. The single-file entry points still allocate independent
-budgets. Windows receivers and resumed Linux pushes still need shared
-slots. The CLI does not yet connect the runner to transfers. The request
+budgets. The CLI does not yet connect the runner to transfers. The request
 limit alone does not bound transport buffers or schedule files.
 
 ## What a caller can run at `7012ba4`
