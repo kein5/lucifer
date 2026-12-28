@@ -9,14 +9,14 @@ use crate::push_binding::{self, Principals};
 use crate::recovery::{
     checkpoint::{
         Coordinator,
-        batch::Attempt,
+        batch::{Attempt, RequestBudget},
         publication::{
             Completion,
             linux::{
                 FinishError, LinuxStore, RootedDestination,
                 receiver::{
                     AdmittedJob, DiskJournal, ReceiveNewError, check_publication, confirm_receipt,
-                    receive_and_commit, recover_staging,
+                    receive_and_commit, recover_staging_with_request_budget,
                 },
             },
         },
@@ -493,6 +493,16 @@ impl AuthenticatedPull<'_> {
         pending: &'a PendingJob,
         destination: RootedDestination<'_>,
     ) -> Result<StartedPull<'a>, FinishError> {
+        self.recover_started_with_request_budget(pending, destination, RequestBudget::default())
+    }
+
+    /// As in [`Self::recover_started`], using the request budget supplied by the batch runner.
+    pub fn recover_started_with_request_budget<'a>(
+        &self,
+        pending: &'a PendingJob,
+        destination: RootedDestination<'_>,
+        budget: RequestBudget,
+    ) -> Result<StartedPull<'a>, FinishError> {
         let plan = self.started_plan(pending, &destination)?;
         let nonce = pending.new_attempt()?.nonce;
         if let Some(completion) =
@@ -500,15 +510,19 @@ impl AuthenticatedPull<'_> {
         {
             return Ok(StartedPull::Completed(completion));
         }
-        let receiver =
-            recover_staging(destination, plan.binding, &plan.manifest, nonce).map_err(|error| {
-                match error {
-                    crate::recovery::RecoveryError::Binding(_) => {
-                        FinishError::Io(io::ErrorKind::AlreadyExists.into())
-                    }
-                    crate::recovery::RecoveryError::Io(error) => FinishError::Io(error),
-                }
-            })?;
+        let receiver = recover_staging_with_request_budget(
+            destination,
+            plan.binding,
+            &plan.manifest,
+            nonce,
+            budget,
+        )
+        .map_err(|error| match error {
+            crate::recovery::RecoveryError::Binding(_) => {
+                FinishError::Io(io::ErrorKind::AlreadyExists.into())
+            }
+            crate::recovery::RecoveryError::Io(error) => FinishError::Io(error),
+        })?;
         Ok(StartedPull::Resume(Box::new(ResumedPull {
             receiver,
             manifest: plan.manifest,

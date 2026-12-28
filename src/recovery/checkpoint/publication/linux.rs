@@ -14,7 +14,7 @@ use crate::{
     manifest::Manifest,
     recovery::{
         self, RecoveryError,
-        checkpoint::batch::{Attempt, StageStore},
+        checkpoint::batch::{Attempt, RequestBudget, StageStore},
         reconcile::{Action, Binding, BindingError, Record, reconcile},
     },
 };
@@ -187,6 +187,25 @@ impl<J: ReplayJournal> LinuxStore<J> {
         attempt_nonce: u128,
         load: impl FnOnce(File) -> Result<J, RecoveryError>,
     ) -> Result<Coordinator<Self>, RecoveryError> {
+        Self::recover_with_request_budget(
+            parent,
+            request,
+            manifest,
+            attempt_nonce,
+            RequestBudget::default(),
+            load,
+        )
+    }
+
+    /// As in [`Self::recover`], sharing outstanding requests with the other files in a batch.
+    pub fn recover_with_request_budget(
+        parent: File,
+        request: &Binding<'_>,
+        manifest: &Manifest<'_>,
+        attempt_nonce: u128,
+        budget: RequestBudget,
+        load: impl FnOnce(File) -> Result<J, RecoveryError>,
+    ) -> Result<Coordinator<Self>, RecoveryError> {
         let mut store = Self::resume(parent, request.final_name, request.job, |file| {
             let journal = load(file)?;
             journal
@@ -218,7 +237,13 @@ impl<J: ReplayJournal> LinuxStore<J> {
         // Recheck the files after the correction sync before exposing the plan.
         store.check_locked_files()?;
         require_absent(&store.parent, &store.destination)?;
-        Ok(Coordinator::new(store, map, generation, attempt_nonce))
+        Ok(Coordinator::with_request_budget(
+            store,
+            map,
+            generation,
+            attempt_nonce,
+            budget,
+        ))
     }
 }
 
