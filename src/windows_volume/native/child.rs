@@ -908,6 +908,10 @@ fn query<T: HandleInfo>(file: BorrowedHandle<'_>) -> io::Result<T> {
 pub(super) mod tests {
     use super::{ChildKind, open_child};
     use crate::{
+        recovery::checkpoint::{
+            Coordinator,
+            batch::{RequestBudget, StageStore},
+        },
         windows_account::Account,
         windows_volume::{SourceStamp, StageFile, create_private_file, recheck_final},
     };
@@ -4560,35 +4564,29 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn new_and_resumed_pulls_share_request_slots() -> io::Result<()> {
-        use super::super::{LockedReceiverParent, NewPullError, ProfilePath, ResumePullError};
+    fn eight_chunk_manifest() -> Vec<u8> {
+        use crate::layout::{CHUNK_SIZE, Layout};
+        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
+        crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap()
+    }
+
+    fn occupy_request_slots<'a>(
+        held: &'a super::super::LockedReceiverParent<'_>,
+        encoded: &'a [u8],
+        budget: RequestBudget,
+    ) -> io::Result<Coordinator<impl StageStore + 'a>> {
         use crate::{
-            chunk,
-            job_format::{Retry, WindowsPullDestination},
-            layout::{CHUNK_SIZE, Layout},
-            manifest::{self, Manifest, wire},
-            push_binding::Principals,
+            manifest::Manifest,
             recovery::{
-                checkpoint::batch::{Attempt, Error, ReceiveError, Request, RequestBudget},
+                checkpoint::batch::Attempt,
                 reconcile::{Binding, Direction},
             },
         };
-        let account = Account::current()?;
-        let budget = RequestBudget::default();
-        let (_busy, anchor) = new_receiver_fixture("budget-busy", &account)?;
-        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
-        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
-        let encoded = manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap();
-        let manifest = Manifest::parse(&encoded, None).unwrap();
-        let principals = Principals {
-            initiator: b"alice",
-            agent: b"server",
-        };
+        let manifest = Manifest::parse(encoded, None).unwrap();
         let request = Binding {
             job: 1,
-            initiator: principals.initiator,
-            agent: principals.agent,
+            initiator: b"alice",
+            agent: b"server",
             direction: Direction::Pull,
             source: b"busy",
             parent: held.parent_id(),
@@ -4602,13 +4600,37 @@ pub(super) mod tests {
             nonce: 42,
         };
         let mut busy = held
-            .admit(&request, &encoded)?
-            .create_receiver(attempt.nonce, budget.clone())?;
+            .admit(&request, encoded)?
+            .create_receiver(attempt.nonce, budget)?;
         let mut batch = busy.batch(&manifest).unwrap();
         for index in 0..8 {
             batch.request(attempt, index).unwrap();
         }
         drop(batch);
+        Ok(busy)
+    }
+
+    #[test]
+    fn new_and_resumed_pulls_share_request_slots() -> io::Result<()> {
+        use super::super::{LockedReceiverParent, NewPullError, ProfilePath, ResumePullError};
+        use crate::{
+            chunk,
+            job_format::{Retry, WindowsPullDestination},
+            manifest::{Manifest, wire},
+            push_binding::Principals,
+            recovery::checkpoint::batch::{Error, ReceiveError, Request},
+        };
+        let account = Account::current()?;
+        let budget = RequestBudget::default();
+        let (_busy, anchor) = new_receiver_fixture("budget-busy", &account)?;
+        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        let encoded = eight_chunk_manifest();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let busy = occupy_request_slots(&held, &encoded, budget.clone())?;
 
         let (scratch, root) = new_receiver_fixture("budget-pull", &account)?;
         let canonical = scratch.0.canonicalize()?;
@@ -5756,14 +5778,14 @@ pub(super) mod tests {
 
     #[test]
     fn agent_answers_a_push_query_and_resumes_only_a_staged_push() -> io::Result<()> {
-        use super::super::{ProfilePath, QueryPushError, ReceivePushError};
+        use super::super::{LockedReceiverParent, ProfilePath, QueryPushError, ReceivePushError};
         use crate::{
             account_format::Access,
             manifest::{Manifest, wire},
             push_binding::{self, Principals, PushBinding},
             recovery::{
                 checkpoint::{
-                    batch::Attempt,
+                    batch::{Attempt, Error, ReceiveError},
                     confirmation::{self, QueryResult},
                     publication,
                 },
@@ -5786,12 +5808,14 @@ pub(super) mod tests {
             initiator: &ids.initiator,
             agent: &ids.agent,
         };
+        let budget = RequestBudget::default();
         let open = |name: &'static str| {
             chain
                 .open_push_root(&account)
                 .unwrap()
                 .unwrap()
                 .destination(name)
+                .map(|d| d.with_request_budget(budget.clone()))
         };
         let plan_source = || RootedSource::plan(local.as_handle(), "dir/file.txt", None).unwrap();
         let digest = *blake3::hash(b"contents").as_bytes();
@@ -5855,13 +5879,25 @@ pub(super) mod tests {
             let start = Attempt { job, nonce: 6 };
             let mut input = request(start)?;
             confirmation::write_start(&mut input, start, 3, manifest.id())?;
-            let stopped = open(name)?.receive_over_stdio(
-                expected,
-                start,
-                &mut input.as_slice(),
-                &mut io::sink(),
-            );
-            assert!(matches!(stopped, Err(ReceivePushError::Receive(_))));
+            let (_scratch, anchor) =
+                new_receiver_fixture(&format!("push-budget-{name}"), &account)?;
+            let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+            let encoded = eight_chunk_manifest();
+            let busy = occupy_request_slots(&held, &encoded, budget.clone())?;
+            let mut output = Vec::new();
+            let stopped =
+                open(name)?.receive_over_stdio(expected, start, &mut input.as_slice(), &mut output);
+            assert!(matches!(
+                stopped,
+                Err(ReceivePushError::Receive(ReceiveError::Batch(Error::Full)))
+            ));
+            let mut reply = output.as_slice();
+            push_binding::initiate(start, principals, b"D:/source", &mut reply, &mut io::sink())?;
+            assert!(matches!(
+                confirmation::read_answer(&mut reply, start, 2, manifest.id())?,
+                confirmation::Answer::Held
+            ));
+            assert!(reply.is_empty());
             let staged = fs::read(&journal)?;
             let (served, answer) = ask(7)?;
             served.unwrap();
@@ -5869,7 +5905,34 @@ pub(super) mod tests {
             assert_eq!(fs::read(&journal)?, staged, "{name}");
             assert!(!root.join(name).try_exists()?);
 
-            let resume = Attempt { job, nonce: 8 };
+            let blocked = Attempt { job, nonce: 8 };
+            let mut input = request(blocked)?;
+            confirmation::write_start(&mut input, blocked, 4, manifest.id())?;
+            output.clear();
+            let stopped = open(name)?.answer_query_over_stdio(
+                expected,
+                blocked,
+                &mut input.as_slice(),
+                &mut output,
+            );
+            assert!(matches!(
+                stopped,
+                Err(QueryPushError::Receive(ReceiveError::Batch(Error::Full)))
+            ));
+            let mut reply = output.as_slice();
+            assert_eq!(
+                push_binding::query_saved_push(blocked, &plan, &mut reply, &mut io::sink())?,
+                QueryResult::Staging
+            );
+            assert_eq!(
+                confirmation::read_result(&mut reply, blocked, 4, &manifest)?,
+                QueryResult::Staging
+            );
+            assert!(reply.is_empty());
+            assert!(!root.join(name).try_exists()?);
+            drop(busy);
+
+            let resume = Attempt { job, nonce: 9 };
             let (mut agent_input, mut sender_output) = io::pipe()?;
             let (mut sender_input, mut agent_output) = io::pipe()?;
             let source = plan_source();
@@ -5907,7 +5970,7 @@ pub(super) mod tests {
             assert_eq!(fs::read(root.join(name))?, b"contents", "{name}");
 
             let published = fs::read(&journal)?;
-            let (served, answer) = ask(9)?;
+            let (served, answer) = ask(10)?;
             served.unwrap();
             assert_eq!(answer?, QueryResult::Receipt, "{name}");
             assert_eq!(fs::read(&journal)?, published, "{name}");
@@ -5920,7 +5983,7 @@ pub(super) mod tests {
             };
             let written = fs::metadata(&journal)?.modified()?;
             set_modified(written - std::time::Duration::from_secs(8 * 24 * 3600))?;
-            let (served, answer) = ask(10)?;
+            let (served, answer) = ask(11)?;
             assert!(matches!(
                 served,
                 Err(QueryPushError::Query(publication::Error::Unknown(e)))
@@ -5933,7 +5996,7 @@ pub(super) mod tests {
                 .write(true)
                 .open(root.join(name))?
                 .write_all(b"CONTENTS")?;
-            let (served, answer) = ask(11)?;
+            let (served, answer) = ask(12)?;
             assert!(matches!(
                 served,
                 Err(QueryPushError::Query(publication::Error::Verification(_)))

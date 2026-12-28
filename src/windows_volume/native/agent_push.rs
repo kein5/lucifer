@@ -10,7 +10,7 @@ use crate::{
     recovery::{
         RecoveryError,
         checkpoint::{
-            batch::{Attempt, ReceiveError},
+            batch::{Attempt, ReceiveError, RequestBudget},
             confirmation,
             publication::{self, Completion, ReconcileError, StdioError},
         },
@@ -44,6 +44,7 @@ pub struct PushDestination<'a> {
     _held: File,
     id: [u8; 16],
     leaf: &'a str,
+    budget: RequestBudget,
 }
 
 /// A new push that the agent did not complete.
@@ -151,11 +152,18 @@ impl<'a> PushRoot<'a> {
             _held: held,
             id,
             leaf,
+            budget: RequestBudget::default(),
         })
     }
 }
 
 impl PushDestination<'_> {
+    /// Share the batch's eight outstanding request slots with other receivers in this process.
+    pub fn with_request_budget(mut self, budget: RequestBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
     /// Volume serial then file reference, big endian, for `Binding::parent`.
     pub fn parent_id(&self) -> &[u8; 16] {
         &self.id
@@ -227,7 +235,7 @@ impl PushDestination<'_> {
             .and_then(|()| confirmation::read_start(input, attempt, 3, manifest.id()))
             .map_err(ReceivePushError::Start)?;
         admitted
-            .create_receiver(attempt.nonce, Default::default())
+            .create_receiver(attempt.nonce, self.budget.clone())
             .map_err(ReceivePushError::Create)?
             .receive_all(&manifest, &mut *input, &mut *output)
             .map_err(ReceivePushError::Receive)?
@@ -286,7 +294,7 @@ impl PushDestination<'_> {
         }
         let held = lock().map_err(|error| Resume(error.into()))?;
         let receiver = held
-            .resume_receiver(&request, attempt.nonce)
+            .resume_with_request_budget(&request, attempt.nonce, self.budget.clone())
             .map_err(Resume)?;
         confirmation::write_staging(output, attempt, 4, &manifest).map_err(Exchange)?;
         staged(manifest.layout());
