@@ -4561,6 +4561,132 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn new_and_resumed_pulls_share_request_slots() -> io::Result<()> {
+        use super::super::{LockedReceiverParent, NewPullError, ProfilePath, ResumePullError};
+        use crate::{
+            chunk,
+            job_format::{Retry, WindowsPullDestination},
+            layout::{CHUNK_SIZE, Layout},
+            manifest::{self, Manifest, wire},
+            push_binding::Principals,
+            recovery::{
+                checkpoint::batch::{Attempt, Error, ReceiveError, Request, RequestBudget},
+                reconcile::{Binding, Direction},
+            },
+        };
+        let account = Account::current()?;
+        let budget = RequestBudget::default();
+        let (_busy, anchor) = new_receiver_fixture("budget-busy", &account)?;
+        let held = LockedReceiverParent::open(anchor.as_handle(), "destination", &account)?;
+        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
+        let encoded = manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let principals = Principals {
+            initiator: b"alice",
+            agent: b"server",
+        };
+        let request = Binding {
+            job: 1,
+            initiator: principals.initiator,
+            agent: principals.agent,
+            direction: Direction::Pull,
+            source: b"busy",
+            parent: held.parent_id(),
+            final_name: "busy",
+            manifest_id: manifest.id(),
+            expected: None,
+            no_replace: true,
+        };
+        let attempt = Attempt {
+            job: request.job,
+            nonce: 42,
+        };
+        let mut busy = held
+            .admit(&request, &encoded)?
+            .create_receiver(attempt.nonce, budget.clone())?;
+        let mut batch = busy.batch(&manifest).unwrap();
+        for index in 0..8 {
+            batch.request(attempt, index).unwrap();
+        }
+        drop(batch);
+
+        let (scratch, root) = new_receiver_fixture("budget-pull", &account)?;
+        let canonical = scratch.0.canonicalize()?;
+        let path = Path::new(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        drop(super::create_metadata_directory(
+            root.as_handle(),
+            &account,
+        )?);
+        fs::rename(path.join(".lucifer"), path.join(".xfer"))?;
+        let chain = ProfilePath::open_path(path)
+            .unwrap()
+            .open_index(&account)
+            .unwrap();
+        let destination =
+            WindowsPullDestination::resolve(r"destination\file".as_ref(), path.as_os_str())?;
+        let open = || {
+            chain
+                .open_pull(&account, &destination, "host", "data", None)
+                .unwrap()
+        };
+        let (job, retry) = open();
+        assert_eq!(retry, Retry::Transfer);
+        let pull = job
+            .new_pull(&destination, "host", principals, "data", None)
+            .unwrap()
+            .with_request_budget(budget.clone());
+        let first = pull.attempt();
+        let mut input = Vec::new();
+        let mut output = Vec::new();
+        wire::write(&mut input, first, 2, &manifest)?;
+        let (lock, result) = pull.receive_over_stdio(&mut input.as_slice(), &mut output);
+        assert!(matches!(
+            result,
+            Err(NewPullError::Receive(ReceiveError::Batch(Error::Full)))
+        ));
+        assert!(output.is_empty());
+        drop(lock);
+
+        let retry_pull = || -> io::Result<_> {
+            let (job, retry) = open();
+            assert_eq!((job.job(), retry), (first.job, Retry::Query));
+            let resume = job
+                .resume_started_pull(&destination, "host", principals, "data", None)
+                .unwrap()
+                .with_request_budget(budget.clone());
+            let attempt = resume.attempt();
+            let mut input = Vec::new();
+            let mut output = Vec::new();
+            wire::write(&mut input, attempt, 2, &manifest)?;
+            let result = resume.receive_over_stdio(&mut input.as_slice(), &mut output);
+            Ok((attempt, result, output))
+        };
+        let (_, result, output) = retry_pull()?;
+        assert!(matches!(
+            result,
+            Err(ResumePullError::Receive(ReceiveError::Batch(Error::Full)))
+        ));
+        assert!(output.is_empty());
+        drop(busy);
+        let (attempt, result, output) = retry_pull()?;
+        assert!(
+            matches!(result, Err(ResumePullError::Receive(ReceiveError::Transport(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        let mut expected = Vec::new();
+        chunk::request(
+            &mut expected,
+            Request {
+                attempt,
+                number: 1,
+                index: 0,
+            },
+        )?;
+        assert_eq!(output, expected);
+        assert!(!path.join("destination/file").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn resumed_pull_stays_complete_after_agent_exit_failure() -> io::Result<()> {
         resume_over_pipes("pull-agent")?;
         resume_over_pipes("pull-agent-fail")
