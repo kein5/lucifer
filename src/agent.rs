@@ -4,7 +4,7 @@ use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
 use crate::recovery::{
     checkpoint::{
-        batch::Attempt,
+        batch::{Attempt, RequestBudget},
         confirmation,
         publication::linux::{
             FinishError, RootedDestination,
@@ -120,6 +120,24 @@ impl AuthenticatedPush<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<(), PushError> {
+        self.receive_with_request_budget(
+            destination,
+            attempt,
+            RequestBudget::default(),
+            input,
+            output,
+        )
+    }
+
+    /// As in [`Self::receive_over_stdio`], sharing request slots with other files in this process.
+    pub fn receive_with_request_budget(
+        self,
+        destination: RootedDestination<'_>,
+        attempt: Attempt,
+        budget: RequestBudget,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), PushError> {
         let (source, canonical) = self.accept(&destination, attempt, input, output)?;
         let manifest = Manifest::parse(&canonical, self.expected.as_ref())
             .map_err(|error| PushError::Manifest(wire::ReadError::Manifest(error)))?;
@@ -139,7 +157,7 @@ impl AuthenticatedPush<'_> {
             .and_then(|()| confirmation::read_start(input, attempt, 3, id))
             .map_err(PushError::Start)?;
         admitted
-            .receive_over_stdio(attempt.nonce, 4, input, output)
+            .receive_over_stdio(attempt.nonce, 4, budget, input, output)
             .map_err(PushError::Receive)
     }
 

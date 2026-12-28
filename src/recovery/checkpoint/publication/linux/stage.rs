@@ -1,6 +1,7 @@
 use super::super::{PARTIAL_PREFIX as PREFIX, is_staging_name, stage_record::validate_name};
 use super::{Binding, Coordinator, Journal, LinuxStore, Manifest, component, recovery};
 use crate::linux::{create_private, nonce};
+use crate::recovery::checkpoint::batch::RequestBudget;
 use std::{ffi::CString, fs::File, io, os::fd::AsRawFd};
 
 fn create_stage(parent: &File, nonce: u128) -> io::Result<(String, File)> {
@@ -85,7 +86,14 @@ impl<J: Journal> LinuxStore<J> {
             metadata_bytes,
             super::quota::query_new_job,
         )?;
-        Self::create_admitted(admission, request, manifest, attempt_nonce, initialize)
+        Self::create_admitted(
+            admission,
+            request,
+            manifest,
+            attempt_nonce,
+            RequestBudget::default(),
+            initialize,
+        )
     }
 
     /// Create the store under the lock of a passed admission and hold that lock through store drop.
@@ -100,12 +108,19 @@ impl<J: Journal> LinuxStore<J> {
         request: &Binding<'_>,
         manifest: &Manifest<'_>,
         attempt_nonce: u128,
+        budget: RequestBudget,
         initialize: impl FnOnce(File, &str, &File) -> io::Result<J>,
     ) -> io::Result<Coordinator<Self>> {
         let store = Self::stage_admitted(admission, request, initialize)?;
         let map =
             recovery::Bitmap::new(manifest.layout().count(), request.job, request.manifest_id);
-        Ok(Coordinator::new(store, map, 0, attempt_nonce))
+        Ok(Coordinator::with_request_budget(
+            store,
+            map,
+            0,
+            attempt_nonce,
+            budget,
+        ))
     }
 
     #[cfg(test)]
