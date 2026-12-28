@@ -37,6 +37,19 @@ Keep the principals and file order fixed for `--resume-batch`.
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.
 
+## Checking new Windows destinations
+
+On Windows, pass an authorized NTFS directory handle, the account and the
+relative names to [`multifile::check_new_destinations`](../src/multifile.rs).
+Keep the verified ancestors open. The base handle needs list access and
+`READ_CONTROL`. The immediate parent must be private to the account,
+including when the file sits directly under the base.
+
+Each name gets a result in input order. A case-insensitive match with
+an existing entry is a conflict. The check creates no locks or files
+and does not compare entries within the list. Recheck under the receiver
+lock at transfer time. Use recovery for jobs that have already started.
+
 ## Checking relative names
 
 Before joining names to either base, pass the decoded list in input order

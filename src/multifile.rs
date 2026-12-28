@@ -154,6 +154,34 @@ impl Report {
     }
 }
 
+/// Check destinations for new jobs only, returning one result per name in input order.
+/// The caller must supply an authorized, verified local NTFS base directory with
+/// `READ_CONTROL` and list access and keep its ancestors open throughout the check.
+/// This reserves no names. Recheck each destination when starting its transfer.
+#[cfg(windows)]
+pub fn check_new_destinations(
+    root: &std::fs::File,
+    account: &crate::windows_account::Account,
+    names: &[impl AsRef<str>],
+) -> Vec<std::io::Result<()>> {
+    use std::os::windows::io::AsHandle;
+
+    let root = root.as_handle();
+    names
+        .iter()
+        .map(|name| {
+            let name = name.as_ref();
+            if !crate::windows_path::wire(name) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            if !name.contains('/') {
+                crate::windows_acl::require_private_acl(root, account)?;
+            }
+            crate::windows_volume::require_absent_beneath(root, name, account)
+        })
+        .collect()
+}
+
 /// Attempt every validated file once, with up to two independent transfers.
 /// Each transfer must use the supplied budget for its chunk requests.
 /// Keep results in input order and the first failure observed by either worker.
