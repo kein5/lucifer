@@ -27,6 +27,12 @@ list. It passes a shared request budget to each transfer and returns the
 outcomes in input order. An unknown outcome does not establish that a file
 was unpublished. The CLI does not yet parse a batch or persist its results.
 
+[`Report::failed_only_indices`](../src/multifile.rs) returns the zero-based
+positions of `Unpublished` files in the original input order. Neither
+`Unknown` nor `PublishedUncertain` qualifies, even with the same exit code.
+A failed batch can therefore have no retry candidates. Selecting files
+does not change the report or start a transfer.
+
 Keep the principals and file order fixed for `--resume-batch`.
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.

@@ -26,6 +26,17 @@ impl Report {
         &self.outcomes
     }
 
+    /// Yields zero-based file indices in input order for `--failed-only`.
+    /// Only failures known to have left the file unpublished qualify.
+    pub fn failed_only_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, outcome)| {
+                matches!(outcome, Outcome::Unpublished(_)).then_some(index)
+            })
+    }
+
     pub fn exit_code(&self) -> ExitCode {
         self.exit
     }
@@ -136,5 +147,29 @@ mod tests {
         });
         assert_eq!(report.outcomes(), [unknown, conflict, Completed]);
         assert_eq!(report.exit_code(), ExitCode::from(6));
+    }
+
+    #[test]
+    fn failed_only_selects_unpublished_files_in_input_order() {
+        let code = NonZeroU8::new(4).unwrap();
+        let files = [
+            Completed,
+            Unpublished(code),
+            PublishedUncertain(code),
+            Unknown(code),
+            Unpublished(NonZeroU8::new(6).unwrap()),
+        ];
+        let report = run(&files, |file, _| *file);
+        assert_eq!(report.failed_only_indices().collect::<Vec<_>>(), [1, 4]);
+        assert_eq!(report.outcomes(), files);
+    }
+
+    #[test]
+    fn failed_only_can_be_empty_even_when_the_batch_failed() {
+        let code = NonZeroU8::new(4).unwrap();
+        let files = [Unknown(code), Completed, PublishedUncertain(code)];
+        let report = run(&files, |file, _| *file);
+        assert_eq!(report.failed_only_indices().next(), None);
+        assert_eq!(report.exit_code(), ExitCode::from(4));
     }
 }
