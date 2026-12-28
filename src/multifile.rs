@@ -1,4 +1,4 @@
-//! Execute an already validated list of file transfers.
+//! Check relative names and execute validated batches of file transfers.
 
 use crate::recovery::checkpoint::batch::RequestBudget;
 use std::{
@@ -7,6 +7,29 @@ use std::{
     sync::{Mutex, OnceLock},
     thread,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidName {
+    /// Zero-based index of the first invalid name in input order.
+    pub index: usize,
+}
+
+/// Check relative names in input order before calling [`run`].
+/// This lexical check leaves names unchanged and stops at the first invalid name.
+/// It does not check list size, collisions, full path length, or the filesystem.
+pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), InvalidName> {
+    #[cfg(not(windows))]
+    use crate::valid_name;
+    #[cfg(windows)]
+    use crate::windows_path::wire as valid_name;
+
+    for (index, name) in names.iter().enumerate() {
+        if !valid_name(name.as_ref()) {
+            return Err(InvalidName { index });
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
@@ -73,6 +96,66 @@ mod tests {
     use super::*;
     use Outcome::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn batch_names_accept_nested_utf8_and_spaces() {
+        let names = ["資料/春の予定.txt", "photos/day 1/image.png", "CONtext"].map(String::from);
+        assert_eq!(check_relative_names(&names), Ok(()));
+    }
+
+    #[test]
+    fn batch_names_report_the_first_invalid_position() {
+        for invalid in [
+            "",
+            "/absolute",
+            "C:/drive",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "a/",
+            "dir/file:stream",
+            "a\0b",
+            "dir/*.txt",
+            "dir/a?",
+            "dir/NUL.txt",
+            "dir/lPt².log",
+            "dir/.Lucifer/file",
+            "dir/.LUCIFER-partial-abc",
+        ] {
+            let names = ["first", invalid, "../later"];
+            assert_eq!(
+                check_relative_names(&names),
+                Err(InvalidName { index: 1 }),
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            check_relative_names(&["..", "ok"]),
+            Err(InvalidName { index: 0 })
+        );
+        assert_eq!(
+            check_relative_names(&["a", "b", "c/.."]),
+            Err(InvalidName { index: 2 })
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_names_check_windows_wire_spelling_before_joining() {
+        for invalid in [
+            r"dir\file",
+            "dir/file.",
+            "dir/file ",
+            "CONOUT$/file",
+            "dir/a|b",
+        ] {
+            assert_eq!(
+                check_relative_names(&["ok", invalid]),
+                Err(InvalidName { index: 1 }),
+                "{invalid:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_confirmed_success_for_every_file_returns_zero() {
