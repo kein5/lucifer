@@ -10,7 +10,7 @@ use crate::recovery::{
             FinishError, RootedDestination,
             receiver::{
                 AdmittedJob, ReceiveNewError, check_publication, receive_and_commit,
-                recover_staging,
+                recover_staging_with_request_budget,
             },
         },
     },
@@ -173,6 +173,25 @@ impl AuthenticatedPush<'_> {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> Result<(), PushError> {
+        self.answer_query_with_request_budget(
+            destination,
+            attempt,
+            RequestBudget::default(),
+            input,
+            output,
+        )
+    }
+
+    /// Answer as in [`Self::answer_query_over_stdio`], using the batch's shared
+    /// chunk request slots if the initiator resumes the push.
+    pub fn answer_query_with_request_budget(
+        self,
+        destination: RootedDestination<'_>,
+        attempt: Attempt,
+        request_budget: RequestBudget,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), PushError> {
         let (source, canonical) = self.accept(&destination, attempt, input, output)?;
         let manifest = Manifest::parse(&canonical, self.expected.as_ref())
             .map_err(|error| PushError::Manifest(wire::ReadError::Manifest(error)))?;
@@ -196,15 +215,19 @@ impl AuthenticatedPush<'_> {
         {
             return Ok(());
         }
-        let receiver =
-            recover_staging(destination, binding, &manifest, attempt.nonce).map_err(|error| {
-                match error {
-                    crate::recovery::RecoveryError::Binding(_) => {
-                        query_error(io::ErrorKind::AlreadyExists.into())
-                    }
-                    crate::recovery::RecoveryError::Io(error) => query_error(error),
-                }
-            })?;
+        let receiver = recover_staging_with_request_budget(
+            destination,
+            binding,
+            &manifest,
+            attempt.nonce,
+            request_budget,
+        )
+        .map_err(|error| match error {
+            crate::recovery::RecoveryError::Binding(_) => {
+                query_error(io::ErrorKind::AlreadyExists.into())
+            }
+            crate::recovery::RecoveryError::Io(error) => query_error(error),
+        })?;
         confirmation::write_staging(output, attempt, 4, &manifest).map_err(query_error)?;
         receive_and_commit(
             receiver,

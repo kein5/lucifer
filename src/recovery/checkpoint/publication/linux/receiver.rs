@@ -814,6 +814,129 @@ mod tests {
         agent: b"server",
     };
 
+    #[test]
+    fn resumed_push_obeys_shared_request_limit() -> io::Result<()> {
+        use crate::{
+            agent::{AuthenticatedPush, PushError},
+            chunk,
+            layout::CHUNK_SIZE,
+            manifest::wire,
+            push_binding,
+            recovery::checkpoint::batch::{Error, Request},
+        };
+
+        let local = LocalDir::create("resume-push-budget")?;
+        let root = File::open(&local.0)?;
+        let destination = |name| RootedDestination::open(&root, name);
+        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
+        let canonical = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let parent = *destination("busy")?.parent_id();
+        let source = push_binding::source_id(b"/client/source");
+        let busy = Binding {
+            parent: &parent,
+            source: &source,
+            final_name: "busy",
+            ..fixture_binding(&manifest)
+        };
+        let target = Binding {
+            job: 8,
+            final_name: "target",
+            ..busy
+        };
+        for request in [busy, target] {
+            LinuxStore::create(
+                destination(request.final_name)?.into_parent(),
+                &request,
+                &manifest,
+                90,
+                4096,
+                |file, name, stage| DiskJournal::initialize(file, name, stage, request, &canonical),
+            )?;
+        }
+        let budget = RequestBudget::default();
+        let mut other = recover_staging_with_request_budget(
+            destination("busy")?,
+            busy,
+            &manifest,
+            91,
+            budget.clone(),
+        )
+        .unwrap();
+        let mut batch = other.batch(&manifest).unwrap();
+        let active = Attempt {
+            job: busy.job,
+            nonce: 91,
+        };
+        for index in 0..8 {
+            batch.request(active, index).unwrap();
+        }
+
+        let resume = |nonce| -> io::Result<_> {
+            let attempt = Attempt {
+                job: target.job,
+                nonce,
+            };
+            let mut input = source_frame(attempt);
+            wire::write(&mut input, attempt, 2, &manifest)?;
+            confirmation::write_start(&mut input, attempt, 4, manifest.id())?;
+            let mut output = Vec::new();
+            let result = AuthenticatedPush {
+                initiator: PRINCIPALS.initiator,
+                agent: PRINCIPALS.agent,
+                expected: None,
+            }
+            .answer_query_with_request_budget(
+                destination("target")?,
+                attempt,
+                budget.clone(),
+                &mut input.as_slice(),
+                &mut output,
+            );
+            let mut reply = output.as_slice();
+            push_binding::initiate(
+                attempt,
+                PRINCIPALS,
+                b"/client/source",
+                &mut reply,
+                &mut io::sink(),
+            )?;
+            for number in [3, 4] {
+                assert!(matches!(
+                    confirmation::read_result(&mut reply, attempt, number, &manifest)?,
+                    confirmation::QueryResult::Staging
+                ));
+            }
+            Ok((attempt, result, reply.to_vec()))
+        };
+        let (_, result, requests) = resume(92)?;
+        assert!(matches!(
+            result,
+            Err(PushError::Receive(ReceiveNewError::Receive(
+                ReceiveError::Batch(Error::Full)
+            )))
+        ));
+        assert!(requests.is_empty());
+
+        drop(batch);
+        drop(other);
+        let (attempt, result, requests) = resume(93)?;
+        assert!(
+            matches!(result, Err(PushError::Receive(ReceiveNewError::Receive(ReceiveError::Transport(e)))) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        let mut expected = Vec::new();
+        chunk::request(
+            &mut expected,
+            Request {
+                attempt,
+                number: 1,
+                index: 0,
+            },
+        )?;
+        assert_eq!(requests, expected);
+        Ok(())
+    }
+
     fn source_frame(attempt: Attempt) -> Vec<u8> {
         let mut frame = Vec::new();
         let sent = crate::push_binding::initiate(
