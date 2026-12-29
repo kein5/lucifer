@@ -363,6 +363,83 @@ mod tests {
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
 
     #[test]
+    fn resuming_one_job_preserves_the_other_outstanding_request() -> io::Result<()> {
+        use std::sync::mpsc;
+
+        let local = LocalDir::create("concurrent-resume")?;
+        let root = File::open(&local.0)?;
+        let destination = |name| RootedDestination::open(&root, name).unwrap();
+        let parent = *destination("first").parent_id();
+        let canonical = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let first = Binding {
+            parent: &parent,
+            final_name: "first",
+            ..fixture_binding(&manifest)
+        };
+        let second = Binding {
+            job: first.job + 1,
+            final_name: "second",
+            ..first
+        };
+        for job in [first, second] {
+            LinuxStore::create(
+                destination(job.final_name).into_parent(),
+                &job,
+                &manifest,
+                90,
+                4096,
+                |file, name, stage| DiskJournal::initialize(file, name, stage, job, &canonical),
+            )?;
+        }
+        let budget = RequestBudget::default();
+        let reopen = |job, nonce| {
+            let job: Binding<'_> = job;
+            recover_staging_with_request_budget(
+                destination(job.final_name),
+                job,
+                &manifest,
+                nonce,
+                budget.clone(),
+            )
+            .unwrap()
+        };
+
+        std::thread::scope(|scope| {
+            let (ready, pending) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let mut peer = reopen(second, 91);
+            let manifest = &manifest;
+            scope.spawn(move || {
+                let attempt = peer.attempt();
+                let mut batch = peer.batch(manifest).unwrap();
+                let request = batch.request(attempt, 0).unwrap();
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+                batch.receive(request, b"abc").unwrap();
+                batch.finish().unwrap();
+            });
+
+            pending.recv().unwrap();
+            assert!(matches!(
+                reopen(first, 91).receive_prefetched(manifest, io::empty(), io::sink(), STREAM_BATCH),
+                Err(ReceiveError::Transport(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            let mut retry = reopen(first, 92);
+            let attempt = retry.attempt();
+            let mut batch = retry.batch(manifest).unwrap();
+            let request = batch.request(attempt, 0).unwrap();
+            batch.receive(request, b"abc").unwrap();
+            batch.finish().unwrap();
+            resume.send(()).unwrap();
+        });
+        for job in [first, second] {
+            assert_eq!(reopen(job, 93).bitmap().missing().next(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recovered_files_share_eight_requests_and_release_them_on_drop() -> io::Result<()> {
         use crate::{layout::CHUNK_SIZE, recovery::checkpoint::batch::Error};
 
