@@ -7,9 +7,6 @@ pub(super) fn names(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Stri
     let mut path = None;
     let mut nul = false;
     while let Some(arg) = args.next() {
-        let arg = arg
-            .into_string()
-            .map_err(|_| "invalid UTF-8 in batch arguments")?;
         if arg == "--null" {
             if nul {
                 return Err(USAGE);
@@ -23,10 +20,13 @@ pub(super) fn names(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Stri
                 return Err(USAGE);
             }
             file
-        } else if let Some(file) = arg.strip_prefix("--files-from=") {
-            OsString::from(file)
+        } else if let Some(file) = list_path(&arg) {
+            file
         } else {
-            explicit.push(arg);
+            explicit.push(
+                arg.into_string()
+                    .map_err(|_| "invalid UTF-8 in batch arguments")?,
+            );
             continue;
         };
         if file.is_empty() || path.replace(file).is_some() {
@@ -43,6 +43,25 @@ pub(super) fn names(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Stri
     }
 }
 
+fn list_path(arg: &std::ffi::OsStr) -> Option<OsString> {
+    const PREFIX: &str = "--files-from=";
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = arg.as_bytes().strip_prefix(PREFIX.as_bytes())?;
+        Some(std::ffi::OsStr::from_bytes(path).to_owned())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        arg.as_encoded_bytes().strip_prefix(PREFIX.as_bytes())?;
+        let path: Vec<_> = arg.encode_wide().skip(PREFIX.len()).collect();
+        Some(OsString::from_wide(&path))
+    }
+    #[cfg(not(any(unix, windows)))]
+    arg.to_str()?.strip_prefix(PREFIX).map(OsString::from)
+}
+
 fn decode(text: &str, nul: bool) -> Vec<String> {
     if nul {
         text.split_terminator('\0').map(str::to_owned).collect()
@@ -54,6 +73,16 @@ fn decode(text: &str, nul: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn inline_list_path_preserves_unpaired_surrogates() {
+        use std::os::windows::ffi::OsStringExt;
+        let path = OsString::from_wide(&[0xd800]);
+        let mut arg = OsString::from("--files-from=");
+        arg.push(&path);
+        assert_eq!(list_path(&arg), Some(path));
+    }
 
     #[test]
     fn list_preserves_spaces_and_empty_entries_except_the_final_terminator() {
