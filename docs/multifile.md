@@ -10,8 +10,17 @@ For push and pull, `--batch` takes two base paths. List relative names
 as arguments or supply them with `--files-from`. The first version
 requires an explicit list and existing parent directories.
 
+Decision set 644 rejects an empty list before starting any transfers.
+The error is `NameError::Empty` (`empty batch list`). Decision set 647
+uses newline-separated names by default for `--files-from` and NUL
+separators when requested.
+
 Run two files concurrently by default. Each file uses a separate
 connection. All files share eight payload slots.
+
+Decision set 641 rejects a batch if the same relative name appears twice.
+For example, `["photos/a.jpg", "b", "photos/a.jpg"]` fails at index 2
+with the name `photos/a.jpg`. No transfer starts, including for `b`.
 
 Decision set 627 settles two rules for a validated batch:
 
@@ -22,8 +31,9 @@ Decision set 627 settles two rules for a validated batch:
   nonzero code as in [the exit code contract](design.md#2-invocation-and-authorization).
   A later success cannot clear it.
 
-[The batch runner](../src/multifile.rs) applies these rules to a validated
-list. It passes a shared request budget to each transfer and returns the
+[The batch runner](../src/multifile.rs) checks the entire list before
+starting workers. On success it passes each transfer its zero-based
+input index and a shared request budget. The runner returns the
 outcomes in input order. An unknown outcome does not establish that a file
 was unpublished. The CLI does not yet parse a batch or persist its results.
 
@@ -44,12 +54,43 @@ and each job's recovery checks.
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.
 
+## Batch record retention
+
+Pass the recorded resolution time and the current time to
+[`multifile::retention_elapsed`](../src/multifile.rs). For an unresolved
+batch, pass `None`. Its retention period has not started, even if the
+batch was created more than seven days ago.
+
+The function returns `Ok(true)` once seven full 24-hour days have passed
+since resolution. If the clock reads earlier than the recorded resolution
+time, it returns a clock error. The caller supplies the resolution time.
+The function does not infer it from exit codes or file timestamps, and
+does not read or delete any records.
+
+## Checking new Windows destinations
+
+On Windows, pass an authorized NTFS directory handle, the account and the
+relative names to [`multifile::check_new_destinations`](../src/multifile.rs).
+Keep the verified ancestors open. The base handle needs list access and
+`READ_CONTROL`. The immediate parent must be private to the account,
+including when the file sits directly under the base.
+
+Each name gets a result in input order. A case-insensitive match with
+an existing entry is a conflict. The check creates no locks or files
+and does not compare entries within the list. Recheck under the receiver
+lock at transfer time. Use recovery for jobs that have already started.
+
 ## Checking relative names
 
 Before joining names to either base, pass the decoded list in input order
 to [`multifile::check_relative_names`](../src/multifile.rs). It reports
 the zero-based index of the first invalid entry. For example, in
 `["photos/a.jpg", "dir/../b", "NUL"]` the error index is 1.
+A repeated name produces `NameError::Duplicate` with the exact relative
+name and the index of its first repetition. This comparison uses the full
+string, so `a/file` and `b/file` are distinct. Filesystem-specific
+conflicts still require destination checks.
+
 The check uses the single-file name rules and, on Windows, the additional
 [Windows wire rules](windows-020.md). It does not rewrite names.
 
@@ -66,8 +107,7 @@ for inspection. A pull checks its expected digest locally.
 
 Before calling `run`, the caller still needs to verify the base paths,
 filesystem limits, existing parents and destination conflicts. These
-checks do not parse `--files-from` or decide how to handle an empty list
-or repeated names.
+checks take decoded names. They do not read the list file.
 
 ## Inspecting batch sources
 
@@ -117,6 +157,19 @@ The budget spans receivers in one process only. Separate SSH agents do
 not share it. The single-file entry points still allocate independent
 budgets. The CLI does not yet connect the runner to transfers. The request
 limit alone does not bound transport buffers or schedule files.
+
+## Checking new Linux destinations
+
+On the receiving side, pass an authorized private base directory and the
+relative names to [`multifile::check_new_destinations`](../src/multifile.rs).
+It returns one result per input in order. A missing parent yields
+`NotFound`. An occupied final name, including a dangling symlink, yields
+`AlreadyExists`. Later names are still checked.
+
+This check creates no directories, locks or stages. It does not reserve
+names or detect duplicates within the list. Reopen and recheck each
+destination at transfer time. For a started job, use recovery instead:
+an existing file may be evidence of a completed transfer.
 
 ## What a caller can run at `7012ba4`
 
