@@ -8,3 +8,18 @@ min_version = "2026.11.14"
 rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt" }
 cocogitto = "7.0.0"
 cargo-deny = "0.22.2"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+gitleaks = "8.30.1"
+osv-scanner = "2.7.1"
+hk = "2.14.0"
+
+[tasks.repo-checks]
+description = "Check Git hooks, workflows, shell scripts, commit history and Cargo.lock"
+run = [
+    "hk validate",
+    "actionlint -pyflakes= -shellcheck=shellcheck",
+    "git ls-files -z -- '*.sh' | xargs -0 shellcheck --",
+    "gitleaks git --log-opts=HEAD --redact --no-banner .",
+    "osv-scanner scan source -L Cargo.lock",
+]

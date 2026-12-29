@@ -1,5 +1,9 @@
 # Tools agents use
 
+## Repository skill
+
+[release](../skills/release/SKILL.md) covers the Lucifer version PR, GitHub draft, tag and published archive checks. It ships with this checkout through the .agents/skills and .claude/skills links.
+
 ## Recommended
 
 ### Before updating an external skill pin

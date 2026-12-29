@@ -1,0 +1,20 @@
+// Keep the Pkl schema aligned with the hk version in mise.toml.
+amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
+
+hooks {
+  ["pre-commit"] {
+    steps {
+      ["gitleaks"] {
+        check = "gitleaks git --pre-commit --staged --redact --no-banner ."
+      }
+      ["actionlint"] {
+        glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml")
+        check = "actionlint -pyflakes= -shellcheck=shellcheck {{files}}"
+      }
+      ["shellcheck"] {
+        glob = List("**/*.sh")
+        check = "shellcheck -- {{files}}"
+      }
+    }
+  }
+}
