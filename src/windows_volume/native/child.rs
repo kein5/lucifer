@@ -2616,6 +2616,46 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn batch_record_creation_preserves_private_bytes_on_collision() -> io::Result<()> {
+        use crate::multifile::{CreateError, create_record};
+
+        let scratch = Scratch::new("batch-create");
+        let account = Account::current()?;
+        let root = scratch.open();
+        let dir = super::create_metadata_directory(root.as_handle(), &account)?;
+        create_record(&dir, &account, "record", b"a\0\xff").unwrap();
+        assert!(matches!(
+            create_record(&dir, &account, "record", b"replacement"),
+            Err(CreateError::Unpublished(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        let mut file =
+            super::open_private_child(dir.as_handle(), "record", ChildKind::Source, &account)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"a\0\xff");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_batch_record_name_leaves_no_stage() -> io::Result<()> {
+        use crate::multifile::{CreateError, create_record};
+
+        let scratch = Scratch::new("batch-invalid");
+        let account = Account::current()?;
+        let root = scratch.open();
+        let dir = super::create_metadata_directory(root.as_handle(), &account)?;
+        for name in ["dir/record", STAGE_NAME] {
+            assert!(matches!(
+                create_record(&dir, &account, name, b"data"),
+                Err(CreateError::Unpublished(e)) if e.kind() == io::ErrorKind::InvalidInput
+            ));
+        }
+        let entries = fs::read_dir(scratch.0.join(super::METADATA_DIRECTORY))?;
+        assert_eq!(entries.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn only_one_creator_gets_a_private_file() {
         use std::{sync::Barrier, thread};
 

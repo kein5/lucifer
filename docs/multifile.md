@@ -179,6 +179,24 @@ that the directory sync succeeded.
   directory sync failed. Check the existing record before retrying.
   Its survival across a crash is uncertain.
 
+## Creating a private record on Windows
+
+Call [`multifile::create_record`](../src/multifile/create.rs) with a verified
+local NTFS directory handle, the account, a single file name and the
+encoded bytes. The directory needs list access, `READ_CONTROL` and the
+account's private ACL. Keep its ancestors open and serialize changes
+to the directory for the duration of the call.
+
+The writer checks the name before staging, flushes the private stage,
+then renames it without replacing an existing entry. It checks the
+final file identity and permissions before and after flushing the file
+again. This does not guarantee that the directory entry survives power loss.
+
+`Unpublished` means this attempt did not install a new record. A failed
+attempt can leave a private stage. `PublishedUncertain` means the rename
+succeeded but a later check or flush failed. Inspect the record before
+retrying. The caller chooses the location and format.
+
 ## Checking new Windows destinations
 
 On Windows, pass an authorized NTFS directory handle, the account and the

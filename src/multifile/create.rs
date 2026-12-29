@@ -1,6 +1,6 @@
+#[cfg(target_os = "linux")]
 use crate::linux::{publish_private, temporary_private, validate_directory};
 use std::{
-    ffi::CStr,
     fs::File,
     io::{self, Write},
 };
@@ -9,13 +9,18 @@ use std::{
 pub enum CreateError {
     /// This attempt did not publish a new record. A previous record may exist.
     Unpublished(io::Error),
-    /// The name is visible, but syncing the directory failed.
+    /// The name was installed, but a subsequent check or flush failed.
     PublishedUncertain(io::Error),
 }
 
 /// Create one record under an authorized private directory without replacing an existing name.
 /// Supply a directory handle that supports syncing and a single file name.
-pub fn create_record(directory: &File, name: &CStr, bytes: &[u8]) -> Result<(), CreateError> {
+#[cfg(target_os = "linux")]
+pub fn create_record(
+    directory: &File,
+    name: &std::ffi::CStr,
+    bytes: &[u8],
+) -> Result<(), CreateError> {
     use CreateError::{PublishedUncertain, Unpublished};
 
     validate_directory(directory).map_err(Unpublished)?;
@@ -26,7 +31,52 @@ pub fn create_record(directory: &File, name: &CStr, bytes: &[u8]) -> Result<(), 
     directory.sync_all().map_err(PublishedUncertain)
 }
 
-#[cfg(test)]
+/// Create a new record in an authorized private NTFS directory.
+/// Hold its verified ancestors and serialize changes to the parent during installation.
+/// A failed attempt may leave a private staging file.
+#[cfg(windows)]
+pub fn create_record(
+    directory: &File,
+    account: &crate::windows_account::Account,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), CreateError> {
+    use crate::{
+        windows_account::random_bytes,
+        windows_acl::require_private_acl,
+        windows_volume::{StageFile, recheck_final, require_absent_beneath},
+    };
+    use CreateError::{PublishedUncertain, Unpublished};
+    use std::os::windows::io::AsHandle;
+
+    if !crate::windows_path::single_component(name) {
+        return Err(Unpublished(io::ErrorKind::InvalidInput.into()));
+    }
+    let parent = directory.as_handle();
+    require_private_acl(parent, account).map_err(Unpublished)?;
+    require_absent_beneath(parent, name, account).map_err(Unpublished)?;
+    let nonce = u128::from_be_bytes(random_bytes().map_err(Unpublished)?);
+    let stage = StageFile::create(parent, nonce, account).map_err(Unpublished)?;
+    let verify = || {
+        require_private_acl(parent, account)?;
+        stage.recheck(account)
+    };
+    verify().map_err(Unpublished)?;
+    stage.file().write_all(bytes).map_err(Unpublished)?;
+    verify().map_err(Unpublished)?;
+    stage.file().sync_all().map_err(Unpublished)?;
+    verify().map_err(Unpublished)?;
+    let file = stage.rename_noreplace(name).map_err(Unpublished)?;
+    let check_final = || {
+        require_private_acl(parent, account)?;
+        recheck_final(parent, name, &file, account)
+    };
+    check_final().map_err(PublishedUncertain)?;
+    file.sync_all().map_err(PublishedUncertain)?;
+    check_final().map_err(PublishedUncertain)
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::linux::{lookup, nonce};
