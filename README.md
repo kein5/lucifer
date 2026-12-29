@@ -340,7 +340,14 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo deny --locked check
+mise run repo-checks
 ```
+
+On Linux, `mise run repo-checks` validates hk, checks workflows and shell scripts,
+scans the available history through HEAD for secrets and queries OSV for Cargo.lock.
+Use a full clone for the same history coverage as CI. To enable pre-commit checks,
+run `hk install` once per clone. Gitleaks reads staged changes. Actionlint and
+ShellCheck read the working copies of changed files.
 
 On Linux with Bubblewrap and user namespaces, run `cargo build --locked`
 and `tests/dry-run.sh` to compare both trees after each inspection.
