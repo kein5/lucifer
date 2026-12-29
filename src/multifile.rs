@@ -380,6 +380,9 @@ mod tests {
     #[test]
     fn prepare_names_rejects_invalid_bases_and_bad_lists() {
         let request = RemoteRequest::Copy;
+        for base in ["", "dir"] {
+            assert_eq!(request.prepare_names(base, &[]), Err(NameError::Empty));
+        }
         for base in ["dir/../out", "dir/", "/absolute", "NUL"] {
             assert_eq!(
                 request.prepare_names(base, &["a"]),
