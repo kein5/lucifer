@@ -3,7 +3,10 @@
 use crate::agent::PushPrincipals;
 use crate::control::initiate_push;
 use crate::job_format::{JobState, Retry, copy_request, read_id, record};
-use crate::linux::{lookup, nonce, reopen_private, validate_directory, validate_private};
+use crate::linux::{
+    lookup, nonce, publish_private, reopen_private, temporary_private, validate_directory,
+    validate_private,
+};
 use crate::manifest::{Digest, Manifest, wire};
 use crate::push_binding::{self, Principals};
 use crate::recovery::{
@@ -32,11 +35,8 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt},
-        },
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{self, Path},
 };
@@ -751,38 +751,12 @@ fn create_job(
     name: &CStr,
     request: &[u8],
 ) -> io::Result<(LockedIndex, [u8; 16])> {
-    let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
-    // SAFETY: the directory and "." live across openat, with mode_t for O_TMPFILE.
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            c".".as_ptr(),
-            flags,
-            0o600 as libc::mode_t,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a fresh owned descriptor.
-    let file = unsafe { File::from_raw_fd(fd) };
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let file = temporary_private(directory)?;
     let mut index = LockedIndex::acquire(file)?;
     let id = nonce()?.to_be_bytes();
     index.0.write_all(&record(id, request))?;
     index.0.sync_all()?;
-    // SAFETY: both descriptors and both C strings remain live across linkat.
-    if unsafe {
-        libc::linkat(
-            index.0.as_raw_fd(),
-            c"".as_ptr(),
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::AT_EMPTY_PATH,
-        )
-    } != 0
-    {
-        let error = io::Error::last_os_error();
+    if let Err(error) = publish_private(directory, name, &index.0) {
         return Err(if error.kind() == io::ErrorKind::AlreadyExists {
             io::ErrorKind::WouldBlock.into()
         } else {
