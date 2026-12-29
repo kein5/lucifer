@@ -106,6 +106,44 @@ mod tests {
         assert_eq!(read("a\0資料", true), ["a", "資料"]);
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn resume_accepts_a_new_separator_but_not_reordered_names() {
+        use lucifer_xfer::multifile::{Outcome::*, RemoteRequest, ResumeIdentity, ResumeMismatch};
+        use std::num::NonZeroU8;
+
+        let original = decode("z\r\n資料/春 2.txt\r\na\r\n".as_bytes(), false).unwrap();
+        let names: Vec<_> = original.iter().map(String::as_str).collect();
+        let code = NonZeroU8::new(4).unwrap();
+        let batch = ResumeIdentity::new(b"local", b"remote", &names)
+            .unwrap()
+            .run_remote(RemoteRequest::Copy, "dir", |_, path, _| match path {
+                "dir/z" => Completed,
+                "dir/資料/春 2.txt" => Unpublished(code),
+                "dir/a" => Unknown(code),
+                _ => panic!("unexpected path {path}"),
+            })
+            .unwrap();
+        let saved = batch.identity();
+        let entries: Vec<_> = batch.entries().collect();
+        let retry = |list: &str| {
+            let decoded = decode(list.as_bytes(), true).unwrap();
+            let names: Vec<_> = decoded.iter().map(String::as_str).collect();
+            let requested = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+            requested
+                .failed_only_from_entries(saved.initiator(), saved.agent(), &entries)
+                .map(|rows| {
+                    rows.map(|(i, name)| (i, name.to_owned()))
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(
+            retry("z\0資料/春 2.txt\0a").unwrap(),
+            [(1, "資料/春 2.txt".to_owned())]
+        );
+        assert_eq!(retry("a\0資料/春 2.txt\0z"), Err(ResumeMismatch::Identity));
+    }
+
     #[test]
     fn invalid_utf8_after_a_valid_entry_rejects_the_whole_list() {
         for (bytes, nul) in [(b"a\n\xff", false), (b"a\0\xff", true)] {
