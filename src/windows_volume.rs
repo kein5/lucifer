@@ -342,6 +342,7 @@ mod native {
     enum PublicationCheck {
         Recovery,
         Query,
+        ClassifyPull,
         FinishPull,
     }
 
@@ -652,7 +653,7 @@ mod native {
                 &header,
                 replay.publication,
                 request,
-                PublicationCheck::Recovery,
+                PublicationCheck::ClassifyPull,
             )
             .map(|(action, _)| StartedPull::Publication(action))
         }
@@ -689,8 +690,10 @@ mod native {
             };
             let mut destination =
                 open_final(self.parent(), request.final_name, self.account).map_err(Io)?;
-            if !matches!(check, PublicationCheck::Recovery)
-                && publication == receiver::Publication::Intent
+            if matches!(
+                check,
+                PublicationCheck::Query | PublicationCheck::FinishPull
+            ) && publication == receiver::Publication::Intent
                 && destination.is_none()
             {
                 return Ok((Action::Unknown, None));
@@ -707,7 +710,23 @@ mod native {
                 .map(|file| child::ntfs_identity(file).map(|id| (id, file)))
                 .transpose()
                 .map_err(Io)?;
-            let action = reconcile(record, stage_id, published, &header.manifest, request)?;
+            let pull_receipt = matches!(
+                check,
+                PublicationCheck::ClassifyPull | PublicationCheck::FinishPull
+            ) && publication == receiver::Publication::Receipt;
+            let replaced = stage_id.is_none()
+                && published
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id != header.identity);
+            let action = match reconcile(record, stage_id, published, &header.manifest, request) {
+                Ok(Action::Conflict) if pull_receipt && replaced => {
+                    return Ok((Action::ReceiptIdentityMismatch, None));
+                }
+                Err(readback::Error::Size | readback::Error::Digest) if pull_receipt => {
+                    return Ok((Action::ReceiptIntegrityMismatch, None));
+                }
+                other => other?,
+            };
             if !matches!(action, Action::Completed | Action::FinishSync) {
                 return Ok((action, None));
             }

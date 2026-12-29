@@ -701,8 +701,8 @@ fn new_pull_diagnostic(error: &lucifer_xfer::windows_volume::NewPullError) -> (u
 fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
     use lucifer_xfer::{
         manifest::wire::ReadError,
-        recovery::{RecoveryError, readback},
-        windows_volume::ResumePullError::*,
+        recovery::{RecoveryError, readback, reconcile::Action},
+        windows_volume::{ResumePullError::*, StartedPull},
     };
     use std::io::ErrorKind;
 
@@ -712,6 +712,12 @@ fn resume_pull_diagnostic(error: &PullReceiveError) -> (u8, &'static str) {
             if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) =>
         {
             (7, "unknown: insufficient space for pull recovery")
+        }
+        NotStaging(StartedPull::Publication(Action::ReceiptIdentityMismatch)) => {
+            (6, "pull destination replaced after publication")
+        }
+        NotStaging(StartedPull::Publication(Action::ReceiptIntegrityMismatch)) => {
+            (5, "pull destination failed receipt verification")
         }
         Classify(_) | Attempt(_) | NotStaging(_) | Resume(_) => {
             (4, "unknown: pull completion unconfirmed")
@@ -2207,6 +2213,11 @@ fn write_recovered_pull<'j, 'r>(
         Err(RecoverPullError::Finish(
             Error::Unknown(error) | Error::Verification(readback::Error::Io(error)),
         )) => resume_pull_diagnostic(&PullReceiveError::Classify(readback::Error::Io(error))),
+        // Receipt mismatches already have a distinct action. An intent alone
+        // cannot establish an integrity failure on a result query.
+        Err(RecoverPullError::Finish(Error::Verification(
+            readback::Error::Size | readback::Error::Digest,
+        ))) => (4, PULL.unconfirmed),
         Err(RecoverPullError::Finish(error)) => {
             commit_diagnostic(&PULL, &StdioError::Publication(error))
         }
@@ -2881,7 +2892,31 @@ fn recovered_pull_reports_completion_or_the_recovery_failure() {
             Err(RecoverPullError::Finish(Error::Verification(
                 readback::Error::Digest,
             ))),
-            ("xfer: pull verification failed\n".to_owned(), 5),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Finish(Error::Verification(
+                readback::Error::Size,
+            ))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::ReceiptIntegrityMismatch),
+            ))),
+            (
+                "xfer: pull destination failed receipt verification\n".to_owned(),
+                5,
+            ),
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(Action::ReceiptIdentityMismatch),
+            ))),
+            (
+                "xfer: pull destination replaced after publication\n".to_owned(),
+                6,
+            ),
         ),
         (
             Err(RecoverPullError::Finish(Error::PublishedUncertain(error()))),
