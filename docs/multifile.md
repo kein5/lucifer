@@ -30,7 +30,8 @@ counts names from zero and excludes the two bases. An empty list reports
 `xfer: empty batch list` and exits with code 2.
 
 After the two bases, use either explicit names or `--files-from PATH`
-(also `--files-from=PATH`). The file contains UTF-8 names separated by
+(also `--files-from=PATH`). Both forms accept a native filesystem path,
+including non-UTF-8 paths on Linux. The file contains UTF-8 names separated by
 LF or CRLF. Use `--null` before or after the file option to split on
 NUL instead, preserving embedded newlines. A final separator is optional.
 Spaces are preserved. An empty entry is an invalid name.
