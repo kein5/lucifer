@@ -59,6 +59,49 @@ fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code
 }
 
 #[test]
+fn batch_lists_reject_empty_input_and_report_duplicates_in_both_formats() {
+    let dir = std::env::temp_dir().join(format!("lucifer-list-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("names");
+    for [command, source, destination] in [
+        ["push", "local", "lab:remote"],
+        ["pull", "lab:remote", "local"],
+    ] {
+        let check_list = |args: &[&str], reason: &str| {
+            let output = xfer()
+                .current_dir(&dir)
+                .args([command, "--batch", source, destination])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap().trim_end(),
+                format!("xfer: {reason}")
+            );
+        };
+        check_list(&[], "empty batch list");
+        std::fs::write(&path, "").unwrap();
+        check_list(&["--files-from", "names"], "empty batch list");
+        check_list(&["--files-from=names", "--null"], "empty batch list");
+        let duplicate = r#"duplicate relative name "資料/a" at index 2"#;
+        std::fs::write(&path, "資料/a\r\nb\r\n資料/a\r\n").unwrap();
+        check_list(&["--files-from", "names"], duplicate);
+        std::fs::write(&path, "資料/a\0b\0資料/a\0").unwrap();
+        check_list(&["--null", "--files-from=names"], duplicate);
+        check_list(&["--files-from", "names", "--null"], duplicate);
+        check_list(
+            &["--files-from", "names"],
+            "invalid relative name at index 0",
+        );
+        check_list(&["--files-from", "missing"], "cannot read UTF-8 batch list");
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn batch_duplicate_reports_only_the_repeated_name_and_position() {
     for [command, source, destination] in [
         ["push", "local-secret", "lab:remote-secret"],

@@ -22,13 +22,22 @@ Decision set 641 rejects a batch if the same relative name appears twice.
 For example, `["photos/a.jpg", "b", "photos/a.jpg"]` fails at index 2
 with the name `photos/a.jpg`. No transfer starts, including for `b`.
 
-For an explicit argument list, both `push` and `pull` report duplicates
+For both argument and file lists, `push` and `pull` report duplicates
 on stderr and exit with code 2. For example,
 `xfer push --batch local lab:dir photos/a.jpg b photos/a.jpg` reports
 `xfer: duplicate relative name "photos/a.jpg" at index 2`. The index
-counts names from zero and excludes the two bases. Other batch invocations
-still print usage. The CLI does not open a list file or connect to a host
-for this check.
+counts names from zero and excludes the two bases. An empty list reports
+`xfer: empty batch list` and exits with code 2.
+
+After the two bases, use either explicit names or `--files-from PATH`
+(also `--files-from=PATH`). The file contains UTF-8 names separated by
+LF or CRLF. Use `--null` before or after the file option to split on
+NUL instead, preserving embedded newlines. A final separator is optional.
+Spaces are preserved. An empty entry is an invalid name.
+
+For example, `xfer pull --batch lab:dir local --files-from names --null`
+checks a NUL-separated list. The CLI still prints usage for a valid list
+until batch transfers are connected. This check never connects to a host.
 
 Decision set 627 settles two rules for a validated batch:
 
