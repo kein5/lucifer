@@ -554,6 +554,75 @@ mod tests {
     }
 
     #[test]
+    fn truncated_prefetched_reply_reopens_with_only_the_tail_missing() -> io::Result<()> {
+        use crate::{
+            chunk, layout::CHUNK_SIZE, recovery::checkpoint::batch::Request, sender::Sender,
+        };
+
+        let local = LocalDir::create("prefetch-resume")?;
+        let root = File::open(&local.0)?;
+        let destination = || RootedDestination::open(&root, "final");
+        let parent = *destination()?.parent_id();
+        let data = vec![7; CHUNK_SIZE as usize + 2];
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let canonical = plan(&mut data.as_slice(), layout, None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let binding = Binding {
+            parent: &parent,
+            ..fixture_binding(&manifest)
+        };
+        let receiver = LinuxStore::create(
+            destination()?.into_parent(),
+            &binding,
+            &manifest,
+            90,
+            4096,
+            |file, name, stage| DiskJournal::initialize(file, name, stage, binding, &canonical),
+        )?;
+        let exchange = |nonce, indices: &[u32]| {
+            let attempt = Attempt {
+                job: binding.job,
+                nonce,
+            };
+            let mut requests = Vec::new();
+            for (number, &index) in (1..).zip(indices) {
+                chunk::request(
+                    &mut requests,
+                    Request {
+                        attempt,
+                        number,
+                        index,
+                    },
+                )
+                .unwrap();
+            }
+            chunk::finish(&mut requests, attempt, indices.len() as u64).unwrap();
+            let mut source = io::Cursor::new(&data);
+            let mut sender = Sender::new(&mut source, &manifest, attempt);
+            let mut replies = Vec::new();
+            chunk::serve_all(&requests[..], &mut replies, &mut sender).unwrap();
+            (requests, replies)
+        };
+        let (_, mut replies) = exchange(90, &[0, 1]);
+        replies.pop();
+        assert!(matches!(
+            receiver.receive_prefetched(&manifest, &replies[..], io::sink(), STREAM_BATCH),
+            Err(ReceiveError::Transport(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+
+        let recovered = recover_staging(destination()?, binding, &manifest, 91).unwrap();
+        assert!(recovered.bitmap().missing().eq([1]));
+        let (expected, tail) = exchange(91, &[1]);
+        let mut output = Vec::new();
+        let complete = recovered
+            .receive_prefetched(&manifest, &tail[..], &mut output, STREAM_BATCH)
+            .unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(complete.bitmap().missing().next(), None);
+        Ok(())
+    }
+
+    #[test]
     fn staging_repair_survives_reopen_and_allows_only_the_missing_chunk() -> io::Result<()> {
         use crate::{layout::CHUNK_SIZE, recovery::checkpoint::SourceConfirmation};
         use std::os::unix::fs::FileExt;
