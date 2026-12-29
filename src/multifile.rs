@@ -184,6 +184,20 @@ impl RemoteRequest {
         }
         Ok(())
     }
+
+    /// Prepare every remote path before starting any transfer. Each callback
+    /// receives its original input index, wire path and shared request budget.
+    pub fn run(
+        self,
+        base: &str,
+        names: &[&str],
+        transfer: impl Fn(usize, &str, RequestBudget) -> Outcome + Sync,
+    ) -> Result<Report, NameError> {
+        let paths = self.prepare_names(base, names)?;
+        Ok(run_validated(paths.len(), |index, budget| {
+            transfer(index, &paths[index], budget)
+        }))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -296,9 +310,16 @@ pub fn run(
     transfer: impl Fn(usize, RequestBudget) -> Outcome + Sync,
 ) -> Result<Report, NameError> {
     check_relative_names(names)?;
+    Ok(run_validated(names.len(), transfer))
+}
+
+fn run_validated(
+    count: usize,
+    transfer: impl Fn(usize, RequestBudget) -> Outcome + Sync,
+) -> Report {
     let budget = RequestBudget::default();
     let first_failure = OnceLock::new();
-    let mut outcomes = vec![None; names.len()];
+    let mut outcomes = vec![None; count];
     let queue = Mutex::new(outcomes.iter_mut().enumerate());
     let worker = || loop {
         let next = queue.lock().unwrap().next();
@@ -315,18 +336,18 @@ pub fn run(
         *slot = Some(outcome);
     };
     thread::scope(|scope| {
-        if names.len() > 1 {
+        if count > 1 {
             // The caller drains the queue alone if a second worker cannot start.
             let _ = thread::Builder::new().spawn_scoped(scope, worker);
         }
         worker();
     });
-    Ok(Report {
+    Report {
         outcomes: outcomes.into_iter().map(Option::unwrap).collect(),
         exit: first_failure
             .into_inner()
             .map_or(ExitCode::SUCCESS, |code| ExitCode::from(code.get())),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -577,6 +598,48 @@ mod tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn remote_run_pairs_paths_with_original_indices_and_continues_after_unknown() {
+        let names = ["資料/春 2.txt", "a/b", "last"];
+        let expected = ["保存/資料/春 2.txt", "保存/a/b", "保存/last"];
+        let unknown = Unknown(NonZeroU8::new(4).unwrap());
+        let calls = [const { AtomicUsize::new(0) }; 3];
+        let report = RemoteRequest::Copy
+            .run("保存", &names, |index, path, _| {
+                assert_eq!(path, expected[index]);
+                calls[index].fetch_add(1, Ordering::Relaxed);
+                if index == 0 { unknown } else { Completed }
+            })
+            .unwrap();
+        assert_eq!(calls.map(AtomicUsize::into_inner), [1; 3]);
+        assert_eq!(report.outcomes(), [unknown, Completed, Completed]);
+        assert_eq!(report.exit_code(), ExitCode::from(4));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn remote_run_rejects_the_entire_list_before_any_transfer() {
+        let oversized = format!("{}x", "d/".repeat(crate::control::MAX_NAME / 2));
+        let check = |names: &[&str]| {
+            RemoteRequest::Copy
+                .run("base", names, |_, _, _| panic!("unexpected transfer"))
+                .err()
+        };
+        assert_eq!(check(&[]), Some(NameError::Empty));
+        assert_eq!(
+            check(&["first", "second", &oversized]),
+            Some(NameError::TooLong(InvalidName { index: 2 }))
+        );
+        assert_eq!(
+            check(&["first", "second", "first"]),
+            Some(NameError::Duplicate {
+                index: 2,
+                name: "first".into()
+            })
+        );
     }
 
     #[test]

@@ -61,6 +61,14 @@ input index and a shared request budget. The runner returns the
 outcomes in input order. An unknown outcome does not establish that a file
 was unpublished. The CLI does not yet run batches or persist their results.
 
+On Linux and Windows, use [`RemoteRequest::run`](../src/multifile.rs)
+to pass each transfer its input index, full remote name and shared
+request budget. For example, with base `archive` and names `["b", "dir/a"]`,
+index 1 always receives `archive/dir/a`, even if that transfer starts
+first. Use the index to look up the local file. A name error anywhere
+in the list prevents all callbacks. The caller supplies the transfer
+and remains responsible for authorization and filesystem checks.
+
 [`Report::failed_only_indices`](../src/multifile.rs) returns the zero-based
 positions of `Unpublished` files in the original input order. Neither
 `Unknown` nor `PublishedUncertain` qualifies, even with the same exit code.
