@@ -124,6 +124,13 @@ fn batch_lists_reject_empty_input_and_report_duplicates_in_both_formats() {
             &["--files-from", "names"],
             "invalid relative name at index 0",
         );
+        std::fs::write(&path, b"a\na\n\xff").unwrap();
+        check_list(&["--files-from", "names"], "cannot read UTF-8 batch list");
+        std::fs::write(&path, b"a\0a\0\xff").unwrap();
+        check_list(
+            &["--files-from=names", "--null"],
+            "cannot read UTF-8 batch list",
+        );
         check_list(&["--files-from", "missing"], "cannot read UTF-8 batch list");
 
         #[cfg(any(target_os = "linux", windows))]
