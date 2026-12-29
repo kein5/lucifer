@@ -58,6 +58,53 @@ fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code
     assert!(!message.contains("secret"));
 }
 
+#[test]
+fn batch_duplicate_reports_only_the_repeated_name_and_position() {
+    for [command, source, destination] in [
+        ["push", "local-secret", "lab:remote-secret"],
+        ["pull", "lab:remote-secret", "local-secret"],
+    ] {
+        let output = xfer()
+            .args([
+                command,
+                "--batch",
+                source,
+                destination,
+                "資料/春.txt",
+                "other-secret",
+                "資料/春.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim_end(),
+            r#"xfer: duplicate relative name "資料/春.txt" at index 2"#
+        );
+    }
+}
+
+#[test]
+fn batch_diagnostic_does_not_treat_bases_or_list_files_as_entries() {
+    check(
+        &["push", "--batch", "secret", "lab:dir", "secret", "other"],
+        2,
+    );
+    check(
+        &[
+            "pull",
+            "--batch",
+            "lab:dir",
+            "local",
+            "--files-from",
+            "secret",
+            "secret",
+        ],
+        2,
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn invalid_utf8_command_is_rejected_without_echoing_arguments() {

@@ -69,6 +69,15 @@ fn run(
 ) -> ExitCode {
     let command = args.next();
     let first = args.next();
+    if first.as_deref() == Some(OsStr::new("--batch")) {
+        return match command
+            .as_deref()
+            .and_then(|cmd| batch_duplicate(cmd, args))
+        {
+            Some(error) => diagnostic(2, &error.to_string()),
+            None => usage(),
+        };
+    }
     #[cfg(any(target_os = "linux", windows))]
     let (first, mode) = {
         let copy = matches!(
@@ -407,6 +416,53 @@ fn parse_hash(value: &OsStr) -> Option<Digest> {
         return None;
     }
     blake3::Hash::from_hex(hex).ok().map(Into::into)
+}
+
+fn batch_duplicate(
+    command: &OsStr,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<lucifer_xfer::multifile::NameError> {
+    use lucifer_xfer::multifile::{NameError, check_relative_names};
+
+    let source = args.next()?;
+    let destination = args.next()?;
+    match command.to_str()? {
+        "push" if local(&source) => remote(&destination)?,
+        "pull" if local(&destination) => remote(&source)?,
+        _ => return None,
+    };
+    let mut names = Vec::new();
+    for arg in args {
+        let name = arg.into_string().ok()?;
+        if name == "--files-from" || name.starts_with("--files-from=") {
+            return None;
+        }
+        names.push(name);
+    }
+    match check_relative_names(&names) {
+        Err(error @ NameError::Duplicate { .. }) => Some(error),
+        _ => None,
+    }
+}
+
+#[test]
+fn batch_duplicate_checks_only_explicit_relative_names() {
+    let check = |args: &[&str]| {
+        batch_duplicate(
+            OsStr::new("push"),
+            args.iter().map(std::ffi::OsString::from),
+        )
+    };
+    assert_eq!(
+        check(&["dir", "lab:dir", "dir", "other", "dir"]),
+        Some(lucifer_xfer::multifile::NameError::Duplicate {
+            index: 2,
+            name: "dir".into(),
+        })
+    );
+    assert_eq!(check(&["dir", "lab:dir", "dir"]), None);
+    assert_eq!(check(&["dir", "lab:dir", "--files-from", "a", "a"]), None);
+    assert_eq!(check(&["dir", "lab:dir", "a", "a", "--files-from=f"]), None);
 }
 
 fn usage() -> ExitCode {
