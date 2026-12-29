@@ -154,6 +154,18 @@ impl Report {
     }
 }
 
+/// Return true once seven full days have elapsed since batch resolution.
+/// Unresolved records stay retained. A clock reading before resolution is an error.
+pub fn retention_elapsed(
+    resolved_at: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> Result<bool, std::time::SystemTimeError> {
+    let Some(resolved_at) = resolved_at else {
+        return Ok(false);
+    };
+    Ok(now.duration_since(resolved_at)? >= std::time::Duration::from_secs(7 * 24 * 60 * 60))
+}
+
 /// Check destinations for new jobs only, returning one result per name in input order.
 /// The caller must supply an authorized, verified local NTFS base directory with
 /// `READ_CONTROL` and list access and keep its ancestors open throughout the check.
@@ -397,6 +409,20 @@ mod tests {
         });
         assert_eq!(report.outcomes(), [unknown, conflict, Completed]);
         assert_eq!(report.exit_code(), ExitCode::from(6));
+    }
+
+    #[test]
+    fn batch_retention_starts_at_resolution_and_lasts_seven_days() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let second = Duration::from_secs(1);
+        let resolved = UNIX_EPOCH + Duration::from_secs(1234);
+        let deadline = resolved + Duration::from_secs(604_800);
+        assert!(!retention_elapsed(None, deadline + second).unwrap());
+        assert!(retention_elapsed(Some(resolved), resolved - second).is_err());
+        assert!(!retention_elapsed(Some(resolved), deadline - second).unwrap());
+        assert!(retention_elapsed(Some(resolved), deadline).unwrap());
+        assert!(retention_elapsed(Some(resolved), deadline + second).unwrap());
     }
 
     #[test]

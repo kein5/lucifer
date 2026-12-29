@@ -37,6 +37,19 @@ Keep the principals and file order fixed for `--resume-batch`.
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.
 
+## Batch record retention
+
+Pass the recorded resolution time and the current time to
+[`multifile::retention_elapsed`](../src/multifile.rs). For an unresolved
+batch, pass `None`. Its retention period has not started, even if the
+batch was created more than seven days ago.
+
+The function returns `Ok(true)` once seven full 24-hour days have passed
+since resolution. If the clock reads earlier than the recorded resolution
+time, it returns a clock error. The caller supplies the resolution time.
+The function does not infer it from exit codes or file timestamps, and
+does not read or delete any records.
+
 ## Checking new Windows destinations
 
 On Windows, pass an authorized NTFS directory handle, the account and the
