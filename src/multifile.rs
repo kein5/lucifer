@@ -42,6 +42,7 @@ pub struct InvalidName {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NameError {
     InvalidBase,
+    Empty,
     Invalid(InvalidName),
     TooLong(InvalidName),
     /// The zero-based index points to the repeated occurrence.
@@ -61,6 +62,7 @@ impl fmt::Display for NameError {
             Self::Invalid(InvalidName { index }) => {
                 write!(f, "invalid relative name at index {index}")
             }
+            Self::Empty => f.write_str("empty batch list"),
             Self::Duplicate { index, name } => {
                 write!(f, "duplicate relative name {name:?} at index {index}")
             }
@@ -71,13 +73,16 @@ impl fmt::Display for NameError {
 impl std::error::Error for NameError {}
 
 /// Check spelling and exact duplicates in input order without rewriting names.
-/// This does not check list size, full path length, or filesystem aliases.
+/// Reject an empty list. Full path length and filesystem aliases need separate checks.
 pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), NameError> {
     #[cfg(not(windows))]
     use crate::valid_name;
     #[cfg(windows)]
     use crate::windows_path::wire as valid_name;
 
+    if names.is_empty() {
+        return Err(NameError::Empty);
+    }
     let mut seen = HashSet::new();
     for (index, name) in names.iter().enumerate() {
         let name = name.as_ref();
@@ -398,6 +403,17 @@ mod tests {
     fn batch_names_accept_nested_utf8_and_spaces() {
         let names = ["資料/春の予定.txt", "photos/day 1/image.png", "CONtext"].map(String::from);
         assert_eq!(check_relative_names(&names), Ok(()));
+    }
+
+    #[test]
+    fn empty_list_stops_before_any_transfer() {
+        let names: [&str; 0] = [];
+        assert_eq!(check_relative_names(&names), Err(NameError::Empty));
+        let Err(error) = run(&names, |_, _| panic!("unexpected transfer")) else {
+            panic!("empty list accepted");
+        };
+        assert_eq!(error, NameError::Empty);
+        assert_eq!(error.to_string(), "empty batch list");
     }
 
     #[test]
