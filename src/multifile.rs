@@ -253,13 +253,34 @@ impl<'a> ResumeIdentity<'a> {
         if outcomes.len() != self.names.len() {
             return Err(ResumeMismatch::OutcomeCount);
         }
+        Ok(unpublished_indices(outcomes.iter().copied())
+            .map(move |index| (index, self.names[index])))
+    }
+
+    /// Match a decoded record against this request before selecting any retry.
+    /// Supply both principals and the ordered name/outcome pairs from one record.
+    pub fn failed_only_from_entries<'b>(
+        &'b self,
+        saved_initiator: &[u8],
+        saved_agent: &[u8],
+        entries: &'b [(&str, Outcome)],
+    ) -> Result<impl Iterator<Item = (usize, &'a str)> + 'b, ResumeMismatch> {
+        if self.initiator != saved_initiator || self.agent != saved_agent {
+            return Err(ResumeMismatch::Identity);
+        }
+        if entries.len() != self.names.len() {
+            return Err(ResumeMismatch::OutcomeCount);
+        }
+        if entries.iter().map(|(name, _)| name).ne(self.names) {
+            return Err(ResumeMismatch::Identity);
+        }
+        let outcomes = entries.iter().map(|(_, outcome)| *outcome);
         Ok(unpublished_indices(outcomes).map(move |index| (index, self.names[index])))
     }
 }
 
-fn unpublished_indices(outcomes: &[Outcome]) -> impl Iterator<Item = usize> + '_ {
+fn unpublished_indices(outcomes: impl Iterator<Item = Outcome>) -> impl Iterator<Item = usize> {
     outcomes
-        .iter()
         .enumerate()
         .filter_map(|(index, outcome)| matches!(outcome, Outcome::Unpublished(_)).then_some(index))
 }
@@ -277,7 +298,7 @@ impl Report {
     /// Yields zero-based file indices in input order for `--failed-only`.
     /// Only failures known to have left the file unpublished qualify.
     pub fn failed_only_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        unpublished_indices(&self.outcomes)
+        unpublished_indices(self.outcomes.iter().copied())
     }
 
     pub fn exit_code(&self) -> ExitCode {
@@ -845,6 +866,58 @@ mod tests {
                 Some(ResumeMismatch::OutcomeCount)
             );
         }
+    }
+
+    #[test]
+    fn failed_only_from_entries_checks_even_completed_rows_before_returning() {
+        let names = ["a", "b", "c"];
+        let request = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        let mut rows = [
+            ("a", Unpublished(NonZeroU8::new(4).unwrap())),
+            ("b", Completed),
+            ("c", Completed),
+        ];
+        for (initiator, agent) in [(b"other", b"remote"), (b"local", b"change")] {
+            assert_eq!(
+                request
+                    .failed_only_from_entries(initiator, agent, &rows)
+                    .err(),
+                Some(ResumeMismatch::Identity)
+            );
+        }
+        for wrong_count in [&rows[..2], &[("a", Completed); 4][..]] {
+            assert_eq!(
+                request
+                    .failed_only_from_entries(b"local", b"remote", wrong_count)
+                    .err(),
+                Some(ResumeMismatch::OutcomeCount)
+            );
+        }
+        rows[2].0 = "different";
+        assert_eq!(
+            request
+                .failed_only_from_entries(b"local", b"remote", &rows)
+                .err(),
+            Some(ResumeMismatch::Identity)
+        );
+    }
+
+    #[test]
+    fn failed_only_from_entries_preserves_indices_and_outcome_kinds() {
+        let names = ["z", "dir/b", "x", "a", "last"];
+        let request = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        let code = NonZeroU8::new(4).unwrap();
+        let rows = [
+            ("z", Unknown(code)),
+            ("dir/b", Unpublished(code)),
+            ("x", PublishedUncertain(code)),
+            ("a", Completed),
+            ("last", Unpublished(code)),
+        ];
+        let candidates = request
+            .failed_only_from_entries(b"local", b"remote", &rows)
+            .unwrap();
+        assert_eq!(candidates.collect::<Vec<_>>(), [(1, "dir/b"), (4, "last")]);
     }
 
     #[test]
