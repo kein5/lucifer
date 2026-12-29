@@ -555,11 +555,20 @@ mod tests {
 
     #[test]
     fn truncated_prefetched_reply_reopens_with_only_the_tail_missing() -> io::Result<()> {
+        check_prefetch_resume(false)
+    }
+
+    #[test]
+    fn repaired_prefix_survives_a_second_truncated_prefetched_reply() -> io::Result<()> {
+        check_prefetch_resume(true)
+    }
+
+    fn check_prefetch_resume(repair_prefix: bool) -> io::Result<()> {
         use crate::{
             chunk, layout::CHUNK_SIZE, recovery::checkpoint::batch::Request, sender::Sender,
         };
 
-        let local = LocalDir::create("prefetch-resume")?;
+        let local = LocalDir::create(&format!("prefetch-resume-{repair_prefix}"))?;
         let root = File::open(&local.0)?;
         let destination = || RootedDestination::open(&root, "final");
         let parent = *destination()?.parent_id();
@@ -610,9 +619,32 @@ mod tests {
             Err(ReceiveError::Transport(e)) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
 
-        let recovered = recover_staging(destination()?, binding, &manifest, 91).unwrap();
+        if repair_prefix {
+            use std::os::unix::fs::FileExt;
+
+            let path = local.0.join(format!(".lucifer/job-{:032x}", binding.job));
+            let journal = fs::read(path)?;
+            let saved = replay(&journal)?;
+            assert_eq!(saved.checkpoints.recorded, [0]);
+            let stage = local.0.join(saved.header.name);
+            File::options()
+                .write(true)
+                .open(stage)?
+                .write_all_at(&[0], 0)?;
+
+            let retry = recover_staging(destination()?, binding, &manifest, 91).unwrap();
+            assert!(retry.bitmap().missing().eq([0, 1]));
+            let (_, mut replies) = exchange(91, &[0, 1]);
+            replies.pop();
+            assert!(matches!(
+                retry.receive_prefetched(&manifest, &replies[..], io::sink(), STREAM_BATCH),
+                Err(ReceiveError::Transport(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+        }
+
+        let recovered = recover_staging(destination()?, binding, &manifest, 92).unwrap();
         assert!(recovered.bitmap().missing().eq([1]));
-        let (expected, tail) = exchange(91, &[1]);
+        let (expected, tail) = exchange(92, &[1]);
         let mut output = Vec::new();
         let complete = recovered
             .receive_prefetched(&manifest, &tail[..], &mut output, STREAM_BATCH)
