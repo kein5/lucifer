@@ -372,6 +372,7 @@ mod tests {
         };
 
         const CHILD: &str = "LUCIFER_TEST_UNCHECKPOINTED_TAIL";
+        const PENDING: &str = "first requested";
         const READY: &str = "tail written";
         let child_dir = std::env::var_os(CHILD);
         let local;
@@ -402,6 +403,13 @@ mod tests {
             let mut receiver = reopen(91).unwrap();
             let attempt = receiver.attempt();
             let mut batch = receiver.batch(&manifest).unwrap();
+            let first = batch.request(attempt, 0).unwrap();
+            writeln!(io::stdout(), "\n{PENDING}")?;
+            io::stdin().read_exact(&mut [0])?;
+            batch.receive(first, &data[..CHUNK_SIZE as usize]).unwrap();
+            batch.finish()?;
+
+            let mut batch = receiver.batch(&manifest).unwrap();
             let tail = batch.request(attempt, 1).unwrap();
             batch.receive(tail, &[7]).unwrap();
             writeln!(io::stdout(), "\n{READY}")?;
@@ -409,21 +417,14 @@ mod tests {
             return Ok(());
         }
 
-        {
-            let mut receiver = LinuxStore::create(
-                destination()?.into_parent(),
-                &binding,
-                &manifest,
-                90,
-                4096,
-                |file, name, stage| DiskJournal::initialize(file, name, stage, binding, &canonical),
-            )?;
-            let attempt = receiver.attempt();
-            let mut batch = receiver.batch(&manifest).unwrap();
-            let first = batch.request(attempt, 0).unwrap();
-            batch.receive(first, &data[..CHUNK_SIZE as usize]).unwrap();
-            batch.finish()?;
-        }
+        LinuxStore::create(
+            destination()?.into_parent(),
+            &binding,
+            &manifest,
+            90,
+            4096,
+            |file, name, stage| DiskJournal::initialize(file, name, stage, binding, &canonical),
+        )?;
 
         let mut child = Command::new(std::env::current_exe()?)
             .args([
@@ -434,20 +435,29 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let output = BufReader::new(child.stdout.take().unwrap());
-        if !output
-            .lines()
-            .map_while(Result::ok)
-            .any(|line| line == READY)
-        {
-            panic!("receiver exited before writing the tail: {}", child.wait()?);
-        }
-        let busy = matches!(reopen(92), Err(super::super::RecoveryError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock);
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut wait_for = |signal: &str| -> io::Result<()> {
+            for line in lines.by_ref() {
+                let line = line?;
+                if line == PENDING || line == READY {
+                    assert_eq!(line, signal);
+                    return Ok(());
+                }
+            }
+            Err(io::ErrorKind::UnexpectedEof.into())
+        };
+        let busy = |nonce| matches!(reopen(nonce), Err(super::super::RecoveryError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock);
+        wait_for(PENDING)?;
+        let before_receive = busy(92);
+        child.stdin.as_mut().unwrap().write_all(&[1])?;
+        wait_for(READY)?;
+        let after_write = busy(93);
         child.kill()?;
         assert_eq!(child.wait()?.signal(), Some(libc::SIGKILL));
-        assert!(busy);
+        assert!(before_receive);
+        assert!(after_write);
 
-        let mut receiver = reopen(93).unwrap();
+        let mut receiver = reopen(94).unwrap();
         assert!(receiver.bitmap().missing().eq([1]));
         let attempt = receiver.attempt();
         let mut batch = receiver.batch(&manifest).unwrap();
@@ -455,7 +465,7 @@ mod tests {
         batch.receive(tail, &[7]).unwrap();
         batch.finish()?;
         drop(receiver);
-        assert_eq!(reopen(94).unwrap().bitmap().missing().next(), None);
+        assert_eq!(reopen(95).unwrap().bitmap().missing().next(), None);
         Ok(())
     }
 
