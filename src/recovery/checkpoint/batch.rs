@@ -817,6 +817,52 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_prefetch_returns_both_shared_request_slots() {
+        let budget = RequestBudget::default();
+        let layout = Layout::new(9 * u64::from(CHUNK_SIZE)).unwrap();
+        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 9]).unwrap();
+        let other = Manifest::parse(&encoded, None).unwrap();
+        let mut busy = sharing(&other, &budget);
+        let mut batch = busy.batch(&other).unwrap();
+        for index in 0..6 {
+            batch.request(ATTEMPT, index).unwrap();
+        }
+
+        let data = vec![7; CHUNK_SIZE as usize + 1];
+        let layout = Layout::new(data.len() as u64).unwrap();
+        let encoded = plan(&mut &data[..], layout, None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let frames = replies(&data, &manifest);
+        let mut expected = Vec::new();
+        for index in 0..2 {
+            chunk::request(
+                &mut expected,
+                Request {
+                    attempt: ATTEMPT,
+                    number: u64::from(index) + 1,
+                    index,
+                },
+            )
+            .unwrap();
+        }
+        expected.pop();
+        let mut output = vec![0xff; expected.len()];
+        let result = sharing(&manifest, &budget).receive_prefetched(
+            &manifest,
+            &frames[..],
+            &mut output[..],
+            STREAM_BATCH,
+        );
+        assert!(
+            matches!(result, Err(ReceiveError::Transport(e)) if e.kind() == io::ErrorKind::WriteZero)
+        );
+        assert_eq!(output, expected);
+        batch.request(ATTEMPT, 6).unwrap();
+        batch.request(ATTEMPT, 7).unwrap();
+        assert!(matches!(batch.request(ATTEMPT, 8), Err(Error::Full)));
+    }
+
+    #[test]
     fn batch_runner_shares_eight_request_slots_across_files() {
         let (tx, rx) = mpsc::channel();
         crate::multifile::run(&["a", "b"], |_, budget| {
