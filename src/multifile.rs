@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(windows)]
+pub mod windows;
 
 use crate::recovery::checkpoint::batch::RequestBudget;
 use std::{
@@ -100,6 +102,26 @@ pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), NameError> 
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn read_bounded(file: &std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+
+    let len = file.metadata()?.len();
+    if len > max_bytes {
+        return Err(ErrorKind::InvalidData.into());
+    }
+
+    let mut bytes = Vec::new();
+    file.take(len).read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    #[cfg(target_os = "linux")]
+    crate::linux::validate_private(&after)?;
+    if bytes.len() as u64 != len || after.len() != len {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
 }
 
 /// Inspect each source under a caller-authorized root in input order.

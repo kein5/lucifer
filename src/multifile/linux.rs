@@ -1,8 +1,8 @@
-use crate::linux::{reopen_private, validate_directory, validate_private};
+use crate::linux::{reopen_private, validate_directory};
 use std::{
     ffi::CStr,
     fs::File,
-    io::{self, ErrorKind, Read},
+    io::{self, ErrorKind},
 };
 
 /// Read one existing record under an authorized private directory.
@@ -14,19 +14,7 @@ pub fn read_record(directory: &File, name: &CStr, max_bytes: u64) -> io::Result<
     }
     validate_directory(directory)?;
     let file = reopen_private(directory, name, libc::O_RDONLY)?;
-    let len = file.metadata()?.len();
-    if len > max_bytes {
-        return Err(ErrorKind::InvalidData.into());
-    }
-
-    let mut bytes = Vec::new();
-    (&file).take(len).read_to_end(&mut bytes)?;
-    let after = file.metadata()?;
-    validate_private(&after)?;
-    if bytes.len() as u64 != len || after.len() != len {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
+    super::read_bounded(&file, max_bytes)
 }
 
 #[cfg(test)]
