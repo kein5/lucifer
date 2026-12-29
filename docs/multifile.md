@@ -93,7 +93,7 @@ positions of `Unpublished` files in the original input order. Neither
 A failed batch can therefore have no retry candidates. Selecting files
 does not change the report or start a transfer.
 
-For `--resume-batch`, construct both identities with
+For `--resume-batch`, construct the requested identity with
 [`ResumeIdentity::new`](../src/multifile.rs). It rejects empty lists,
 invalid names and duplicates. Compare the saved and current identities
 before selecting failed files.
@@ -103,11 +103,16 @@ files. For example, if only `b` failed in `[a, b]`, neither `[b]` nor
 `[b, a]` matches the original batch. A match still requires authorization
 and each job's recovery checks.
 
-For `--failed-only`, call [`saved.failed_only(&requested, outcomes)`](../src/multifile.rs)
-with the outcomes from the same saved record, in original input order.
-The method checks both identities and requires one outcome per name
-before returning any candidates. It cannot verify the origin of the
-outcomes. The caller must keep them with their saved identity.
+For `--failed-only`, keep each decoded relative name with its outcome.
+Pass the saved principal bytes and the ordered slice of `(&str, Outcome)`
+pairs to `requested.failed_only_from_entries(initiator, agent, entries)`.
+The method checks every name before returning an iterator. Even a
+mismatch in the last completed file prevents retrying an earlier failure.
+
+If the saved identity and outcomes are already separate, construct the
+saved identity with `ResumeIdentity::new` and use
+`saved.failed_only(&requested, outcomes)`. Both APIs require the caller
+to supply data from one trusted record. Neither verifies its origin.
 
 For example, with `[a, b, c]` and outcomes `[Completed, Unpublished, Unknown]`,
 only `(1, "b")` qualifies. A mismatch is an error. A matching record with
