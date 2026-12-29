@@ -38,9 +38,10 @@ pub struct InvalidName {
     pub index: usize,
 }
 
-/// The first invalid or repeated relative name in input order.
+/// A problem with the batch name list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NameError {
+    Empty,
     Invalid(InvalidName),
     /// The zero-based index points to the repeated occurrence.
     Duplicate {
@@ -55,6 +56,7 @@ impl fmt::Display for NameError {
             Self::Invalid(InvalidName { index }) => {
                 write!(f, "invalid relative name at index {index}")
             }
+            Self::Empty => f.write_str("empty batch list"),
             Self::Duplicate { index, name } => {
                 write!(f, "duplicate relative name {name:?} at index {index}")
             }
@@ -65,13 +67,16 @@ impl fmt::Display for NameError {
 impl std::error::Error for NameError {}
 
 /// Check spelling and exact duplicates in input order without rewriting names.
-/// This does not check list size, full path length, or filesystem aliases.
+/// Reject an empty list. Full path length and filesystem aliases need separate checks.
 pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), NameError> {
     #[cfg(not(windows))]
     use crate::valid_name;
     #[cfg(windows)]
     use crate::windows_path::wire as valid_name;
 
+    if names.is_empty() {
+        return Err(NameError::Empty);
+    }
     let mut seen = HashSet::new();
     for (index, name) in names.iter().enumerate() {
         let name = name.as_ref();
@@ -161,6 +166,33 @@ pub enum Outcome {
     Unpublished(NonZeroU8),
     PublishedUncertain(NonZeroU8),
     Unknown(NonZeroU8),
+}
+
+/// Compare the saved batch with the current request before filtering for `--failed-only`.
+/// Both authenticated principals and the full list of validated relative names
+/// must match exactly, in their original roles and input order.
+/// This comparison neither authorizes a transfer nor persists a record.
+#[derive(Eq, PartialEq)]
+pub struct ResumeIdentity<'a> {
+    initiator: &'a [u8],
+    agent: &'a [u8],
+    names: &'a [&'a str],
+}
+
+impl<'a> ResumeIdentity<'a> {
+    /// Validate the full list before comparing saved and requested identities.
+    pub fn new(
+        initiator: &'a [u8],
+        agent: &'a [u8],
+        names: &'a [&'a str],
+    ) -> Result<Self, NameError> {
+        check_relative_names(names)?;
+        Ok(Self {
+            initiator,
+            agent,
+            names,
+        })
+    }
 }
 
 pub struct Report {
@@ -277,6 +309,37 @@ mod tests {
     use Outcome::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn resume_rejects_empty_and_duplicate_lists_before_comparison() {
+        assert!(matches!(
+            ResumeIdentity::new(b"local", b"remote", &[]),
+            Err(NameError::Empty)
+        ));
+        assert!(matches!(
+            ResumeIdentity::new(b"local", b"remote", &["a", "a"]),
+            Err(NameError::Duplicate { index: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn resume_requires_both_principals_and_the_full_ordered_list() {
+        let saved = ResumeIdentity::new(b"local", b"remote", &["a", "dir/b"]).unwrap();
+        let first = String::from("a");
+        let names = [first.as_str(), "dir/b"];
+        assert!(saved == ResumeIdentity::new(b"local", b"remote", &names).unwrap());
+        assert!(saved != ResumeIdentity::new(b"other", b"remote", &names).unwrap());
+        assert!(saved != ResumeIdentity::new(b"local", b"other", &names).unwrap());
+        for names in [
+            &["dir/b", "a"][..],
+            &["dir/b"],
+            &["a"],
+            &["a", "dir/b", "c"],
+            &["a", "dir/B"],
+        ] {
+            assert!(saved != ResumeIdentity::new(b"local", b"remote", names).unwrap());
+        }
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn remote_names_count_base_separator_and_utf8_bytes_for_each_request() {
@@ -331,6 +394,17 @@ mod tests {
     fn batch_names_accept_nested_utf8_and_spaces() {
         let names = ["資料/春の予定.txt", "photos/day 1/image.png", "CONtext"].map(String::from);
         assert_eq!(check_relative_names(&names), Ok(()));
+    }
+
+    #[test]
+    fn empty_list_stops_before_any_transfer() {
+        let names: [&str; 0] = [];
+        assert_eq!(check_relative_names(&names), Err(NameError::Empty));
+        let Err(error) = run(&names, |_, _| panic!("unexpected transfer")) else {
+            panic!("empty list accepted");
+        };
+        assert_eq!(error, NameError::Empty);
+        assert_eq!(error.to_string(), "empty batch list");
     }
 
     #[test]

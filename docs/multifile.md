@@ -10,6 +10,11 @@ For push and pull, `--batch` takes two base paths. List relative names
 as arguments or supply them with `--files-from`. The first version
 requires an explicit list and existing parent directories.
 
+Decision set 644 rejects an empty list before starting any transfers.
+The error is `NameError::Empty` (`empty batch list`). Decision set 647
+uses newline-separated names by default for `--files-from` and NUL
+separators when requested.
+
 Run two files concurrently by default. Each file uses a separate
 connection. All files share eight payload slots.
 
@@ -38,7 +43,16 @@ positions of `Unpublished` files in the original input order. Neither
 A failed batch can therefore have no retry candidates. Selecting files
 does not change the report or start a transfer.
 
-Keep the principals and file order fixed for `--resume-batch`.
+For `--resume-batch`, construct both identities with
+[`ResumeIdentity::new`](../src/multifile.rs). It rejects empty lists,
+invalid names and duplicates. Compare the saved and current identities
+before selecting failed files.
+Both authenticated principals must match in their original roles. Compare
+the full validated list of relative names in order, including completed
+files. For example, if only `b` failed in `[a, b]`, neither `[b]` nor
+`[b, a]` matches the original batch. A match still requires authorization
+and each job's recovery checks.
+
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.
 
@@ -95,7 +109,7 @@ for inspection. A pull checks its expected digest locally.
 
 Before calling `run`, the caller still needs to verify the base paths,
 filesystem limits, existing parents and destination conflicts. These
-checks do not parse `--files-from` or decide how to handle an empty list.
+checks take decoded names. They do not read the list file.
 
 ## Inspecting batch sources
 
