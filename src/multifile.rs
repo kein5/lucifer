@@ -219,6 +219,12 @@ pub struct ResumeIdentity<'a> {
     names: &'a [&'a str],
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum ResumeMismatch {
+    Identity,
+    OutcomeCount,
+}
+
 impl<'a> ResumeIdentity<'a> {
     /// Validate the full list before comparing saved and requested identities.
     pub fn new(
@@ -233,6 +239,29 @@ impl<'a> ResumeIdentity<'a> {
             names,
         })
     }
+
+    /// Supply outcomes from this saved batch in their original order.
+    /// Check the full request before yielding unpublished files by index and name.
+    pub fn failed_only<'b>(
+        &'b self,
+        requested: &ResumeIdentity<'_>,
+        outcomes: &'b [Outcome],
+    ) -> Result<impl Iterator<Item = (usize, &'a str)> + 'b, ResumeMismatch> {
+        if self != requested {
+            return Err(ResumeMismatch::Identity);
+        }
+        if outcomes.len() != self.names.len() {
+            return Err(ResumeMismatch::OutcomeCount);
+        }
+        Ok(unpublished_indices(outcomes).map(move |index| (index, self.names[index])))
+    }
+}
+
+fn unpublished_indices(outcomes: &[Outcome]) -> impl Iterator<Item = usize> + '_ {
+    outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, outcome)| matches!(outcome, Outcome::Unpublished(_)).then_some(index))
 }
 
 pub struct Report {
@@ -248,12 +277,7 @@ impl Report {
     /// Yields zero-based file indices in input order for `--failed-only`.
     /// Only failures known to have left the file unpublished qualify.
     pub fn failed_only_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, outcome)| {
-                matches!(outcome, Outcome::Unpublished(_)).then_some(index)
-            })
+        unpublished_indices(&self.outcomes)
     }
 
     pub fn exit_code(&self) -> ExitCode {
@@ -723,6 +747,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_only_checks_the_entire_saved_batch_before_selection() {
+        let names = ["a", "dir/b", "c"];
+        let saved = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        let outcomes = [
+            Completed,
+            Unpublished(NonZeroU8::new(4).unwrap()),
+            Completed,
+        ];
+        for requested in [
+            ResumeIdentity::new(b"other", b"remote", &names).unwrap(),
+            ResumeIdentity::new(b"local", b"other", &names).unwrap(),
+            ResumeIdentity::new(b"local", b"remote", &["c", "dir/b", "a"]).unwrap(),
+        ] {
+            assert_eq!(
+                saved.failed_only(&requested, &outcomes).err(),
+                Some(ResumeMismatch::Identity)
+            );
+        }
+        for wrong_count in [&outcomes[..2], &[Completed; 4][..]] {
+            assert_eq!(
+                saved.failed_only(&saved, wrong_count).err(),
+                Some(ResumeMismatch::OutcomeCount)
+            );
+        }
+    }
+
+    #[test]
     fn failed_only_selects_unpublished_files_in_input_order() {
         let code = NonZeroU8::new(4).unwrap();
         let files = [
@@ -732,7 +783,12 @@ mod tests {
             Unknown(code),
             Unpublished(NonZeroU8::new(6).unwrap()),
         ];
-        let report = run(&["a", "b", "c", "d", "e"], |i, _| files[i]).unwrap();
+        let names = ["a", "b", "c", "d", "e"];
+        let report = run(&names, |i, _| files[i]).unwrap();
+        let saved = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        let requested = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        let candidates = saved.failed_only(&requested, report.outcomes()).unwrap();
+        assert_eq!(candidates.collect::<Vec<_>>(), [(1, "b"), (4, "e")]);
         assert_eq!(report.failed_only_indices().collect::<Vec<_>>(), [1, 4]);
         assert_eq!(report.outcomes(), files);
     }
@@ -742,6 +798,11 @@ mod tests {
         let code = NonZeroU8::new(4).unwrap();
         let files = [Unknown(code), Completed, PublishedUncertain(code)];
         let report = run(&["a", "b", "c"], |i, _| files[i]).unwrap();
+        let saved = ResumeIdentity::new(b"local", b"remote", &["a", "b", "c"]).unwrap();
+        assert_eq!(
+            saved.failed_only(&saved, report.outcomes()).unwrap().next(),
+            None
+        );
         assert_eq!(report.failed_only_indices().next(), None);
         assert_eq!(report.exit_code(), ExitCode::from(4));
     }

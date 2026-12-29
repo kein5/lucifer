@@ -85,8 +85,16 @@ files. For example, if only `b` failed in `[a, b]`, neither `[b]` nor
 `[b, a]` matches the original batch. A match still requires authorization
 and each job's recovery checks.
 
-Only failures known to have left the file unpublished qualify for
-`--failed-only`. Keep the batch records for seven days after resolution.
+For `--failed-only`, call [`saved.failed_only(&requested, outcomes)`](../src/multifile.rs)
+with the outcomes from the same saved record, in original input order.
+The method checks both identities and requires one outcome per name
+before returning any candidates. It cannot verify the origin of the
+outcomes. The caller must keep them with their saved identity.
+
+For example, with `[a, b, c]` and outcomes `[Completed, Unpublished, Unknown]`,
+only `(1, "b")` qualifies. A mismatch is an error. A matching record with
+no confirmed unpublished failures yields an empty iterator. Neither case
+starts a transfer. Keep the batch records for seven days after resolution.
 
 ## Batch record retention
 
