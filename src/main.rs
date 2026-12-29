@@ -1,3 +1,4 @@
+mod batch;
 #[cfg(any(target_os = "linux", windows))]
 use lucifer_xfer::{control, recovery::reconcile::Direction};
 #[cfg(target_os = "linux")]
@@ -69,6 +70,12 @@ fn run(
 ) -> ExitCode {
     let command = args.next();
     let first = args.next();
+    if first.as_deref() == Some(OsStr::new("--batch")) {
+        return match command.as_deref() {
+            Some(cmd) => check_batch(cmd, args),
+            None => usage(),
+        };
+    }
     #[cfg(any(target_os = "linux", windows))]
     let (first, mode) = {
         let copy = matches!(
@@ -407,6 +414,25 @@ fn parse_hash(value: &OsStr) -> Option<Digest> {
         return None;
     }
     blake3::Hash::from_hex(hex).ok().map(Into::into)
+}
+
+fn check_batch(command: &OsStr, mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let (Some(source), Some(destination)) = (args.next(), args.next()) else {
+        return usage();
+    };
+    match command.to_str() {
+        Some("push") if local(&source) && remote(&destination).is_some() => {}
+        Some("pull") if remote(&source).is_some() && local(&destination) => {}
+        _ => return usage(),
+    }
+    let names = match batch::names(args) {
+        Ok(names) => names,
+        Err(message) => return diagnostic(2, message),
+    };
+    match lucifer_xfer::multifile::check_relative_names(&names) {
+        Err(error) => diagnostic(2, &error.to_string()),
+        Ok(()) => usage(),
+    }
 }
 
 fn usage() -> ExitCode {
