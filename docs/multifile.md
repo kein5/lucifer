@@ -132,6 +132,24 @@ time, it returns a clock error. The caller supplies the resolution time.
 The function does not infer it from exit codes or file timestamps, and
 does not read or delete any records.
 
+## Creating a private record on Linux
+
+Pass an authorized, syncable directory handle, a single file name and
+the encoded bytes to [`multifile::create_record`](../src/multifile/create.rs).
+The effective user must own the directory with mode `0700`. The caller
+chooses the record format and location. Use a directory dedicated to
+batch records and keep its contents stable during publication.
+
+The writer syncs an unnamed file before linking it with mode `0600`.
+It never replaces an existing entry. A successful return also confirms
+that the directory sync succeeded.
+
+- `CreateError::Unpublished` means this attempt did not publish a record.
+  An earlier record may already exist under the same name.
+- `CreateError::PublishedUncertain` means the link succeeded but the
+  directory sync failed. Check the existing record before retrying.
+  Its survival across a crash is uncertain.
+
 ## Checking new Windows destinations
 
 On Windows, pass an authorized NTFS directory handle, the account and the

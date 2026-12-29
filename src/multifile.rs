@@ -10,6 +10,11 @@ use std::{
     thread,
 };
 
+#[cfg(target_os = "linux")]
+mod create;
+#[cfg(target_os = "linux")]
+pub use create::{CreateError, create_record};
+
 /// Check destinations for new jobs only under an authorized private base directory.
 /// Returns one result per name in input order without writing or reserving paths.
 /// Use [`check_relative_names`] for duplicates and recheck destinations at execution time.
