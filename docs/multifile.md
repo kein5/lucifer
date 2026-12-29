@@ -36,7 +36,14 @@ NUL instead, preserving embedded newlines. A final separator is optional.
 Spaces are preserved. An empty entry is an invalid name.
 
 For example, `xfer pull --batch lab:dir local --files-from names --null`
-checks a NUL-separated list. The CLI still prints usage for a valid list
+checks a NUL-separated list. On Linux and Windows, the CLI uses
+[`RemoteRequest::validate_names`](../src/multifile.rs) to check both
+argument and file lists against the same limits as `prepare_names`.
+For this example the wire prefix is `dir/`, excluding `lab:`. If the
+second name would exceed the copy request limit, the CLI reports
+`remote name exceeds request limit at index 1` and exits with code 2.
+
+The CLI still prints usage for a valid list
 until batch transfers are connected. This check never connects to a host.
 
 Decision set 627 settles two rules for a validated batch:

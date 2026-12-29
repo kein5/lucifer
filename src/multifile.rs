@@ -140,15 +140,19 @@ pub enum RemoteRequest {
 
 #[cfg(any(target_os = "linux", windows))]
 impl RemoteRequest {
-    /// Check the remote base, relative names and request limits before joining.
-    /// An empty base leaves each name unchanged. Results follow input order.
-    pub fn prepare_names(self, base: &str, names: &[&str]) -> Result<Vec<String>, NameError> {
+    /// Check the remote base, relative names and request limits without joining paths.
+    pub fn validate_names(self, base: &str, names: &[impl AsRef<str>]) -> Result<(), NameError> {
         if !base.is_empty() && !crate::valid_name(base) {
             return Err(NameError::InvalidBase);
         }
         check_relative_names(names)?;
         self.check_name_lengths(base, names)
-            .map_err(NameError::TooLong)?;
+            .map_err(NameError::TooLong)
+    }
+
+    /// Validate and join names in input order. An empty base leaves each name unchanged.
+    pub fn prepare_names(self, base: &str, names: &[&str]) -> Result<Vec<String>, NameError> {
+        self.validate_names(base, names)?;
         let separator = if base.is_empty() { "" } else { "/" };
         Ok(names
             .iter()
@@ -400,6 +404,17 @@ mod tests {
             assert_eq!(
                 request.check_name_lengths(base, &["ok", &name, &longer, &longer]),
                 Err(InvalidName { index: 2 }),
+                "{request:?}"
+            );
+            let owned = [name, longer];
+            assert_eq!(
+                request.validate_names(base, &owned[..1]),
+                Ok(()),
+                "{request:?}"
+            );
+            assert_eq!(
+                request.validate_names(base, &owned),
+                Err(NameError::TooLong(InvalidName { index: 1 })),
                 "{request:?}"
             );
         }
