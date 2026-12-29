@@ -20,6 +20,7 @@ use crate::recovery::{
         },
     },
     journal::header,
+    readback,
     reconcile::Direction,
 };
 use std::io;
@@ -213,7 +214,7 @@ pub(crate) fn check_publication(
         &partial,
         &destination,
         saved.header.identity,
-        saved.publication,
+        &saved.publication,
     )?;
     let mut store =
         LinuxStore::open_published(parent, partial, destination, saved.header, entry, lock)?;
@@ -256,6 +257,11 @@ pub(crate) fn check_publication(
                 .map_err(FinishError::PublishedUncertain)?;
         }
         Ok(action) => return Err(FinishError::Reconcile(ReconcileError::Action(action))),
+        Err(readback::Error::Size | readback::Error::Digest)
+            if saved.publication == Publication::Receipt =>
+        {
+            return Err(FinishError::ReceiptIntegrityMismatch);
+        }
         Err(e) => return Err(FinishError::Reconcile(ReconcileError::Verification(e))),
     }
     store
@@ -280,10 +286,10 @@ fn check_receipt_names(
     partial: &std::ffi::CStr,
     destination: &std::ffi::CStr,
     identity: StageIdentity,
-    publication: Publication,
+    publication: &Publication,
 ) -> Result<(), FinishError> {
     let named = super::lookup(parent, destination, libc::O_PATH | libc::O_NOFOLLOW);
-    if publication == Publication::Intent
+    if *publication == Publication::Intent
         && matches!(&named, Err(e) if e.kind() == io::ErrorKind::NotFound)
     {
         return Err(FinishError::Reconcile(ReconcileError::Action(
@@ -307,7 +313,14 @@ fn check_receipt_names(
         }
         Err(e) => return Err(e.into()),
     };
-    if StageIdentity::from(&named) != identity || super::validate_private(&named).is_err() {
+    if StageIdentity::from(&named) != identity {
+        return Err(if *publication == Publication::Receipt && named.is_file() {
+            FinishError::ReceiptIdentityMismatch
+        } else {
+            conflict
+        });
+    }
+    if super::validate_private(&named).is_err() {
         return Err(conflict);
     }
     Ok(())
@@ -1247,7 +1260,8 @@ mod tests {
         bytes: &[u8],
     ) -> io::Result<()> {
         use super::super::{FinishError::Reconcile, namespace};
-        use crate::{initiator::PendingJob, recovery::readback};
+        use crate::initiator::PendingJob;
+        use std::os::unix::fs::PermissionsExt;
 
         fs::remove_file(dir.join("source"))?;
         let parent = File::open(dir)?;
@@ -1294,13 +1308,16 @@ mod tests {
         fs::write(&partial, b"stage")?;
         conflict(&plan.binding);
         fs::remove_file(&partial)?;
-        fs::write(&destination, b"payloae")?;
-        assert!(matches!(
-            query(&plan.binding),
-            Err(Reconcile(ReconcileError::Verification(
-                readback::Error::Digest
-            )))
-        ));
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o640))?;
+        conflict(&plan.binding);
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+        for altered in [b"payloae".as_slice(), b"pay"] {
+            fs::write(&destination, altered)?;
+            assert!(matches!(
+                query(&plan.binding),
+                Err(FinishError::ReceiptIntegrityMismatch)
+            ));
+        }
         let original = dir.join("inbox/original");
         fs::rename(&destination, &original)?;
         conflict(&other);
@@ -1316,15 +1333,15 @@ mod tests {
         fs::remove_file(&destination)?;
         fs::write(&destination, b"payload")?;
         for mode in [0o644, 0o600] {
-            fs::set_permissions(
-                &destination,
-                std::os::unix::fs::PermissionsExt::from_mode(mode),
-            )?;
-            conflict(&plan.binding);
+            fs::set_permissions(&destination, fs::Permissions::from_mode(mode))?;
+            assert!(matches!(
+                query(&plan.binding),
+                Err(FinishError::ReceiptIdentityMismatch)
+            ));
         }
         let journal = dir.join(format!("inbox/.lucifer/job-{:032x}", attempt.job));
         assert_eq!(fs::read(&journal)?, bytes);
-        fs::rename(original, &destination)?;
+        fs::rename(&original, &destination)?;
         fs::write(&destination, b"payload")?;
         let intent = bytes.len() - 36;
         for end in [intent - 1, intent, bytes.len() - 1] {
@@ -1345,7 +1362,11 @@ mod tests {
                 Err(Reconcile(ReconcileError::Action(Action::Unknown)))
             ));
             assert_eq!(fs::read(&journal)?, torn);
-            fs::rename(&partial, &destination)?;
+            fs::rename(&partial, &original)?;
+            fs::write(&destination, b"payload")?;
+            conflict(&plan.binding);
+            fs::remove_file(&destination)?;
+            fs::rename(&original, &destination)?;
             fs::write(&destination, b"payloae")?;
             assert!(matches!(
                 query(&plan.binding),
