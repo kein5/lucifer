@@ -10,6 +10,11 @@ For push and pull, `--batch` takes two base paths. List relative names
 as arguments or supply them with `--files-from`. The first version
 requires an explicit list and existing parent directories.
 
+Decision set 644 rejects an empty list before starting any transfers.
+The error is `NameError::Empty` (`empty batch list`). Decision set 647
+uses newline-separated names by default for `--files-from` and NUL
+separators when requested.
+
 Run two files concurrently by default. Each file uses a separate
 connection. All files share eight payload slots.
 
@@ -49,6 +54,19 @@ does not change the report or start a transfer.
 Keep the principals and file order fixed for `--resume-batch`.
 Only failures known to have left the file unpublished qualify for
 `--failed-only`. Keep the batch records for seven days after resolution.
+
+## Batch record retention
+
+Pass the recorded resolution time and the current time to
+[`multifile::retention_elapsed`](../src/multifile.rs). For an unresolved
+batch, pass `None`. Its retention period has not started, even if the
+batch was created more than seven days ago.
+
+The function returns `Ok(true)` once seven full 24-hour days have passed
+since resolution. If the clock reads earlier than the recorded resolution
+time, it returns a clock error. The caller supplies the resolution time.
+The function does not infer it from exit codes or file timestamps, and
+does not read or delete any records.
 
 ## Checking new Windows destinations
 
@@ -90,7 +108,7 @@ for inspection. A pull checks its expected digest locally.
 
 Before calling `run`, the caller still needs to verify the base paths,
 filesystem limits, existing parents and destination conflicts. These
-checks do not parse `--files-from` or decide how to handle an empty list.
+checks take decoded names. They do not read the list file.
 
 ## Inspecting batch sources
 

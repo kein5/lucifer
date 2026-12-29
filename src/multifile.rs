@@ -38,9 +38,10 @@ pub struct InvalidName {
     pub index: usize,
 }
 
-/// The first invalid or repeated relative name in input order.
+/// A problem with the batch name list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NameError {
+    Empty,
     Invalid(InvalidName),
     /// The zero-based index points to the repeated occurrence.
     Duplicate {
@@ -55,6 +56,7 @@ impl fmt::Display for NameError {
             Self::Invalid(InvalidName { index }) => {
                 write!(f, "invalid relative name at index {index}")
             }
+            Self::Empty => f.write_str("empty batch list"),
             Self::Duplicate { index, name } => {
                 write!(f, "duplicate relative name {name:?} at index {index}")
             }
@@ -65,13 +67,16 @@ impl fmt::Display for NameError {
 impl std::error::Error for NameError {}
 
 /// Check spelling and exact duplicates in input order without rewriting names.
-/// This does not check list size, full path length, or filesystem aliases.
+/// Reject an empty list. Full path length and filesystem aliases need separate checks.
 pub fn check_relative_names(names: &[impl AsRef<str>]) -> Result<(), NameError> {
     #[cfg(not(windows))]
     use crate::valid_name;
     #[cfg(windows)]
     use crate::windows_path::wire as valid_name;
 
+    if names.is_empty() {
+        return Err(NameError::Empty);
+    }
     let mut seen = HashSet::new();
     for (index, name) in names.iter().enumerate() {
         let name = name.as_ref();
@@ -187,6 +192,18 @@ impl Report {
     pub fn exit_code(&self) -> ExitCode {
         self.exit
     }
+}
+
+/// Return true once seven full days have elapsed since batch resolution.
+/// Unresolved records stay retained. A clock reading before resolution is an error.
+pub fn retention_elapsed(
+    resolved_at: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> Result<bool, std::time::SystemTimeError> {
+    let Some(resolved_at) = resolved_at else {
+        return Ok(false);
+    };
+    Ok(now.duration_since(resolved_at)? >= std::time::Duration::from_secs(7 * 24 * 60 * 60))
 }
 
 /// Check destinations for new jobs only, returning one result per name in input order.
@@ -319,6 +336,17 @@ mod tests {
     fn batch_names_accept_nested_utf8_and_spaces() {
         let names = ["資料/春の予定.txt", "photos/day 1/image.png", "CONtext"].map(String::from);
         assert_eq!(check_relative_names(&names), Ok(()));
+    }
+
+    #[test]
+    fn empty_list_stops_before_any_transfer() {
+        let names: [&str; 0] = [];
+        assert_eq!(check_relative_names(&names), Err(NameError::Empty));
+        let Err(error) = run(&names, |_, _| panic!("unexpected transfer")) else {
+            panic!("empty list accepted");
+        };
+        assert_eq!(error, NameError::Empty);
+        assert_eq!(error.to_string(), "empty batch list");
     }
 
     #[test]
@@ -472,6 +500,20 @@ mod tests {
         .unwrap();
         assert_eq!(report.outcomes(), [unknown, conflict, Completed]);
         assert_eq!(report.exit_code(), ExitCode::from(6));
+    }
+
+    #[test]
+    fn batch_retention_starts_at_resolution_and_lasts_seven_days() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let second = Duration::from_secs(1);
+        let resolved = UNIX_EPOCH + Duration::from_secs(1234);
+        let deadline = resolved + Duration::from_secs(604_800);
+        assert!(!retention_elapsed(None, deadline + second).unwrap());
+        assert!(retention_elapsed(Some(resolved), resolved - second).is_err());
+        assert!(!retention_elapsed(Some(resolved), deadline - second).unwrap());
+        assert!(retention_elapsed(Some(resolved), deadline).unwrap());
+        assert!(retention_elapsed(Some(resolved), deadline + second).unwrap());
     }
 
     #[test]
