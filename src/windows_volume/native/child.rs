@@ -972,6 +972,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn batch_record_read_bounds_private_bytes_and_rejects_aliases() -> io::Result<()> {
+        use crate::multifile::windows::read_record;
+        use io::ErrorKind::{InvalidData, InvalidInput, NotFound, Unsupported};
+
+        let scratch = Scratch::new("batch-record");
+        let account = Account::current()?;
+        let root = scratch.open();
+        let dir = super::create_metadata_directory(root.as_handle(), &account)?;
+        let read = |name: &str, limit| read_record(&dir, &account, name, limit);
+        assert_eq!(read("record", 3).unwrap_err().kind(), NotFound);
+        assert_eq!(read("dir/record", 3).unwrap_err().kind(), InvalidInput);
+        let mut writer = create_private_file(dir.as_handle(), "record", &account)?;
+        writer.write_all(b"a\0\xff")?;
+        assert_eq!(
+            read("record", 3).unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION)
+        );
+        drop(writer);
+        assert_eq!(read("RECORD", 3).unwrap_err().kind(), Unsupported);
+        assert_eq!(read("record", 2).unwrap_err().kind(), InvalidData);
+        assert_eq!(read("record", 3)?, b"a\0\xff");
+        Ok(())
+    }
+
+    #[test]
     fn batch_destinations_check_windows_parents_and_names_without_writes() -> io::Result<()> {
         use crate::multifile::check_new_destinations;
         use io::ErrorKind::{AlreadyExists, InvalidInput, NotFound, PermissionDenied};

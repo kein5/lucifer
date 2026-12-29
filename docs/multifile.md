@@ -134,6 +134,20 @@ all concurrent changes, including overwrites of the same length.
 The caller still has to verify and decode the data before using it for
 recovery. This API does not choose a storage location or record format.
 
+## Reading a private record on Windows
+
+Pass a verified local NTFS directory handle, the account, an exact
+file name and a byte limit to
+[`multifile::windows::read_record`](../src/multifile/windows.rs).
+The directory needs list access and `READ_CONTROL`. Keep its ancestors
+open and avoid concurrent enumeration through the same handle.
+
+The directory and file must have the account's private ACL. The reader
+opens an existing file with one link and denies write and delete sharing.
+It rejects case aliases and reparse points. As on Linux, the result is
+the complete byte sequence within the supplied limit. The caller still
+has to verify and decode the record.
+
 ## Batch record retention
 
 Pass the recorded resolution time and the current time to
