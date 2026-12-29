@@ -817,6 +817,32 @@ mod tests {
     }
 
     #[test]
+    fn batch_runner_shares_eight_request_slots_across_files() {
+        let (tx, rx) = mpsc::channel();
+        crate::multifile::run(&["a", "b"], |_, budget| {
+            tx.send(budget).unwrap();
+            crate::multifile::Outcome::Completed
+        })
+        .unwrap();
+
+        let layout = Layout::new(8 * u64::from(CHUNK_SIZE)).unwrap();
+        let encoded = crate::manifest::encode(layout, &[0; 32], &[[0; 32]; 8]).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let mut first = sharing(&manifest, &rx.try_recv().unwrap());
+        let mut one = first.batch(&manifest).unwrap();
+        {
+            let mut second = sharing(&manifest, &rx.try_recv().unwrap());
+            let mut two = second.batch(&manifest).unwrap();
+            for index in 0..4 {
+                one.request(ATTEMPT, index).unwrap();
+                two.request(ATTEMPT, index).unwrap();
+            }
+            assert!(matches!(one.request(ATTEMPT, 4), Err(Error::Full)));
+        }
+        one.request(ATTEMPT, 4).unwrap();
+    }
+
+    #[test]
     fn coordinators_sharing_a_budget_keep_eight_requests_in_flight() {
         let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
         let small = Manifest::parse(&encoded, None).unwrap();
