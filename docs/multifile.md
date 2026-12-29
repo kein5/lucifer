@@ -73,10 +73,15 @@ and remains responsible for authorization and filesystem checks.
 When preparing results for storage, use
 [`ResumeIdentity::run_remote`](../src/multifile.rs) on Linux and Windows.
 It runs the relative names in the identity and returns a `BatchReport`.
-Access the original identity through `identity()` and the outcomes
-through `report()`. For example, if the list is `["b", "a"]`, outcome 0
-belongs to `b` even if `a` finishes first. The caller cannot construct a
-`BatchReport` from a different list and a report of the same length.
+Read the original principal bytes from `batch.identity().initiator()`
+and `batch.identity().agent()`. Keep the roles distinct. Iterate over
+`batch.entries()` to read each relative name and its outcome together
+in input order. For example, if the list is `["b", "a"]`, the first
+entry belongs to `b` even if `a` finishes first.
+
+Keep each outcome variant as well as its error code. An `Unknown`
+and an `Unpublished` with the same code have different retry rules.
+The overall exit code is available through `batch.report().exit_code()`.
 
 This in-memory result borrows the original identity. The caller still
 authenticates both principals and must persist the identity and outcomes
