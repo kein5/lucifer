@@ -240,6 +240,14 @@ impl<'a> ResumeIdentity<'a> {
         })
     }
 
+    pub fn initiator(&self) -> &'a [u8] {
+        self.initiator
+    }
+
+    pub fn agent(&self) -> &'a [u8] {
+        self.agent
+    }
+
     /// Supply outcomes from this saved batch in their original order.
     /// Check the full request before yielding unpublished files by index and name.
     pub fn failed_only<'b>(
@@ -300,6 +308,15 @@ impl<'a> BatchReport<'a> {
 
     pub fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// Pair each relative name with its outcome in original input order.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = (&'a str, Outcome)> + '_ {
+        self.identity
+            .names
+            .iter()
+            .copied()
+            .zip(self.report.outcomes().iter().copied())
     }
 }
 
@@ -722,6 +739,37 @@ mod tests {
         assert_eq!(
             batch.report().outcomes(),
             [Completed, Unknown(code), Unpublished(code)]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn batch_report_entries_preserve_roles_names_and_outcomes() {
+        let names = ["z", "dir/b", "a", "last"];
+        let identity = ResumeIdentity::new(b"\xff\0", b"\0\xfe", &names).unwrap();
+        let code = NonZeroU8::new(4).unwrap();
+        let batch = identity
+            .run_remote(RemoteRequest::Copy, "base", |_, path, _| match path {
+                "base/z" => Completed,
+                "base/dir/b" => Unknown(code),
+                "base/a" => Unpublished(code),
+                "base/last" => PublishedUncertain(code),
+                _ => panic!("unexpected path {path}"),
+            })
+            .unwrap();
+
+        assert_eq!(batch.identity().initiator(), b"\xff\0");
+        assert_eq!(batch.identity().agent(), b"\0\xfe");
+        let entries = batch.entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries.collect::<Vec<_>>(),
+            [
+                ("z", Completed),
+                ("dir/b", Unknown(code)),
+                ("a", Unpublished(code)),
+                ("last", PublishedUncertain(code)),
+            ]
         );
     }
 
