@@ -76,6 +76,12 @@ pub enum Action {
     /// The rename already happened. Sync publication and persist the receipt.
     FinishSync,
     Completed,
+    /// A Windows pull receipt names a different file at this destination.
+    #[cfg(windows)]
+    ReceiptIdentityMismatch,
+    /// The file in a Windows pull receipt has a different length or digest.
+    #[cfg(windows)]
+    ReceiptIntegrityMismatch,
     Conflict,
     Unknown,
 }

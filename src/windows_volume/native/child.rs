@@ -3671,6 +3671,35 @@ pub(super) mod tests {
             Action::Completed
         );
         let receipt = fs::read(&journal).unwrap();
+        let finish_receipt = || {
+            job.finish_started_pull(&relative, "host", principals, "out/file", hash)
+                .unwrap()
+        };
+        let check_mismatch = |expected: Action| {
+            assert_eq!(finish_receipt(), expected);
+            let Err(RecoverPullError::Resume(ResumePullError::NotStaging(
+                StartedPull::Publication(actual),
+            ))) = recover()
+            else {
+                panic!("a receipt mismatch must stop recovery");
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(fs::read(&journal).unwrap(), receipt);
+        };
+        for changed in [b"abd".as_slice(), b"ab", b"abcd"] {
+            fs::write(&final_path, changed).unwrap();
+            check_mismatch(Action::ReceiptIntegrityMismatch);
+            assert_eq!(fs::read(&final_path).unwrap(), changed);
+        }
+        fs::write(&final_path, b"abc").unwrap();
+        fs::rename(&final_path, &saved).unwrap();
+        let held = destination.lock(&account).unwrap();
+        drop(create_private_file(held.parent(), "file", &account).unwrap());
+        drop(held);
+        fs::write(&final_path, b"abc").unwrap();
+        check_mismatch(Action::ReceiptIdentityMismatch);
+        fs::remove_file(&final_path).unwrap();
+        fs::rename(&saved, &final_path).unwrap();
         let intent = receipt.len() - (4 + 32);
         assert_eq!(&receipt[intent..intent + 4], b"LCR1");
         fs::OpenOptions::new()
@@ -3684,6 +3713,19 @@ pub(super) mod tests {
                 .unwrap(),
             Action::FinishSync
         );
+        fs::write(&final_path, b"abd").unwrap();
+        assert!(matches!(
+            recover(),
+            Err(RecoverPullError::Resume(ResumePullError::Classify(
+                readback::Error::Digest
+            )))
+        ));
+        assert!(matches!(
+            job.finish_started_pull(&relative, "host", principals, "out/file", hash),
+            Err(Error::Verification(readback::Error::Digest))
+        ));
+        assert_eq!(fs::read(&journal).unwrap(), receipt[..intent]);
+        fs::write(&final_path, b"abc").unwrap();
         fs::rename(&final_path, &stage).unwrap();
         assert!(matches!(
             recover(),
