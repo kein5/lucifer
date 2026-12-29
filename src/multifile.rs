@@ -285,6 +285,41 @@ impl Report {
     }
 }
 
+/// The identity and input-ordered results of a single batch run.
+#[cfg(any(target_os = "linux", windows))]
+pub struct BatchReport<'a> {
+    identity: ResumeIdentity<'a>,
+    report: Report,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl<'a> BatchReport<'a> {
+    pub fn identity(&self) -> &ResumeIdentity<'a> {
+        &self.identity
+    }
+
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl<'a> ResumeIdentity<'a> {
+    /// Run the exact list in this identity and keep it with the results.
+    pub fn run_remote(
+        self,
+        request: RemoteRequest,
+        base: &str,
+        transfer: impl Fn(usize, &str, RequestBudget) -> Outcome + Sync,
+    ) -> Result<BatchReport<'a>, NameError> {
+        let report = request.run(base, self.names, transfer)?;
+        Ok(BatchReport {
+            identity: self,
+            report,
+        })
+    }
+}
+
 /// Return true once seven full days have elapsed since batch resolution.
 /// Unresolved records stay retained. A clock reading before resolution is an error.
 pub fn retention_elapsed(
@@ -663,6 +698,45 @@ mod tests {
                 index: 2,
                 name: "first".into()
             })
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn batch_report_keeps_the_identity_and_results_of_the_same_run() {
+        let names = ["z", "dir/b", "a"];
+        let identity = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        let code = NonZeroU8::new(4).unwrap();
+        let batch = identity
+            .run_remote(RemoteRequest::Copy, "base", |index, path, _| {
+                match (index, path) {
+                    (0, "base/z") => Completed,
+                    (1, "base/dir/b") => Unknown(code),
+                    (2, "base/a") => Unpublished(code),
+                    _ => panic!("unexpected transfer {index}: {path}"),
+                }
+            })
+            .unwrap();
+        let expected = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        assert!(batch.identity() == &expected);
+        assert_eq!(
+            batch.report().outcomes(),
+            [Completed, Unknown(code), Unpublished(code)]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn batch_report_rejects_oversized_paths_before_any_transfer() {
+        let long = format!("{}x", "d/".repeat(crate::control::MAX_NAME / 2));
+        let names = ["first", &long];
+        let identity = ResumeIdentity::new(b"local", b"remote", &names).unwrap();
+        let result = identity.run_remote(RemoteRequest::Copy, "base", |_, _, _| {
+            panic!("unexpected transfer")
+        });
+        assert_eq!(
+            result.err(),
+            Some(NameError::TooLong(InvalidName { index: 1 }))
         );
     }
 

@@ -69,6 +69,18 @@ first. Use the index to look up the local file. A name error anywhere
 in the list prevents all callbacks. The caller supplies the transfer
 and remains responsible for authorization and filesystem checks.
 
+When preparing results for storage, use
+[`ResumeIdentity::run_remote`](../src/multifile.rs) on Linux and Windows.
+It runs the relative names in the identity and returns a `BatchReport`.
+Access the original identity through `identity()` and the outcomes
+through `report()`. For example, if the list is `["b", "a"]`, outcome 0
+belongs to `b` even if `a` finishes first. The caller cannot construct a
+`BatchReport` from a different list and a report of the same length.
+
+This in-memory result borrows the original identity. The caller still
+authenticates both principals and must persist the identity and outcomes
+together. Finishing the run does not establish a resolution time.
+
 [`Report::failed_only_indices`](../src/multifile.rs) returns the zero-based
 positions of `Unpublished` files in the original input order. Neither
 `Unknown` nor `PublishedUncertain` qualifies, even with the same exit code.
