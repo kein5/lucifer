@@ -1,5 +1,8 @@
 //! Check relative names and execute validated batches of file transfers.
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 use crate::recovery::checkpoint::batch::RequestBudget;
 use std::{
     collections::HashSet,
