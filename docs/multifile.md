@@ -10,6 +10,11 @@ For push and pull, `--batch` takes two base paths. List relative names
 as arguments or supply them with `--files-from`. The first version
 requires an explicit list and existing parent directories.
 
+Decision set 644 rejects an empty list before starting any transfers.
+The error is `NameError::Empty` (`empty batch list`). Decision set 647
+uses newline-separated names by default for `--files-from` and NUL
+separators when requested.
+
 Run two files concurrently by default. Each file uses a separate
 connection. All files share eight payload slots.
 
@@ -95,7 +100,7 @@ for inspection. A pull checks its expected digest locally.
 
 Before calling `run`, the caller still needs to verify the base paths,
 filesystem limits, existing parents and destination conflicts. These
-checks do not parse `--files-from` or decide how to handle an empty list.
+checks take decoded names. They do not read the list file.
 
 ## Inspecting batch sources
 
