@@ -38,11 +38,13 @@ pub struct InvalidName {
     pub index: usize,
 }
 
-/// A problem with the batch name list.
+/// An invalid remote base or an error in the batch name list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NameError {
+    InvalidBase,
     Empty,
     Invalid(InvalidName),
+    TooLong(InvalidName),
     /// The zero-based index points to the repeated occurrence.
     Duplicate {
         index: usize,
@@ -53,6 +55,10 @@ pub enum NameError {
 impl fmt::Display for NameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidBase => f.write_str("invalid remote base"),
+            Self::TooLong(InvalidName { index }) => {
+                write!(f, "remote name exceeds request limit at index {index}")
+            }
             Self::Invalid(InvalidName { index }) => {
                 write!(f, "invalid relative name at index {index}")
             }
@@ -134,6 +140,22 @@ pub enum RemoteRequest {
 
 #[cfg(any(target_os = "linux", windows))]
 impl RemoteRequest {
+    /// Check the remote base, relative names and request limits before joining.
+    /// An empty base leaves each name unchanged. Results follow input order.
+    pub fn prepare_names(self, base: &str, names: &[&str]) -> Result<Vec<String>, NameError> {
+        if !base.is_empty() && !crate::valid_name(base) {
+            return Err(NameError::InvalidBase);
+        }
+        check_relative_names(names)?;
+        self.check_name_lengths(base, names)
+            .map_err(NameError::TooLong)?;
+        let separator = if base.is_empty() { "" } else { "/" };
+        Ok(names
+            .iter()
+            .map(|name| format!("{base}{separator}{name}"))
+            .collect())
+    }
+
     /// Check only the UTF-8 byte length of each remote name in input order.
     /// Pass a validated wire base without a trailing slash and names checked by
     /// [`check_relative_names`]. An empty base omits both the prefix and slash.
@@ -361,6 +383,16 @@ mod tests {
             assert_eq!(format!("{base}/{name}").len(), limit);
             let longer = format!("{name}x");
             assert_eq!(
+                request.prepare_names(base, &[&name]),
+                Ok(vec![format!("{base}/{name}")]),
+                "{request:?}"
+            );
+            assert_eq!(
+                request.prepare_names(base, &["ok", &name, &longer]),
+                Err(NameError::TooLong(InvalidName { index: 2 })),
+                "{request:?}"
+            );
+            assert_eq!(
                 request.check_name_lengths(base, &[&name]),
                 Ok(()),
                 "{request:?}"
@@ -387,6 +419,44 @@ mod tests {
         assert_eq!(
             request.check_name_lengths(&format!("{name}x"), &["x"]),
             Err(InvalidName { index: 0 })
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn prepare_names_preserves_order_and_wire_spelling() {
+        let names = ["資料/春 2.txt", "a/b"];
+        let request = RemoteRequest::Copy;
+        assert_eq!(request.prepare_names("", &names).unwrap(), names);
+        assert_eq!(
+            request.prepare_names("保存/先", &names).unwrap(),
+            ["保存/先/資料/春 2.txt", "保存/先/a/b"]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn prepare_names_rejects_invalid_bases_and_bad_lists() {
+        let request = RemoteRequest::Copy;
+        for base in ["", "dir"] {
+            assert_eq!(request.prepare_names(base, &[]), Err(NameError::Empty));
+        }
+        for base in ["dir/../out", "dir/", "/absolute", "NUL"] {
+            assert_eq!(
+                request.prepare_names(base, &["a"]),
+                Err(NameError::InvalidBase)
+            );
+        }
+        assert_eq!(
+            request.prepare_names("dir", &["a", "../out"]),
+            Err(NameError::Invalid(InvalidName { index: 1 }))
+        );
+        assert_eq!(
+            request.prepare_names("dir", &["a", "b", "a"]),
+            Err(NameError::Duplicate {
+                index: 2,
+                name: "a".into()
+            })
         );
     }
 
