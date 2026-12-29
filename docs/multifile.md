@@ -119,6 +119,21 @@ only `(1, "b")` qualifies. A mismatch is an error. A matching record with
 no confirmed unpublished failures yields an empty iterator. Neither case
 starts a transfer. Keep the batch records for seven days after resolution.
 
+## Reading a private record on Linux
+
+Use [`multifile::linux::read_record`](../src/multifile/linux.rs) with an
+authorized directory handle, a single file name and a byte limit.
+The directory must belong to the effective user and have mode `0700`.
+The reader requires a regular file owned by that user, with mode `0600`,
+one link and the same mount as the directory. It follows no symlinks.
+
+The reader returns raw bytes. A missing file stays missing. A record
+larger than the caller's limit is an error, even if the prefix fits.
+Keep the record stable during the read. Length checks cannot detect
+all concurrent changes, including overwrites of the same length.
+The caller still has to verify and decode the data before using it for
+recovery. This API does not choose a storage location or record format.
+
 ## Batch record retention
 
 Pass the recorded resolution time and the current time to
