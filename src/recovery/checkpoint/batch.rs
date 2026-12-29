@@ -1034,6 +1034,45 @@ mod tests {
     }
 
     #[test]
+    fn a_misrouted_reply_still_completes_its_own_job() {
+        let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let budget = RequestBudget::default();
+        let mut first = sharing(&manifest, &budget);
+        let saved = Binding {
+            job: ATTEMPT.job + 1,
+            final_name: "other",
+            ..binding(&manifest)
+        };
+        let mut store = Store::default();
+        let map = recover(&saved, &saved, &manifest, &mut store.data, &[], |_| Ok(())).unwrap();
+        let mut second =
+            Coordinator::with_request_budget(store, map, 0, ATTEMPT.nonce, budget.clone());
+
+        let other = second.attempt();
+        let mut one = first.batch(&manifest).unwrap();
+        let mut two = second.batch(&manifest).unwrap();
+        let request = one.request(ATTEMPT, 0).unwrap();
+        let reply = two.request(other, 0).unwrap();
+        assert_eq!((request.number, reply.number), (1, 1));
+        assert!(matches!(
+            one.receive(reply, b"abc"),
+            Err(Error::Unsolicited)
+        ));
+        assert!(one.finish().is_err());
+        assert_eq!(first.store.data.get_ref(), b"old");
+        assert!(first.store.logged.is_empty());
+        assert_eq!(budget.0.load(Ordering::Relaxed), 6);
+
+        two.receive(reply, b"abc").unwrap();
+        assert_eq!(two.finish().unwrap().indices(), &[0]);
+        assert_eq!(second.store.data.get_ref(), b"abc");
+        assert_eq!(budget.0.load(Ordering::Relaxed), 7);
+        drop(first);
+        assert_eq!(budget.0.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
     fn mismatched_replies_stop_before_stage_access() {
         let encoded = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
         let manifest = Manifest::parse(&encoded, None).unwrap();
