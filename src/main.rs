@@ -1642,6 +1642,44 @@ fn pull(
 }
 
 #[cfg(target_os = "linux")]
+fn pull_recovery_failure(error: FinishError) -> ExitCode {
+    match error {
+        FinishError::ReceiptIdentityMismatch => {
+            diagnostic(6, "pull destination replaced after publication")
+        }
+        FinishError::ReceiptIntegrityMismatch => {
+            diagnostic(5, "pull destination failed receipt verification")
+        }
+        error if recovery_capacity_error(&error) => {
+            unknown(7, "insufficient space for pull recovery")
+        }
+        _ => unknown(4, "pull completion unconfirmed"),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pull_recovery_distinguishes_receipt_mismatches_from_unconfirmed_results() {
+    use FinishError::{ReceiptIdentityMismatch, ReceiptIntegrityMismatch, Reconcile};
+    use lucifer_xfer::recovery::{
+        checkpoint::publication::ReconcileError, readback, reconcile::Action,
+    };
+
+    for (error, code) in [
+        (ReceiptIdentityMismatch, 6),
+        (ReceiptIntegrityMismatch, 5),
+        (Reconcile(ReconcileError::Action(Action::Conflict)), 4),
+        (
+            Reconcile(ReconcileError::Verification(readback::Error::Digest)),
+            4,
+        ),
+        (FinishError::Io(std::io::ErrorKind::StorageFull.into()), 7),
+    ] {
+        assert_eq!(pull_recovery_failure(error), ExitCode::from(code));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn recover_pull(
     alias: &str,
     name: &str,
@@ -1670,10 +1708,7 @@ fn recover_pull(
     let resume = match request.recover_started(pending, destination) {
         Ok(StartedPull::Completed(_)) => return complete(pending, None),
         Ok(StartedPull::Resume(resume)) => resume,
-        Err(error) if recovery_capacity_error(&error) => {
-            return unknown(7, "insufficient space for pull recovery");
-        }
-        Err(_) => return unknown(4, "pull completion unconfirmed"),
+        Err(error) => return pull_recovery_failure(error),
     };
     let (child, mut input, mut output) = match open_pull(alias, name, resume.attempt()) {
         Ok(streams) => streams,

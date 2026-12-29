@@ -139,6 +139,10 @@ fn lock_job<T, E: From<io::Error>>(
 /// Why a retry could not finish a renamed publication.
 #[derive(Debug)]
 pub enum FinishError {
+    /// A different regular file occupies the name in a confirmed receipt.
+    ReceiptIdentityMismatch,
+    /// The file in a confirmed receipt has a different length or digest.
+    ReceiptIntegrityMismatch,
     Io(io::Error),
     /// The final file was verified, but publication or receipt sync failed.
     PublishedUncertain(io::Error),

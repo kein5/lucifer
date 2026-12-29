@@ -251,6 +251,10 @@ manifest changes, the CLI exits with code `10` and keeps the staged file.
 
 For a published file, the CLI checks the final file's identity and rereads
 it to verify its digest without contacting the agent.
+On Linux, if a valid receipt exists, replacing the file with another regular
+file causes `pull` to exit with code `6`. If the file identity matches but
+the length or digest differs, it exits with code `5`. In both cases the CLI
+leaves the file in place. These codes do not apply to an intent alone.
 If the rename succeeded but the receipt is missing or incomplete, the CLI
 requires a valid publication intent and no remaining staging file. After
 verification, it syncs the parent directory and finishes the receipt.
