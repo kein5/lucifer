@@ -43,8 +43,10 @@ positions of `Unpublished` files in the original input order. Neither
 A failed batch can therefore have no retry candidates. Selecting files
 does not change the report or start a transfer.
 
-For `--resume-batch`, compare the saved and current
-[`ResumeIdentity`](../src/multifile.rs) before selecting failed files.
+For `--resume-batch`, construct both identities with
+[`ResumeIdentity::new`](../src/multifile.rs). It rejects empty lists,
+invalid names and duplicates. Compare the saved and current identities
+before selecting failed files.
 Both authenticated principals must match in their original roles. Compare
 the full validated list of relative names in order, including completed
 files. For example, if only `b` failed in `[a, b]`, neither `[b]` nor

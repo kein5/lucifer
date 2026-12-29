@@ -174,9 +174,25 @@ pub enum Outcome {
 /// This comparison neither authorizes a transfer nor persists a record.
 #[derive(Eq, PartialEq)]
 pub struct ResumeIdentity<'a> {
-    pub initiator: &'a [u8],
-    pub agent: &'a [u8],
-    pub names: &'a [&'a str],
+    initiator: &'a [u8],
+    agent: &'a [u8],
+    names: &'a [&'a str],
+}
+
+impl<'a> ResumeIdentity<'a> {
+    /// Validate the full list before comparing saved and requested identities.
+    pub fn new(
+        initiator: &'a [u8],
+        agent: &'a [u8],
+        names: &'a [&'a str],
+    ) -> Result<Self, NameError> {
+        check_relative_names(names)?;
+        Ok(Self {
+            initiator,
+            agent,
+            names,
+        })
+    }
 }
 
 pub struct Report {
@@ -294,33 +310,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn resume_rejects_empty_and_duplicate_lists_before_comparison() {
+        assert!(matches!(
+            ResumeIdentity::new(b"local", b"remote", &[]),
+            Err(NameError::Empty)
+        ));
+        assert!(matches!(
+            ResumeIdentity::new(b"local", b"remote", &["a", "a"]),
+            Err(NameError::Duplicate { index: 1, .. })
+        ));
+    }
+
+    #[test]
     fn resume_requires_both_principals_and_the_full_ordered_list() {
-        let saved = ResumeIdentity {
-            initiator: b"local",
-            agent: b"remote",
-            names: &["a", "dir/b"],
-        };
+        let saved = ResumeIdentity::new(b"local", b"remote", &["a", "dir/b"]).unwrap();
         let first = String::from("a");
-        let current = ResumeIdentity {
-            initiator: b"local",
-            agent: b"remote",
-            names: &[&first, "dir/b"],
-        };
-        assert!(saved == current);
-        assert!(
-            saved
-                != ResumeIdentity {
-                    initiator: b"other",
-                    ..current
-                }
-        );
-        assert!(
-            saved
-                != ResumeIdentity {
-                    agent: b"other",
-                    ..current
-                }
-        );
+        let names = [first.as_str(), "dir/b"];
+        assert!(saved == ResumeIdentity::new(b"local", b"remote", &names).unwrap());
+        assert!(saved != ResumeIdentity::new(b"other", b"remote", &names).unwrap());
+        assert!(saved != ResumeIdentity::new(b"local", b"other", &names).unwrap());
         for names in [
             &["dir/b", "a"][..],
             &["dir/b"],
@@ -328,7 +336,7 @@ mod tests {
             &["a", "dir/b", "c"],
             &["a", "dir/B"],
         ] {
-            assert!(saved != ResumeIdentity { names, ..current });
+            assert!(saved != ResumeIdentity::new(b"local", b"remote", names).unwrap());
         }
     }
 
