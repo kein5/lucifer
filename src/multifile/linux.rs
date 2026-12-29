@@ -50,6 +50,28 @@ mod tests {
     }
 
     #[test]
+    fn record_read_stays_with_the_open_directory_after_rename() {
+        with_directory(|_, path| {
+            let child = path.join("records");
+            let populate = |bytes: &[u8]| {
+                fs::DirBuilder::new().mode(0o700).create(&child).unwrap();
+                let dir = File::open(&child).unwrap();
+                create_private(&dir, c"record")
+                    .unwrap()
+                    .write_all(bytes)
+                    .unwrap();
+                dir
+            };
+            let original = populate(b"old");
+            fs::rename(&child, path.join("moved")).unwrap();
+            let replacement = populate(b"new");
+
+            assert_eq!(read_record(&original, c"record", 3).unwrap(), b"old");
+            assert_eq!(read_record(&replacement, c"record", 3).unwrap(), b"new");
+        });
+    }
+
+    #[test]
     fn record_read_rejects_invalid_names_links_and_exposed_permissions() {
         with_directory(|dir, path| {
             let read = |name: &CStr| read_record(dir, name, 10);
