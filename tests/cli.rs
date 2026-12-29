@@ -58,6 +58,35 @@ fn check_command(command: &mut Command, args: &[impl AsRef<OsStr> + Debug], code
     assert!(!message.contains("secret"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn batch_list_path_is_native_but_entries_must_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Home::new();
+    let path = OsStr::from_bytes(b"names-\xff");
+    let joined = OsStr::from_bytes(b"--files-from=names-\xff");
+    let check = |args: &[&OsStr], reason: &str| {
+        let output = xfer()
+            .current_dir(&dir.0)
+            .args(["push", "--batch", "local", "lab:remote"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("xfer: {reason}\n")
+        );
+    };
+    std::fs::write(dir.0.join(path), "a\na\n").unwrap();
+    let duplicate = r#"duplicate relative name "a" at index 1"#;
+    check(&[OsStr::new("--files-from"), path], duplicate);
+    check(&[joined], duplicate);
+    check(&[path], "invalid UTF-8 in batch arguments");
+    std::fs::write(dir.0.join(path), b"\xff").unwrap();
+    check(&[joined], "cannot read UTF-8 batch list");
+}
+
 #[test]
 fn batch_lists_reject_empty_input_and_report_duplicates_in_both_formats() {
     let dir = std::env::temp_dir().join(format!("lucifer-list-{}", std::process::id()));
