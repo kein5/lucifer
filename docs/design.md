@@ -418,10 +418,16 @@ commit evidence automatically.
    gives no general power-loss guarantee. Sync the completion record before
    returning the result. Retain completed receipts for seven days.
 
+**Publication conflicts (decision set 667).** If the destination changes
+and the no-replace operation reports a conflict, the receiver records
+the conflict in the job history and reports it to the sender through
+the exit status. Keep that history even if the conflicting name later
+disappears. Never retry the publication automatically.
+
 | Observation after interruption | Recovery under the same lock and identity |
 | --- | --- |
 | Valid bound journal proves staging only, matching stage, final absent | Follow restart and repair (P-03). A missing intent alone cannot prove this state. |
-| Intent, matching stage, final absent | Repeat verification and the no-replace commit. |
+| Intent, matching stage, final absent, no recorded publication conflict | Repeat verification and the no-replace commit. |
 | Intent, stage absent, matching final identity and digest | Finish outstanding sync and receipt work without publishing again. |
 | Rename succeeded but required sync failed | Report published with uncertain durability. Preserve evidence for recovery. |
 | Reply lost | Report unknown until the result query below resolves publication. |
@@ -588,7 +594,11 @@ before installation.
    verify that only the diagnostic counter reflects the excess.
    Verification reaches 100% at the file length with zero retry payload.
 
-Vary case 2 one condition at a time.
+Vary case 2 one condition at a time. Under decision set 667, apply the
+following integrity (5) and conflict (6) codes on a result query only
+when the receiver has a confirmed receipt. An intent alone does not
+qualify. Extending these codes to intent recovery requires separate
+verification and a further decision.
 
 - Expire the receipt. Expect unknown (4).
 - Replace the final file with a different identity. Expect conflict (6).

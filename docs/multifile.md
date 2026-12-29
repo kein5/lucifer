@@ -119,6 +119,19 @@ only `(1, "b")` qualifies. A mismatch is an error. A matching record with
 no confirmed unpublished failures yields an empty iterator. Neither case
 starts a transfer. Keep the batch records for seven days after resolution.
 
+## Receiver ledger for batch transfers
+
+Decision set 667 extends the [single-file recovery model](design.md#5-receiver-state-restart-and-publication)
+to batches. For both push and pull, the receiver keeps a record for each
+file's job. Link each entry in the ordered batch list to its job so that
+a result query can check that file's publication history, including any
+conflict at publication.
+
+If the batch ledger is corrupt, stop and tell the user why. Preserve the
+ledger. Do not repair it, rebuild it from the destination files or use a
+readable prefix to select retries. The rule to continue after an individual
+file fails assumes a valid ledger.
+
 ## Reading a private record on Linux
 
 Use [`multifile::linux::read_record`](../src/multifile/linux.rs) with an
