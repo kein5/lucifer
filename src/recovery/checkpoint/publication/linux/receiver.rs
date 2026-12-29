@@ -363,6 +363,103 @@ mod tests {
     use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
 
     #[test]
+    fn killed_receiver_retries_only_the_uncheckpointed_tail() -> io::Result<()> {
+        use crate::layout::CHUNK_SIZE;
+        use std::{
+            io::{BufRead, BufReader, Read},
+            os::unix::process::ExitStatusExt,
+            process::{Command, Stdio},
+        };
+
+        const CHILD: &str = "LUCIFER_TEST_UNCHECKPOINTED_TAIL";
+        const READY: &str = "tail written";
+        let child_dir = std::env::var_os(CHILD);
+        let local;
+        let path = match &child_dir {
+            Some(path) => path.as_os_str(),
+            None => {
+                local = LocalDir::create("killed-receiver")?;
+                local.0.as_os_str()
+            }
+        };
+        let root = File::open(path)?;
+        let destination = || RootedDestination::open(&root, "final");
+        let parent = *destination()?.parent_id();
+        let data = vec![7; CHUNK_SIZE as usize + 1];
+        let canonical = plan(
+            &mut data.as_slice(),
+            Layout::new(data.len() as u64).unwrap(),
+            None,
+        )
+        .unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        let binding = Binding {
+            parent: &parent,
+            ..fixture_binding(&manifest)
+        };
+        let reopen = |nonce| recover_staging(destination().unwrap(), binding, &manifest, nonce);
+        if child_dir.is_some() {
+            let mut receiver = reopen(91).unwrap();
+            let attempt = receiver.attempt();
+            let mut batch = receiver.batch(&manifest).unwrap();
+            let tail = batch.request(attempt, 1).unwrap();
+            batch.receive(tail, &[7]).unwrap();
+            writeln!(io::stdout(), "\n{READY}")?;
+            io::stdin().read_exact(&mut [0])?;
+            return Ok(());
+        }
+
+        {
+            let mut receiver = LinuxStore::create(
+                destination()?.into_parent(),
+                &binding,
+                &manifest,
+                90,
+                4096,
+                |file, name, stage| DiskJournal::initialize(file, name, stage, binding, &canonical),
+            )?;
+            let attempt = receiver.attempt();
+            let mut batch = receiver.batch(&manifest).unwrap();
+            let first = batch.request(attempt, 0).unwrap();
+            batch.receive(first, &data[..CHUNK_SIZE as usize]).unwrap();
+            batch.finish()?;
+        }
+
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "killed_receiver_retries_only_the_uncheckpointed_tail",
+                "--nocapture",
+            ])
+            .env(CHILD, path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        if !output
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line == READY)
+        {
+            panic!("receiver exited before writing the tail: {}", child.wait()?);
+        }
+        let busy = matches!(reopen(92), Err(super::super::RecoveryError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock);
+        child.kill()?;
+        assert_eq!(child.wait()?.signal(), Some(libc::SIGKILL));
+        assert!(busy);
+
+        let mut receiver = reopen(93).unwrap();
+        assert!(receiver.bitmap().missing().eq([1]));
+        let attempt = receiver.attempt();
+        let mut batch = receiver.batch(&manifest).unwrap();
+        let tail = batch.request(attempt, 1).unwrap();
+        batch.receive(tail, &[7]).unwrap();
+        batch.finish()?;
+        drop(receiver);
+        assert_eq!(reopen(94).unwrap().bitmap().missing().next(), None);
+        Ok(())
+    }
+
+    #[test]
     fn resuming_one_job_preserves_the_other_outstanding_request() -> io::Result<()> {
         use std::sync::mpsc;
 
