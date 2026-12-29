@@ -82,9 +82,19 @@ conflicts still require destination checks.
 The check uses the single-file name rules and, on Windows, the additional
 [Windows wire rules](windows-020.md). It does not rewrite names.
 
-After checking spelling, use
-[`RemoteRequest::check_name_lengths`](../src/multifile.rs) with the
-remote base (without a trailing slash) and the same list. It counts the
+To build names for the remote requests, pass the remote base without
+the host alias and the decoded list to
+[`RemoteRequest::prepare_names`](../src/multifile.rs). For example,
+`"archive"` and `["b", "dir/a"]` produce `["archive/b", "archive/dir/a"]`.
+An empty prefix leaves the names unchanged. A nonempty base must follow
+the remote name rules and have no trailing slash.
+
+The method checks the base, spelling, duplicates and request lengths
+before returning any names. Use the original list for local checks and
+the returned names at the same indices for remote requests.
+
+For a length check alone, use
+[`RemoteRequest::check_name_lengths`](../src/multifile.rs). It counts the
 UTF-8 bytes of the base, the separating slash and each relative name.
 An empty prefix adds no separator. The first name exceeding the request
 limit is reported by its zero-based index.
