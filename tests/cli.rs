@@ -96,6 +96,18 @@ fn batch_lists_reject_empty_input_and_report_duplicates_in_both_formats() {
             "invalid relative name at index 0",
         );
         check_list(&["--files-from", "missing"], "cannot read UTF-8 batch list");
+
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            // Only "remote/" counts toward the prefix, not "lab:" or the local base.
+            let room = lucifer_xfer::control::MAX_NAME - "remote/春".len();
+            let exact = format!("{}春{}", "d/".repeat(room / 2), "x".repeat(room % 2));
+            let reason = "remote name exceeds request limit at index 1";
+            std::fs::write(&path, format!("{exact}\n{exact}x\n")).unwrap();
+            check_list(&["--files-from", "names"], reason);
+            std::fs::write(&path, format!("{exact}\0{exact}x\0")).unwrap();
+            check_list(&["--null", "--files-from", "names"], reason);
+        }
     }
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();

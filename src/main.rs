@@ -420,16 +420,26 @@ fn check_batch(command: &OsStr, mut args: impl Iterator<Item = std::ffi::OsStrin
     let (Some(source), Some(destination)) = (args.next(), args.next()) else {
         return usage();
     };
-    match command.to_str() {
-        Some("push") if local(&source) && remote(&destination).is_some() => {}
-        Some("pull") if remote(&source).is_some() && local(&destination) => {}
-        _ => return usage(),
-    }
+    let target = match command.to_str() {
+        Some("push") if local(&source) => remote(&destination),
+        Some("pull") if local(&destination) => remote(&source),
+        _ => None,
+    };
+    let Some((_, base)) = target else {
+        return usage();
+    };
     let names = match batch::names(args) {
         Ok(names) => names,
         Err(message) => return diagnostic(2, message),
     };
-    match lucifer_xfer::multifile::check_relative_names(&names) {
+    #[cfg(any(target_os = "linux", windows))]
+    let validation = lucifer_xfer::multifile::RemoteRequest::Copy.validate_names(base, &names);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let validation = {
+        let _ = base;
+        lucifer_xfer::multifile::check_relative_names(&names)
+    };
+    match validation {
         Err(error) => diagnostic(2, &error.to_string()),
         Ok(()) => usage(),
     }
