@@ -1,0 +1,82 @@
+name: Bug report / 不具合の報告
+description: Something in Lucifer does not work as expected. / Lucifer が期待どおりに動かない。
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Japanese. 英語でも日本語でも構いません。
+        [Report vulnerabilities privately](https://github.com/kein5/lucifer/security/advisories/new). Do not include them in a public issue.
+        脆弱性は公開の Issue に書かずに[非公開の窓口](https://github.com/kein5/lucifer/security/advisories/new)から報告してください。
+  - type: input
+    id: version
+    attributes:
+      label: Lucifer version / 版
+      description: Enter the release version of `xfer` or the commit ID if you built it from source. / `xfer` のリリース番号を記入してください。自分でビルドした場合はコミット ID を記入してください。
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system / OS
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - Other / その他
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected feature / 対象の機能
+      multiple: true
+      options:
+        - Transfer / 転送
+        - SSH and connection / SSH・接続
+        - CLI (xfer)
+        - Configuration / 設定
+        - Other / その他
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened and what did you expect? / 起きたことと期待した動作
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 再現手順
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment details / 環境の詳細
+      description: Include the OS and OpenSSH versions on both machines and which one ran `xfer push` or `xfer pull`. / 両方の端末の OS と OpenSSH のバージョンを記入してください。どちらで `xfer push` または `xfer pull` を実行したかも教えてください。
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output / ログ
+      description: |
+        Paste any relevant command output or logs. Remove passwords, private keys and sensitive connection details such as hostnames and IP addresses.
+        関連するコマンドの出力やログがあれば貼り付けてください。パスワードや秘密鍵のほか、接続先のホスト名や IP アドレスなどの機密情報は取り除いてください。
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks / 確認
+      options:
+        - label: I searched existing issues. / 既存の Issue を検索しました。
+          required: true
