@@ -102,6 +102,25 @@
         }
       }
     },
+    "invariant.copy_fields": {
+      "verifier_symbols": {
+        "tests::job_format::copy_request_counts_utf8_bytes_beyond_one_byte_lengths": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "1d31de828859305af00e25fc603db339f21e5fc96681b5f83606d450456a04e2",
+          "body_hash": "7108b9970337ad8400e8fa887a5cfc9b30d85e35f02a32cb0983716d3257ed21"
+        },
+        "tests::job_format::copy_request_keeps_direction_and_field_boundaries_in_the_job_index": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "464b2449fb7f2d0a7f8d51c5d7dca78a3c96fc4dab667d92e4f989938fc3ddeb",
+          "body_hash": "427b9c328587fad0c078593340e3b04a1b2e6bf728fd4935520e9b0f31ef79b9"
+        },
+        "tests::job_format::push_request_preserves_non_utf8_path_bytes": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "40eff61b10360e48c439b1453e25e4729921cdca8822e5a43f378beb8984c52f",
+          "body_hash": "08345e3112040cf81686cae27b5e4666c32f5350da3c0c690ae3b88a9f9d1cab"
+        }
+      }
+    },
     "invariant.destination_availability": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::publication::linux::destination::tests::batch_destination_checks_do_not_reserve_repeated_names": {
@@ -866,6 +885,18 @@
         "crate::chunk::write_frame": {
           "file": "src/chunk.rs",
           "signature_hash": "0fcc64234cebac1c77139907862d211c2289bc2740952903e9a8a90c66121136"
+        }
+      }
+    },
+    "component.copy_identity": {
+      "signatures": {
+        "crate::job_format::copy_request": {
+          "file": "src/job_format.rs",
+          "signature_hash": "31292056b4f2aa0f880350d6356e97ef9db1fd7c6bc652bd7323c020521f3e9a"
+        },
+        "crate::job_format::read_id": {
+          "file": "src/job_format.rs",
+          "signature_hash": "1b6bd0617155c26333a80d4fc61060f5f90112d99969412f7c34ba211a91ca86"
         }
       }
     },

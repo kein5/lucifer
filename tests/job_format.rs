@@ -267,6 +267,40 @@ fn version_one_start_marker_recovers_the_original_plan() {
 }
 
 #[test]
+fn copy_request_keeps_direction_and_field_boundaries_in_the_job_index() {
+    use lucifer_xfer::job_format::copy_request;
+
+    let request = copy_request(Direction::Pull, b"/a", "host", "b猫");
+    let id = [7; 16];
+    let index = record(id, &request);
+    assert_eq!(read_id(&mut index.as_slice(), &request).unwrap(), id);
+    // Without length prefixes, the fields always concatenate to the same bytes.
+    for other in [
+        copy_request(Direction::Push, b"/a", "host", "b猫"),
+        copy_request(Direction::Pull, b"/ah", "ost", "b猫"),
+        copy_request(Direction::Pull, b"/a", "hostb", "猫"),
+    ] {
+        assert_eq!(other.len(), request.len());
+        assert_eq!(
+            read_id(&mut index.as_slice(), &other).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn copy_request_counts_utf8_bytes_beyond_one_byte_lengths() {
+    use lucifer_xfer::job_format::copy_request;
+
+    let remote = "猫".repeat(86);
+    let request = copy_request(Direction::Pull, b"/a", "h", &remote);
+    let mut expected = b"LRQ1\x02\0\0\0\0\0\0\0\x02/a\0\0\0\0\0\0\0\x01h".to_vec();
+    expected.extend_from_slice(&258_u64.to_be_bytes());
+    expected.extend_from_slice(remote.as_bytes());
+    assert_eq!(request, expected);
+}
+
+#[test]
 fn push_request_preserves_non_utf8_path_bytes() {
     use lucifer_xfer::job_format::copy_request;
     assert_eq!(
