@@ -102,6 +102,11 @@
           "signature_hash": "f7d35cda6150fcc9f345014109af56698a18d8a2b77c80d0e342887efb02b1c9",
           "body_hash": "f3b734402686fa544418ab740fa75cbd17724d556aab263ffa390c23bf091e67"
         },
+        "crate::recovery::reconcile::tests::matching_records_still_require_the_actual_manifest_and_no_replace": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "824a3cd4705c1d17b672e7e7f76ca6372188beb33511b4df31d46d2311a356ec",
+          "body_hash": "ff09b3b46334ea2259dd0d055a3fa8f27215471cbbd7fed021deca56ee8a0ead"
+        },
         "crate::recovery::reconcile::tests::preserve_ambiguous_names_and_expired_evidence": {
           "file": "src/recovery/reconcile.rs",
           "signature_hash": "cf873edb41803989d8c1ac7f0f3f9e3594351afaa1b3e63361a768c1b93b884a",
