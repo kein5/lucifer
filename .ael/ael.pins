@@ -414,6 +414,11 @@
           "signature_hash": "2733bd42eb5e567426dc80b3b524d098c9f4f8db166562c9323cb1cfe1ef72f9",
           "body_hash": "e23c49262531a9087bc16972a75164a88b011636ac6b8bcb7b45ce8bd3d3f519"
         },
+        "tests::job_format::invalid_plans_never_reach_persistence": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "56e0f1068ea19fee7e19576f7348d77587aefda54b563bef5bce3b11cc45a874",
+          "body_hash": "f8e50ebc5a0379a7cfc1576e55476622eb18d2aa5fc35a8e569814007d93926a"
+        },
         "tests::job_format::plan_and_start_are_appended_once_across_rechecks": {
           "file": "tests/job_format.rs",
           "signature_hash": "22987278cf872f9c718197e7fa70c85d01729164fbb9a29737986cce070eafed",

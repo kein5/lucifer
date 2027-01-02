@@ -56,6 +56,40 @@ fn pending_plan() -> (Binding<'static>, Vec<u8>) {
 }
 
 #[test]
+fn invalid_plans_never_reach_persistence() {
+    let (binding, canonical) = pending_plan();
+    let plan = header::encode(&binding, &canonical).unwrap();
+    for candidate in [
+        Binding {
+            job: binding.job + 1,
+            ..binding
+        },
+        Binding {
+            no_replace: false,
+            ..binding
+        },
+    ] {
+        for mut state in [
+            JobState::Requested,
+            JobState::Planned(plan.clone()),
+            JobState::Started(plan.clone()),
+        ] {
+            let before = std::mem::discriminant(&state);
+            let error = state
+                .save_plan(binding.job, &candidate, &canonical, |_| {
+                    panic!("invalid plan reached persistence")
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(std::mem::discriminant(&state), before);
+            if let JobState::Planned(saved) | JobState::Started(saved) = state {
+                assert_eq!(saved, plan);
+            }
+        }
+    }
+}
+
+#[test]
 fn plan_and_start_are_appended_once_across_rechecks() {
     let (binding, canonical) = pending_plan();
     let plan = header::encode(&binding, &canonical).unwrap();

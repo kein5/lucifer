@@ -29,11 +29,12 @@ impl.Bind(ref.invariant("job_retry")) {
 ael.Invariant("persist_once") {
     title = "Append the plan and start marker once"
     scope = [ref.component("job_recovery")]
-    statement = "Advance the in-memory job state only after the persistence callback succeeds. For an existing plan and a valid candidate for the same job, recheck the index without appending before accepting an identical plan or rejecting a different one. Append a start marker only from the planned state."
+    statement = "Reject a foreign job or a binding that permits replacement with InvalidInput before calling persistence. Advance the in-memory job state only after the persistence callback succeeds. For an existing plan and a valid candidate for the same job, recheck the index without appending before accepting an identical plan or rejecting a different one. Append a start marker only from the planned state."
     description = "The caller must reopen the job after a persistence error. A failed callback may have written bytes."
 }
 impl.Bind(ref.invariant("persist_once")) {
     verified_by = [
+        impl.symbol("invalid_plans_never_reach_persistence", file = "tests/job_format.rs", purpose = "Rejects a different job or replacement permission in all three states without invoking persistence or changing saved bytes.")
         impl.symbol("failed_persistence_does_not_advance_the_job", file = "tests/job_format.rs", purpose = "Checks plan and start persistence failures and propagates a recheck error before reporting a plan conflict.")
         impl.symbol("plan_and_start_are_appended_once_across_rechecks", file = "tests/job_format.rs", purpose = "Checks the appended bytes, rechecks both saved states and rejects premature and duplicate starts.")
     ]
