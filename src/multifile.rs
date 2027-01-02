@@ -813,8 +813,9 @@ mod tests {
         assert_eq!(batch.identity().agent(), b"\0\xfe");
         let entries = batch.entries();
         assert_eq!(entries.len(), 4);
+        let entries = entries.collect::<Vec<_>>();
         assert_eq!(
-            entries.collect::<Vec<_>>(),
+            entries,
             [
                 ("z", Completed),
                 ("dir/b", Unknown(code)),
@@ -822,6 +823,17 @@ mod tests {
                 ("last", PublishedUncertain(code)),
             ]
         );
+
+        let request = ResumeIdentity::new(b"\xff\0", b"\0\xfe", &names).unwrap();
+        let saved = batch.identity();
+        let from_entries = request
+            .failed_only_from_entries(saved.initiator(), saved.agent(), &entries)
+            .unwrap();
+        let from_outcomes = saved
+            .failed_only(&request, batch.report().outcomes())
+            .unwrap();
+        assert_eq!(from_entries.collect::<Vec<_>>(), [(2, "a")]);
+        assert_eq!(from_outcomes.collect::<Vec<_>>(), [(2, "a")]);
     }
 
     #[cfg(any(target_os = "linux", windows))]
