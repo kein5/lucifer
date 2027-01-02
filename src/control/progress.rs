@@ -296,9 +296,6 @@ impl Decoder {
             let mut size = [0; 4];
             input.read_exact(&mut size)?;
             self.remaining = u32::from_be_bytes(size) as usize;
-            if self.remaining > LIMIT {
-                return Err(invalid("oversized SSH record"));
-            }
             if self.remaining == 0 {
                 let mut id = [0; IDENTITY];
                 let mut count = [0; 8];
@@ -311,6 +308,10 @@ impl Decoder {
                 self.work = total;
                 advance();
             }
+        }
+        // A retry must not expose the payload of a rejected header.
+        if self.remaining > LIMIT {
+            return Err(invalid("oversized SSH record"));
         }
         let limit = self.remaining.min(buf.len());
         let n = input.read(&mut buf[..limit])?;
@@ -332,6 +333,28 @@ mod tests {
         frame.extend(identity(attempt));
         frame.extend(count.to_be_bytes());
         frame
+    }
+
+    #[test]
+    fn retry_after_oversized_header_never_exposes_the_rejected_payload() {
+        for length in [4_194_305u32, u32::MAX] {
+            let body = b"\0\0\0\x01x";
+            let wire = [length.to_be_bytes().as_slice(), body].concat();
+            let mut input = wire.as_slice();
+            let mut decoder = Decoder::new(ATTEMPT);
+            let mut output = [0xaa; 8];
+            for _ in 0..3 {
+                let error = decoder
+                    .read(&mut input, &mut output, || panic!())
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidData);
+                assert!(!decoder.at_boundary());
+                assert_eq!(input, body);
+                assert_eq!(output, [0xaa; 8]);
+                assert_eq!(decoder.read(&mut input, &mut [], || panic!()).unwrap(), 0);
+                assert_eq!(input, body);
+            }
+        }
     }
 
     #[test]
