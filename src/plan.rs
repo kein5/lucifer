@@ -375,6 +375,18 @@ mod tests {
     }
 
     #[test]
+    fn final_progress_failure_stops_before_the_growth_probe() {
+        let mut input = b"abc!".as_slice();
+        let layout = Layout::new(3).unwrap();
+        let result = plan_with_progress(&mut input, layout, None, |len| {
+            assert_eq!(len, 3);
+            Err(io::ErrorKind::BrokenPipe.into())
+        });
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
+        assert_eq!(input, b"!");
+    }
+
+    #[test]
     fn reject_eof_within_the_second_chunk() {
         let data = vec![0; CHUNK_SIZE as usize + 1];
         let layout = Layout::new(u64::from(CHUNK_SIZE) + 2).unwrap();
@@ -382,5 +394,12 @@ mod tests {
             plan(&mut data.as_slice(), layout, None),
             Err(Error::SourceChanged)
         ));
+        let mut reported = Vec::new();
+        let result = plan_with_progress(&mut data.as_slice(), layout, None, |len| {
+            reported.push(len);
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::SourceChanged)));
+        assert_eq!(reported, [u64::from(CHUNK_SIZE)]);
     }
 }
