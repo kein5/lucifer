@@ -497,6 +497,49 @@ mod tests {
     }
 
     #[test]
+    fn same_length_damage_after_revalidation_blocks_publication_and_done() -> io::Result<()> {
+        use std::io::Seek;
+
+        let encoded = plan(&mut &b"a"[..], Layout::new(1).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("lucifer-stdio-damage-{}", std::process::id()));
+        let mut stage = File::create_new(&path)?;
+        stage.write_all(b"a")?;
+        let map = revalidate(&manifest, &mut stage, &[0], |_| Ok(())).unwrap();
+        assert!(map.missing().next().is_none());
+        stage.rewind()?;
+        stage.write_all(b"b")?;
+
+        let mut input = Vec::new();
+        confirmation::write(&mut input, NUMBER, confirmation(manifest.id()))?;
+        let mut output = Vec::new();
+        let mut calls = Vec::new();
+        let store = Store {
+            stage,
+            fail: "",
+            calls: &mut calls,
+        };
+        let result = Coordinator::new(store, map, 1, 9).commit_over_stdio(
+            &manifest,
+            None,
+            NUMBER,
+            &mut input.as_slice(),
+            &mut output,
+        );
+        std::fs::remove_file(path)?;
+        assert!(matches!(
+            result,
+            Err(StdioError::Publication(Error::Verification(
+                readback::Error::Digest
+            )))
+        ));
+        assert_eq!(calls, ["join"]);
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_digest_expectation_sends_no_done() {
         let mut output = Vec::new();
         let (result, calls, _) =

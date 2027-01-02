@@ -16,17 +16,24 @@ ael.Component("receiver") {
 }
 impl.Bind(ref.component("receiver")) {
     owns = [impl.glob("src/recovery/**/*.rs"), impl.glob("src/recovery.rs")]
-    code = [impl.symbol("Coordinator::verify", file = "src/recovery/checkpoint.rs"), impl.symbol("readback"), impl.symbol("revalidate_ranges")]
+    code = [
+        impl.symbol("Coordinator::verify", file = "src/recovery/checkpoint.rs")
+        impl.symbol("Coordinator::commit_over_stdio", file = "src/recovery/checkpoint/publication.rs")
+        impl.symbol("readback")
+        impl.symbol("revalidate_ranges")
+    ]
 }
 
 ael.Invariant("confirmed_stage") {
     title = "Confirmation before readback"
     scope = [ref.component("receiver")]
-    statement = "Reject incomplete, unconfirmed or mismatched attempts before opening the stage. Reject wrong length, digest or caller expectation during readback."
+    statement = "Reject incomplete, unconfirmed or mismatched attempts before opening the stage. Reject wrong length, digest or caller expectation during readback. In verified mode, same-length damage after chunk validation must block the publication intent, rename and completion reply."
 }
 impl.Bind(ref.invariant("confirmed_stage")) {
     verified_by = [
         impl.symbol("incomplete_or_unconfirmed_attempts_cannot_open_the_stage_for_readback", file = "src/recovery/checkpoint.rs", purpose = "Fails if premature stage access occurs.")
+        impl.symbol("same_length_damage_after_revalidation_blocks_publication_and_done", file = "src/recovery/checkpoint/publication.rs", purpose = "Confirms a digest error before intent or rename and no reply after changing one validated byte.")
+        impl.symbol("damage_after_ack_blocks_publication_and_requires_retransmission", file = "src/recovery/checkpoint/publication/linux.rs", purpose = "Checks that Linux leaves no final file and requests the damaged chunk again on retry.")
         impl.symbol("reject_damage_truncation_growth_and_wrong_expectation", file = "src/recovery/readback.rs", purpose = "Checks size, manifest digest and optional expected digest errors.")
     ]
 }
