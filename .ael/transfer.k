@@ -21,6 +21,8 @@ impl.Bind(ref.component("receiver")) {
         impl.symbol("Coordinator::commit_over_stdio", file = "src/recovery/checkpoint/publication.rs")
         impl.symbol("readback")
         impl.symbol("revalidate_ranges")
+        impl.symbol("recover", file = "src/recovery.rs")
+        impl.symbol("LinuxStore::recover_with_request_budget", file = "src/recovery/checkpoint/publication/linux.rs")
     ]
 }
 
@@ -41,11 +43,15 @@ impl.Bind(ref.invariant("confirmed_stage")) {
 ael.Invariant("intact_ranges") {
     title = "Revalidate recorded chunks"
     scope = [ref.component("receiver")]
-    statement = "Keep only complete recorded ranges matching their chunk digests. A correction that cannot be persisted blocks resume."
+    statement = "Keep only complete recorded ranges matching their chunk digests. A stage read error aborts revalidation before correction. A failed correction write or sync blocks resume. On retry, recheck the recorded ranges against the current stage."
 }
 impl.Bind(ref.invariant("intact_ranges")) {
     verified_by = [
         impl.symbol("damage_and_unrecorded_writes_do_not_hide_later_good_ranges", file = "src/recovery.rs", purpose = "Keeps the later intact chunk and discards damaged and unrecorded ranges.")
+        impl.symbol("partial_read_errors_abort_recovery_without_persisting", file = "src/recovery.rs", purpose = "Distinguishes a short range from an explicit read error, including UnexpectedEof.")
+        impl.symbol("matching_checkpoint_requires_a_synced_correction", file = "src/recovery/reconcile.rs", purpose = "Rejects a failed persistence callback even for an intact range and rechecks it on retry.")
+        impl.symbol("failed_correction_write_skips_sync_and_releases_the_lock", file = "src/recovery/checkpoint/publication/linux.rs", purpose = "Checks that a quota failure skips sync and allows a fresh Linux recovery attempt.")
+        impl.symbol("failed_correction_sync_requires_fresh_validation_of_both_ranges", file = "src/recovery/checkpoint/publication/linux.rs", purpose = "Moves damage between two chunks after sync fails and checks the new missing range on retry.")
         impl.symbol("a_short_range_is_missing_and_failed_sync_blocks_the_plan", file = "src/recovery.rs", purpose = "Rejects incomplete progress and propagates sync failure.")
     ]
 }
