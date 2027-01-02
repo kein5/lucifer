@@ -56,6 +56,16 @@
     },
     "invariant.confirmed_stage": {
       "verifier_symbols": {
+        "crate::recovery::checkpoint::publication::linux::tests::damage_after_ack_blocks_publication_and_requires_retransmission": {
+          "file": "src/recovery/checkpoint/publication/linux.rs",
+          "signature_hash": "1823a57ebc83a36f73d9e86f70da60dbf39a1536f2c4169804fb99a3ddedb2ff",
+          "body_hash": "55eabc2826cd6567156ae53d4d30688e13a70847f4af853465e4b90b2937a341"
+        },
+        "crate::recovery::checkpoint::publication::tests::same_length_damage_after_revalidation_blocks_publication_and_done": {
+          "file": "src/recovery/checkpoint/publication.rs",
+          "signature_hash": "2feee762008a2b6a0ee5cb6e565213ecc9382b0e09ac4c6c4d7c76d46d0ce554",
+          "body_hash": "7d0b2a806db0e52af9ed1038e6634ffd24f2b031bcf526e424379644414495c7"
+        },
         "crate::recovery::checkpoint::tests::incomplete_or_unconfirmed_attempts_cannot_open_the_stage_for_readback": {
           "file": "src/recovery/checkpoint.rs",
           "signature_hash": "987a2910a4381c63bc06e852e35e5b7be6b04d6d61f573442dca76212343f488",
@@ -299,6 +309,10 @@
         "crate::recovery::checkpoint::Coordinator::verify": {
           "file": "src/recovery/checkpoint.rs",
           "signature_hash": "02c537f08847b37c1f161cd2352181a86a768c7e57c5d94d3cf3e46219921591"
+        },
+        "crate::recovery::checkpoint::publication::Coordinator::commit_over_stdio": {
+          "file": "src/recovery/checkpoint/publication.rs",
+          "signature_hash": "4f68f9687a6b6115f493e03070e7664221fe51b9664427475cc0c8e916d69f7c"
         },
         "crate::recovery::readback::readback": {
           "file": "src/recovery/readback.rs",
