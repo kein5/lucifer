@@ -101,6 +101,25 @@
         }
       }
     },
+    "invariant.linux_receipt_recovery": {
+      "verifier_symbols": {
+        "crate::recovery::checkpoint::publication::linux::receiver::tests::check_receipt_query": {
+          "file": "src/recovery/checkpoint/publication/linux/receiver.rs",
+          "signature_hash": "f729ed59ffe5857756a93d69fc6000efa7c12cb664fc42a5f432102774335127",
+          "body_hash": "54cd0965e8dbcb36820d2244147c5a3ef6e5e3c30dafcf265a513d8a700c08e7"
+        },
+        "crate::recovery::checkpoint::publication::linux::receiver::tests::check_stdio_completion": {
+          "file": "src/recovery/checkpoint/publication/linux/receiver.rs",
+          "signature_hash": "266dc3a0c41aa6a3127b2383331dbe911efe18587dbbf6a5e9f0f15117a312e8",
+          "body_hash": "9da3d38248b2bed8ef810c4f375de6c8fb3c235ec18ba1cdce287b446bd14118"
+        },
+        "crate::recovery::checkpoint::publication::linux::receiver::tests::stdio_completion_leaves_a_bound_checkpoint_intent_and_receipt": {
+          "file": "src/recovery/checkpoint/publication/linux/receiver.rs",
+          "signature_hash": "4306a8a4394fe0d4238d0935fa44300cd18764a64165767394c60e62f01cc17d",
+          "body_hash": "2ed140b00ff59e43ef87f5b69a5e1326068a2acbec0e0dee319101b25e91a22a"
+        }
+      }
+    },
     "invariant.same_request": {
       "verifier_symbols": {
         "crate::multifile::tests::failed_only_checks_the_entire_saved_batch_before_selection": {
@@ -197,6 +216,22 @@
         "crate::recovery::journal::replay": {
           "file": "src/recovery/journal.rs",
           "signature_hash": "d8400318bbb953e6b9b40c50837edf280e1d9abf586c0badeaafe35caa3034f5"
+        }
+      }
+    },
+    "component.linux_receipts": {
+      "signatures": {
+        "crate::recovery::checkpoint::publication::linux::receiver::check_publication": {
+          "file": "src/recovery/checkpoint/publication/linux/receiver.rs",
+          "signature_hash": "295eaf55b026db5fa36f6741fde7192174baa7d7b10791448ebc9425c145f733"
+        },
+        "crate::recovery::checkpoint::publication::linux::receiver::check_receipt_names": {
+          "file": "src/recovery/checkpoint/publication/linux/receiver.rs",
+          "signature_hash": "06b239e4ce0563a9ae05dec51fe4e4d326b846fad1ffae55af169086968f6fbc"
+        },
+        "crate::recovery::checkpoint::publication::linux::receiver::confirm_receipt": {
+          "file": "src/recovery/checkpoint/publication/linux/receiver.rs",
+          "signature_hash": "2d73820b9fb2c2bc3c42a0ff278097c2f5b5c19d34090ebb958f12cb858d9d0c"
         }
       }
     },
