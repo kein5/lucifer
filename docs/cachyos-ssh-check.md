@@ -18,17 +18,25 @@ the existing account's transfer root. No access policy changed.
 
 ## Procedure and results
 
-The run reused the temporary keys, pinned host key and forced command
+The run used the temporary key generation, host key pinning and forced command
 from [the OpenSSH test](../tests/openssh.sh). The standard test expects
 missing setup. This run instead imported the alias and transferred a file.
 
-1. Build with `cargo build --locked --offline --bin xfer`. From the repository
-   root, save the output of `git archive HEAD src` as `source.tar` in a private
-   temporary directory.
+1. At the recorded revision, build with `cargo build --locked --bin xfer`.
+   This run used `--offline` with cached dependencies. Run the built binary
+   with `setup --check` against the existing account before isolating the client.
+   In the repository root, save the output of
+   `git archive 5337b3816c99056a925bebaa6f9948f913573e01 src` as `source.tar`
+   in the test's private temporary directory. Git includes commit metadata
+   in the archive, so a different revision can change the digests.
 2. Change into that directory. An initial push dry run using the absolute
    path failed with `cannot read push source` because `/tmp` is a separate
    mount on this host. Relative paths avoided the mount crossing.
-3. Run `xfer setup --import lab` with the isolated client configuration.
+3. For each client command, use the absolute path to the built `xfer`,
+   set `HOME` to the temporary directory and prepend its `bin` directory
+   to `PATH`. The test's `ssh` wrapper selects the temporary configuration
+   with `-F`. Check that it points to the local test server before running
+   `xfer setup --import lab`.
    Use a new remote name for each run. Run `xfer push --dry-run source.tar lab:NAME`
    followed by `xfer push source.tar lab:NAME`.
 4. Run `xfer pull --dry-run lab:NAME copy.tar` followed by
