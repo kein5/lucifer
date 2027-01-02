@@ -407,6 +407,20 @@
         }
       }
     },
+    "invariant.persist_once": {
+      "verifier_symbols": {
+        "tests::job_format::failed_persistence_does_not_advance_the_job": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "2733bd42eb5e567426dc80b3b524d098c9f4f8db166562c9323cb1cfe1ef72f9",
+          "body_hash": "e23c49262531a9087bc16972a75164a88b011636ac6b8bcb7b45ce8bd3d3f519"
+        },
+        "tests::job_format::plan_and_start_are_appended_once_across_rechecks": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "22987278cf872f9c718197e7fa70c85d01729164fbb9a29737986cce070eafed",
+          "body_hash": "c4f2e21a459fd96fcd9edc657fcaf9f0113543bb9c9524eb533842c4301ffbbc"
+        }
+      }
+    },
     "invariant.planning_progress": {
       "verifier_symbols": {
         "crate::plan::tests::final_progress_failure_stops_before_the_growth_probe": {
@@ -879,9 +893,17 @@
           "file": "src/job_format.rs",
           "signature_hash": "1228bd3849443b2eed1b37c3d1cb97c39254235c4dce7a50a43a481a1a82e94e"
         },
+        "crate::job_format::JobState::record_start": {
+          "file": "src/job_format.rs",
+          "signature_hash": "6f4659688619b18fb1239d28d819673a5dccbcdf4d145ce0fa5b254c7621e589"
+        },
         "crate::job_format::JobState::retry": {
           "file": "src/job_format.rs",
           "signature_hash": "37e69ed9a198969ebb10ed10c5e37bd5b1008e1aa01ffc04ca19cc94bf5c8aad"
+        },
+        "crate::job_format::JobState::save_plan": {
+          "file": "src/job_format.rs",
+          "signature_hash": "c86bede8cfb5cf8fa2e9bb4035780388aa5da8858e5d6d0453960d4c9281fc4d"
         },
         "crate::job_format::start_record": {
           "file": "src/job_format.rs",
