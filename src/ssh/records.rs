@@ -243,6 +243,32 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_legacy_replies_switch_deadlines_only_at_message_boundaries() -> io::Result<()> {
+        // Distinguish the two 30-second stages even if the clock never ticks.
+        let clock = Clock::new(Stage::Greeting, Instant::now());
+        let (mut input, mut output) = clock.open(&[0; 55][..], Vec::new(), None)?;
+        for (stage, size, next) in [
+            (Stage::Greeting, 10, Stage::Response),
+            (Stage::Response, 45, Stage::Transfer),
+        ] {
+            let before = clock.get();
+            assert_eq!(before.0, stage);
+            for _ in 1..size {
+                input.read_exact(&mut [0])?;
+                assert_eq!(clock.get(), before);
+                output.write_all(b"x")?;
+                assert_eq!(clock.get(), before);
+            }
+            let earliest = next.deadline();
+            input.read_exact(&mut [0])?;
+            let (actual, deadline) = clock.get();
+            assert_eq!(actual, next);
+            assert!((earliest..=next.deadline()).contains(&deadline));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejected_progress_preserves_the_response_deadline() -> io::Result<()> {
         use io::ErrorKind::{InvalidData, UnexpectedEof};
 
