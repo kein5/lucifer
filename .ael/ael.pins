@@ -78,6 +78,25 @@
         }
       }
     },
+    "invariant.destination_availability": {
+      "verifier_symbols": {
+        "crate::recovery::checkpoint::publication::linux::destination::tests::batch_destination_checks_do_not_reserve_repeated_names": {
+          "file": "src/recovery/checkpoint/publication/linux/destination.rs",
+          "signature_hash": "c165d353c4e82fd5ac30a592a17e2c9e2027bb780b3a2afdbff1526c427a3087",
+          "body_hash": "9b6d26ef42da0efb76c3ffe821317ea87c3d6bee84590dd8e72fd129fec83cdc"
+        },
+        "crate::recovery::checkpoint::publication::linux::destination::tests::batch_destinations_refuse_unsafe_parents_and_reserved_names": {
+          "file": "src/recovery/checkpoint/publication/linux/destination.rs",
+          "signature_hash": "8a2696cc0f0d98ad87791f9ad6d07f05a215d50c7e74e2a8b82e4da1aa42baab",
+          "body_hash": "bb45980510f05eb69ba2ff3964927481bdb2d1352ae5f26bc5c07a2fefe890f9"
+        },
+        "crate::recovery::checkpoint::publication::linux::destination::tests::batch_destinations_report_each_conflict_without_creating_files": {
+          "file": "src/recovery/checkpoint/publication/linux/destination.rs",
+          "signature_hash": "05423c5f6b4f0c577fff26272eee83f45510959801e634e8b97ad0d8d53fd2f7",
+          "body_hash": "fd7ef2381a2ec611a2c4c763b8a06ccdcb0b5a2140f09506c2e25a68b14a0f4e"
+        }
+      }
+    },
     "invariant.dry_run_arguments": {
       "verifier_symbols": {
         "tests::cli::dry_run_rejects_combined_flags_and_oversized_requests_before_setup": {
@@ -510,6 +529,22 @@
         "crate::write_recovered_pull": {
           "file": "src/main.rs",
           "signature_hash": "8f5f74e69a983238e5def4b1c71d918cbbc785aca9f734fbc595ec68f35091ad"
+        }
+      }
+    },
+    "component.destination_checks": {
+      "signatures": {
+        "crate::recovery::checkpoint::publication::linux::destination::RootedDestination::open": {
+          "file": "src/recovery/checkpoint/publication/linux/destination.rs",
+          "signature_hash": "e7fbb5800dba8c635f633da2647b1c30aa53a1498fbae8d1ec3f76f5709c9142"
+        },
+        "crate::recovery::checkpoint::publication::linux::destination::RootedDestination::require_absent": {
+          "file": "src/recovery/checkpoint/publication/linux/destination.rs",
+          "signature_hash": "f1792cfb82121025e17a4e4bda8b47cc3a4e2db4dba34b7e2e7aa54bd1c751dd"
+        },
+        "crate::recovery::checkpoint::publication::linux::destination::RootedDestination::resolve": {
+          "file": "src/recovery/checkpoint/publication/linux/destination.rs",
+          "signature_hash": "9f2e594fad038408fc494e4d6ce197e1f609b0ae7d2e87bc0ebcc719ae52e7c2"
         }
       }
     },
