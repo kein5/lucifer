@@ -10,7 +10,7 @@
         "tests::job_format::truncated_job_records_and_forged_lengths_cannot_supply_an_id": {
           "file": "tests/job_format.rs",
           "signature_hash": "cb21bd4696f9b3d5b632d757ee24b933fd9a01693fbc98b8a18da2e7fdf9b4af",
-          "body_hash": "219bf08cdab2b788f36ddcedcffe8970d53e594c09607303f7d0698c4ff5d094"
+          "body_hash": "581aafa2a0812a1bfd10f4de59752c17a2fd84f52112ec3969b7d266ea2130ad"
         },
         "tests::job_format::version_one_record_leaves_the_plan_unread": {
           "file": "tests/job_format.rs",

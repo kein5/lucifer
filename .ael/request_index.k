@@ -22,6 +22,6 @@ impl.Bind(ref.invariant("bounded_index")) {
     verified_by = [
         impl.symbol("version_one_record_leaves_the_plan_unread", file = "tests/job_format.rs", purpose = "Checks the version-one encoding of a binary request and reads the ID without consuming the plan.")
         impl.symbol("job_id_requires_the_exact_request_and_an_intact_digest", file = "tests/job_format.rs", purpose = "Rejects a different request of the same size and a damaged digest.")
-        impl.symbol("truncated_job_records_and_forged_lengths_cannot_supply_an_id", file = "tests/job_format.rs", purpose = "Checks every truncated prefix and verifies that smaller and larger declared lengths leave the trailing plan unread.")
+        impl.symbol("truncated_job_records_and_forged_lengths_cannot_supply_an_id", file = "tests/job_format.rs", purpose = "Checks truncation and rejects invalid versions and lengths with original and recomputed digests while preserving the trailing plan.")
     ]
 }

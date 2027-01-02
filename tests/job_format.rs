@@ -46,19 +46,7 @@ fn truncated_job_records_and_forged_lengths_cannot_supply_an_id() {
         assert!(read_id(&mut &bytes[..cut], request).is_err(), "cut {cut}");
     }
 
-    let mut wrong_version = bytes.clone();
-    wrong_version[7] = 2;
-    assert_eq!(
-        read_id(&mut wrong_version.as_slice(), request)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidData
-    );
-
-    // The expected request bounds the read even if the stored length is corrupt.
-    for length in [0_u64, 3, 5, u64::MAX] {
-        let mut wrong = bytes.clone();
-        wrong[24..32].copy_from_slice(&length.to_be_bytes());
+    let reject = |mut wrong: Vec<u8>| {
         wrong.extend_from_slice(b"plan");
         let mut input = wrong.as_slice();
         assert_eq!(
@@ -66,6 +54,16 @@ fn truncated_job_records_and_forged_lengths_cannot_supply_an_id() {
             ErrorKind::InvalidData
         );
         assert_eq!(input, b"plan");
+    };
+    // Check each field with both the original and a recomputed record digest.
+    for (version, length) in [(2, 4_u64), (1, 0), (1, 3), (1, 5), (1, u64::MAX)] {
+        let mut wrong = bytes.clone();
+        wrong[7] = version;
+        wrong[24..32].copy_from_slice(&length.to_be_bytes());
+        reject(wrong.clone());
+        let (body, digest) = wrong.split_at_mut(bytes.len() - blake3::OUT_LEN);
+        digest.copy_from_slice(blake3::hash(body).as_bytes());
+        reject(wrong);
     }
 }
 
