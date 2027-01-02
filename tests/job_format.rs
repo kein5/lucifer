@@ -38,6 +38,37 @@ fn job_id_requires_the_exact_request_and_an_intact_digest() {
     );
 }
 
+#[test]
+fn truncated_job_records_and_forged_lengths_cannot_supply_an_id() {
+    let request = b"push";
+    let bytes = record([7; 16], request);
+    for cut in 0..bytes.len() {
+        assert!(read_id(&mut &bytes[..cut], request).is_err(), "cut {cut}");
+    }
+
+    let mut wrong_version = bytes.clone();
+    wrong_version[7] = 2;
+    assert_eq!(
+        read_id(&mut wrong_version.as_slice(), request)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    // The expected request bounds the read even if the stored length is corrupt.
+    for length in [0_u64, 3, 5, u64::MAX] {
+        let mut wrong = bytes.clone();
+        wrong[24..32].copy_from_slice(&length.to_be_bytes());
+        wrong.extend_from_slice(b"plan");
+        let mut input = wrong.as_slice();
+        assert_eq!(
+            read_id(&mut input, request).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(input, b"plan");
+    }
+}
+
 fn pending_plan() -> (Binding<'static>, Vec<u8>) {
     let canonical = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
     let binding = Binding {
