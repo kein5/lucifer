@@ -23,7 +23,7 @@ mod tests {
     use crate::linux::{create_private, nonce};
     use std::{
         fs,
-        io::Write,
+        io::{Seek, Write},
         os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     };
 
@@ -46,6 +46,25 @@ mod tests {
             assert_eq!(read(2).unwrap_err().kind(), ErrorKind::InvalidData);
             assert_eq!(read(3).unwrap(), b"a\0\xff");
             assert_eq!(read(u64::MAX).unwrap(), b"a\0\xff");
+        });
+    }
+
+    #[test]
+    fn bounded_read_rejects_short_data_and_rechecks_private_metadata() {
+        with_directory(|dir, path| {
+            let mut file = create_private(dir, c"record").unwrap();
+            file.write_all(b"abc").unwrap();
+            // Start partway through the file to force a short read without a race.
+            file.seek_relative(-2).unwrap();
+            let read = |file: &File| crate::multifile::read_bounded(file, 3);
+            assert_eq!(read(&file).unwrap_err().kind(), ErrorKind::InvalidData);
+
+            file.rewind().unwrap();
+            fs::hard_link(path.join("record"), path.join("other")).unwrap();
+            assert_eq!(read(&file).unwrap_err().kind(), ErrorKind::PermissionDenied);
+            fs::remove_file(path.join("other")).unwrap();
+            file.rewind().unwrap();
+            assert_eq!(read(&file).unwrap(), b"abc");
         });
     }
 

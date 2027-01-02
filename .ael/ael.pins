@@ -1,5 +1,29 @@
 {
   "entities": {
+    "invariant.bounded_private_reads": {
+      "verifier_symbols": {
+        "crate::multifile::linux::tests::bounded_read_rejects_short_data_and_rechecks_private_metadata": {
+          "file": "src/multifile/linux.rs",
+          "signature_hash": "0172209c1292de2cae0805ae15e9e44b56f08f7c21044a77ec04bbf1cfc9f661",
+          "body_hash": "7e2301bbf6fda906dce5b130879301cfc61df002cbec94eb32013660adb2b8f9"
+        },
+        "crate::multifile::linux::tests::record_read_bounds_binary_data_and_never_creates_missing_files": {
+          "file": "src/multifile/linux.rs",
+          "signature_hash": "16d7ad87250f85edf8f674f0b733f719f0314357db210815b6896a08deeb7274",
+          "body_hash": "34ddd11b26187ce7b33f8d7735fce4e95651b71d2e7b283d80230300b24b95ef"
+        },
+        "crate::multifile::linux::tests::record_read_rejects_invalid_names_links_and_exposed_permissions": {
+          "file": "src/multifile/linux.rs",
+          "signature_hash": "076852da0dd04b2b5a078c835e9c2b6b4a6999b9cd1cdf8b12798909bbce3c5e",
+          "body_hash": "37796c889b4faa38a5bf7af30529ac7e5a4dbdf359c57f2827ef8ac223dcd709"
+        },
+        "crate::multifile::linux::tests::record_read_stays_with_the_open_directory_after_rename": {
+          "file": "src/multifile/linux.rs",
+          "signature_hash": "4058cb763de47f5d5a9928ba4d56ce2cb723466407f649270ace6bff1da24c3a",
+          "body_hash": "aa563c540c3fd78f525bc042ac7f38cdb47e0e664cd7c8724cc0a9b3eec2e041"
+        }
+      }
+    },
     "invariant.complete_deltas": {
       "verifier_symbols": {
         "crate::recovery::journal::tests::every_cut_keeps_only_complete_generations": {
@@ -555,6 +579,30 @@
         "crate::manifest::wire::write": {
           "file": "src/manifest/wire.rs",
           "signature_hash": "acd5df9a5166dbc915edd407d1aadd8bada9ac6682e0f778b7eb5a89d9f5edc4"
+        }
+      }
+    },
+    "component.private_record_reader": {
+      "signatures": {
+        "crate::linux::reopen_private": {
+          "file": "src/linux.rs",
+          "signature_hash": "9763e1aef7ec5191a73ffdf2fdfba035fcb5306fba39a21201cc6618dddbb63e"
+        },
+        "crate::linux::validate_directory": {
+          "file": "src/linux.rs",
+          "signature_hash": "c1cfb94ded1f4820313eb96775c49827948209dfa0945751de838816625ca58c"
+        },
+        "crate::linux::validate_private": {
+          "file": "src/linux.rs",
+          "signature_hash": "d37df0563695f56191e5e4e17c5ee3ee64f7779a124fa234e39690e1a385f9af"
+        },
+        "crate::multifile::linux::read_record": {
+          "file": "src/multifile/linux.rs",
+          "signature_hash": "59b382bff6285bb45fc3a7a9530964701ccbd47bb5b00eceeb73d7de3a50c594"
+        },
+        "crate::multifile::read_bounded": {
+          "file": "src/multifile.rs",
+          "signature_hash": "34c65fdcc8e679b098a662491cea5d3402c194048b9af9341bb7441b568324e5"
         }
       }
     },
