@@ -43,6 +43,25 @@
         }
       }
     },
+    "invariant.clean_shutdown": {
+      "verifier_symbols": {
+        "crate::ssh::records::tests::eof_probe_uses_the_shutdown_deadline_and_propagates_errors": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "9104fb9c3204b604d320af26588d4790e6a74e5fba7241a4c6a35041332cbbcc",
+          "body_hash": "2e140da7ab1cd431288137f45b93c6b993eede0ca71abd145991f250a202d321"
+        },
+        "crate::ssh::records::tests::shutdown_requires_eof_after_the_final_payload": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "926e76010e38a57a2b773fedf97ee208d1146e35388390d009edb1097e2df22f",
+          "body_hash": "4d8753a215f67dc232e212629532907a481419a0e1b78f45c37066bd71a30c4c"
+        },
+        "crate::ssh::records::tests::unfinished_record_blocks_shutdown_before_probing_the_pipe": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "28b4522207e3764a90ecf217b5cad5e90b60d772ebc6cf715368acad8d36877a",
+          "body_hash": "6ff3976d53fce39bbdba8d225faca587e3a5c267ba1f101036a1eab0867d9ac1"
+        }
+      }
+    },
     "invariant.complete_deltas": {
       "verifier_symbols": {
         "crate::recovery::journal::tests::every_cut_keeps_only_complete_generations": {
@@ -1397,6 +1416,18 @@
         "crate::recovery::reconcile::reconcile": {
           "file": "src/recovery/reconcile.rs",
           "signature_hash": "c188858f6db915a494159b996f14fa2a60e7854aa6fbf2e5a3920e0b834a31a4"
+        }
+      }
+    },
+    "component.record_eof": {
+      "signatures": {
+        "crate::control::progress::Decoder::at_boundary": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "dc4fa68c735991b3359a15738d13f34822ca76d4ffa23f9931340c0dbdff0650"
+        },
+        "crate::ssh::records::Input::check_eof": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "91be940eee4063b736ffb2f4ba41f05934ba883a8f08584ca4928a9b9f2643c1"
         }
       }
     },
