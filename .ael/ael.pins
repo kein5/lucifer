@@ -304,6 +304,15 @@
         }
       }
     },
+    "invariant.resolution_deadline": {
+      "verifier_symbols": {
+        "crate::multifile::tests::batch_retention_starts_at_resolution_and_lasts_seven_days": {
+          "file": "src/multifile.rs",
+          "signature_hash": "86bb88129ec2414725c0a2d1bc83ba3b602860212943e0195f6feb694870be7a",
+          "body_hash": "3a257f3ac9f845aa1e3830b7cd1c511c8513e951fbaf5f531eb9a67eb579f8f5"
+        }
+      }
+    },
     "invariant.same_request": {
       "verifier_symbols": {
         "crate::multifile::tests::batch_report_entries_preserve_roles_names_and_outcomes": {
@@ -602,6 +611,14 @@
         "crate::recovery::reconcile::reconcile": {
           "file": "src/recovery/reconcile.rs",
           "signature_hash": "c188858f6db915a494159b996f14fa2a60e7854aa6fbf2e5a3920e0b834a31a4"
+        }
+      }
+    },
+    "component.retention": {
+      "signatures": {
+        "crate::multifile::retention_elapsed": {
+          "file": "src/multifile.rs",
+          "signature_hash": "38ab5866ee4038c4ba085f9c769c1c5d2e9ed2cbe982c9456d4da259cb297585"
         }
       }
     },

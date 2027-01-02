@@ -936,11 +936,14 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         let second = Duration::from_secs(1);
-        let resolved = UNIX_EPOCH + Duration::from_secs(1234);
+        let millisecond = Duration::from_millis(1);
+        let resolved = UNIX_EPOCH + Duration::from_millis(1_234_500);
         let deadline = resolved + Duration::from_secs(604_800);
         assert!(!retention_elapsed(None, deadline + second).unwrap());
-        assert!(retention_elapsed(Some(resolved), resolved - second).is_err());
+        assert!(retention_elapsed(Some(resolved), resolved - millisecond).is_err());
+        assert!(!retention_elapsed(Some(resolved), resolved).unwrap());
         assert!(!retention_elapsed(Some(resolved), deadline - second).unwrap());
+        assert!(!retention_elapsed(Some(resolved), deadline - millisecond).unwrap());
         assert!(retention_elapsed(Some(resolved), deadline).unwrap());
         assert!(retention_elapsed(Some(resolved), deadline + second).unwrap());
     }
