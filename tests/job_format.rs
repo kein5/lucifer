@@ -191,3 +191,44 @@ fn saved_push_sends_manifest_only_for_the_indexed_parent() {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn saved_push_rejects_incompatible_plans_before_exchange() {
+    use lucifer_xfer::{push_binding::query_saved_push, recovery::checkpoint::batch::Attempt};
+
+    let (mut binding, canonical) = pending_plan();
+    binding.source = &[4; 32];
+    binding.parent = &[5; 16];
+    let attempt = Attempt {
+        job: binding.job,
+        nonce: 9,
+    };
+    for invalid in [
+        Binding {
+            job: binding.job + 1,
+            ..binding
+        },
+        Binding {
+            direction: Direction::Pull,
+            ..binding
+        },
+        Binding {
+            source: &[4; 31],
+            ..binding
+        },
+        Binding {
+            source: &[4; 33],
+            ..binding
+        },
+    ] {
+        let saved = header::encode(&invalid, &canonical).unwrap();
+        let plan = header::decode(&saved).unwrap();
+        let mut input = b"unread".as_slice();
+        let mut output = Vec::new();
+        let error = query_saved_push(attempt, &plan, &mut input, &mut output).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(output.is_empty());
+        assert_eq!(input, b"unread");
+    }
+}
