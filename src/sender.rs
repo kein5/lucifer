@@ -263,6 +263,25 @@ mod tests {
     }
 
     #[test]
+    fn finish_checks_the_full_request_number_and_cannot_be_retried() {
+        let bytes = fixture(b"abc");
+        let manifest = Manifest::parse(&bytes, None).unwrap();
+        let last = (1_u64 << 63) | 1;
+        for end in [1, last] {
+            let mut source = Cursor::new(b"abc");
+            let mut sender = Sender::new(&mut source, &manifest, ATTEMPT);
+            assert_eq!(sender.serve(request(last, 0)).unwrap(), b"abc");
+            let result = sender.finish(ATTEMPT, end);
+            if end == last {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::WrongEnd)));
+            }
+            assert!(matches!(sender.finish(ATTEMPT, last), Err(Error::Inactive)));
+        }
+    }
+
+    #[test]
     fn changed_or_short_source_aborts_before_returning_payload() {
         let bytes = fixture(b"abc");
         let manifest = Manifest::parse(&bytes, None).unwrap();
