@@ -134,7 +134,15 @@ mod tests {
                 create_record(&path_only, c"record", b"data"),
                 Err(CreateError::PublishedUncertain(_))
             ));
-            assert_eq!(fs::read(path.join("record")).unwrap(), b"data");
+            let record = path.join("record");
+            let inode = fs::metadata(&record).unwrap().ino();
+            assert_eq!(fs::read(&record).unwrap(), b"data");
+            assert!(matches!(
+                create_record(dir, c"record", b"retry"),
+                Err(CreateError::Unpublished(e)) if e.kind() == ErrorKind::AlreadyExists
+            ));
+            assert_eq!(fs::metadata(&record).unwrap().ino(), inode);
+            assert_eq!(fs::read(record).unwrap(), b"data");
         });
     }
 }

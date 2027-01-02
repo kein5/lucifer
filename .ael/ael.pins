@@ -304,6 +304,25 @@
         }
       }
     },
+    "invariant.record_no_replace": {
+      "verifier_symbols": {
+        "crate::multifile::create::tests::create_record_preserves_private_bytes_on_collision": {
+          "file": "src/multifile/create.rs",
+          "signature_hash": "5665a38017ac21990904679d9bdeed1216007675e5d3dae05f7d414e2fdb29d1",
+          "body_hash": "6d1d3e276f0a1b8db19651aface447f4e963abf171d241995dd016b237ff9a72"
+        },
+        "crate::multifile::create::tests::create_record_rejects_invalid_name_and_exposed_directory": {
+          "file": "src/multifile/create.rs",
+          "signature_hash": "873c3dea2c5546cb93b631466ea31b82589adaa5b086904203a69eafe4fa36ab",
+          "body_hash": "e99e60da93eb83759431a7e7cba1c90fe170667017088e028da54752fb9472be"
+        },
+        "crate::multifile::create::tests::create_record_reports_uncertain_durability_after_publication": {
+          "file": "src/multifile/create.rs",
+          "signature_hash": "009eba7f608a0a43c4f220b7adad8d917912ed72f7840c5f6af7f138c73a9cd5",
+          "body_hash": "333635580ddac2e5a6e625cccf5d16af018f3029b2e1335420299c085c1d8adf"
+        }
+      }
+    },
     "invariant.resolution_deadline": {
       "verifier_symbols": {
         "crate::multifile::tests::batch_retention_starts_at_resolution_and_lasts_seven_days": {
@@ -519,6 +538,22 @@
         "crate::recovery::journal::replay": {
           "file": "src/recovery/journal.rs",
           "signature_hash": "d8400318bbb953e6b9b40c50837edf280e1d9abf586c0badeaafe35caa3034f5"
+        }
+      }
+    },
+    "component.linux_batch_create": {
+      "signatures": {
+        "crate::linux::publish_private": {
+          "file": "src/linux.rs",
+          "signature_hash": "da9926ef8a9d501d632102a1746974af502473e90b443730a74b01d0dfc617dd"
+        },
+        "crate::linux::temporary_private": {
+          "file": "src/linux.rs",
+          "signature_hash": "08948b33a82c27d3c04728c67518cb5472d90714475d966309b5b7df3c98bfe4"
+        },
+        "crate::linux::validate_directory": {
+          "file": "src/linux.rs",
+          "signature_hash": "c1cfb94ded1f4820313eb96775c49827948209dfa0945751de838816625ca58c"
         }
       }
     },
