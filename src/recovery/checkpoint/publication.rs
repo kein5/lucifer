@@ -441,6 +441,7 @@ mod tests {
 
     fn over_stdio(
         name: &str,
+        fail: &'static str,
         conf: Option<u64>,
         expected: Option<&Digest>,
         output: &mut impl io::Write,
@@ -458,7 +459,7 @@ mod tests {
         let mut calls = Vec::new();
         let store = Store {
             stage,
-            fail: "",
+            fail,
             calls: &mut calls,
         };
         let result = Coordinator::new(store, map, 1, 9).commit_over_stdio(
@@ -479,7 +480,7 @@ mod tests {
             (None, io::ErrorKind::UnexpectedEof),
         ] {
             let mut output = Vec::new();
-            let (result, calls, _) = over_stdio("stdio-invalid", conf, None, &mut output);
+            let (result, calls, _) = over_stdio("stdio-invalid", "", conf, None, &mut output);
             assert!(matches!(result, Err(StdioError::Confirmation(e)) if e.kind() == kind));
             assert!(calls.is_empty());
             assert!(output.is_empty());
@@ -489,7 +490,7 @@ mod tests {
     #[test]
     fn a_valid_conf_publishes_and_replies_done_for_the_same_number() {
         let mut output = Vec::new();
-        let (result, calls, digest) = over_stdio("stdio-done", Some(NUMBER), None, &mut output);
+        let (result, calls, digest) = over_stdio("stdio-done", "", Some(NUMBER), None, &mut output);
         result.unwrap();
         assert_eq!(calls, STEPS);
         let attempt = Attempt { job: 0, nonce: 9 };
@@ -542,8 +543,13 @@ mod tests {
     #[test]
     fn a_failed_digest_expectation_sends_no_done() {
         let mut output = Vec::new();
-        let (result, calls, _) =
-            over_stdio("stdio-digest", Some(NUMBER), Some(&[0; 32]), &mut output);
+        let (result, calls, _) = over_stdio(
+            "stdio-digest",
+            "",
+            Some(NUMBER),
+            Some(&[0; 32]),
+            &mut output,
+        );
         assert!(matches!(
             result,
             Err(StdioError::Publication(Error::Verification(
@@ -555,9 +561,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_publication_or_receipt_sync_sends_no_done() {
+        for (fail, end) in [("sync", 4), ("receipt", 5)] {
+            let mut output = Vec::new();
+            let (result, calls, _) =
+                over_stdio("stdio-sync", fail, Some(NUMBER), None, &mut output);
+            assert!(matches!(
+                result,
+                Err(StdioError::Publication(Error::PublishedUncertain(_)))
+            ));
+            assert_eq!(calls, STEPS[..end]);
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
     fn a_lost_done_reply_is_reported_as_published() {
         let mut closed: &mut [u8] = &mut [];
-        let (result, calls, _) = over_stdio("stdio-lost", Some(NUMBER), None, &mut closed);
+        let (result, calls, _) = over_stdio("stdio-lost", "", Some(NUMBER), None, &mut closed);
         assert!(matches!(
             result,
             Err(StdioError::Published(e)) if e.kind() == io::ErrorKind::WriteZero
