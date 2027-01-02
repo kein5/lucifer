@@ -56,6 +56,104 @@ fn pending_plan() -> (Binding<'static>, Vec<u8>) {
 }
 
 #[test]
+fn invalid_plans_never_reach_persistence() {
+    let (binding, canonical) = pending_plan();
+    let plan = header::encode(&binding, &canonical).unwrap();
+    for candidate in [
+        Binding {
+            job: binding.job + 1,
+            ..binding
+        },
+        Binding {
+            no_replace: false,
+            ..binding
+        },
+    ] {
+        for mut state in [
+            JobState::Requested,
+            JobState::Planned(plan.clone()),
+            JobState::Started(plan.clone()),
+        ] {
+            let before = std::mem::discriminant(&state);
+            let error = state
+                .save_plan(binding.job, &candidate, &canonical, |_| {
+                    panic!("invalid plan reached persistence")
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(std::mem::discriminant(&state), before);
+            if let JobState::Planned(saved) | JobState::Started(saved) = state {
+                assert_eq!(saved, plan);
+            }
+        }
+    }
+}
+
+#[test]
+fn plan_and_start_are_appended_once_across_rechecks() {
+    let (binding, canonical) = pending_plan();
+    let plan = header::encode(&binding, &canonical).unwrap();
+    let mut state = JobState::Requested;
+    assert_eq!(
+        state
+            .record_start(|_| panic!("unexpected start marker"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let mut bytes = Vec::new();
+    state
+        .save_plan(binding.job, &binding, &canonical, |data| {
+            bytes.extend_from_slice(data.unwrap());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(bytes, plan);
+
+    let changed = Binding {
+        final_name: "other",
+        ..binding
+    };
+    for started in [false, true] {
+        if started {
+            state
+                .record_start(|marker| {
+                    bytes.extend_from_slice(marker);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        for candidate in [binding, changed] {
+            let mut checked = false;
+            let result = state.save_plan(binding.job, &candidate, &canonical, |data| {
+                assert!(data.is_none());
+                checked = true;
+                Ok(())
+            });
+            assert!(checked);
+            if candidate == binding {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
+            }
+            if started {
+                assert!(matches!(&state, JobState::Started(saved) if saved == &plan));
+            } else {
+                assert!(matches!(&state, JobState::Planned(saved) if saved == &plan));
+            }
+        }
+    }
+    assert_eq!(
+        state
+            .record_start(|_| panic!("duplicate start marker"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(bytes, [plan.as_slice(), &start_record(&plan)].concat());
+}
+
+#[test]
 fn failed_persistence_does_not_advance_the_job() {
     let (binding, canonical) = pending_plan();
     let mut state = JobState::Requested;
