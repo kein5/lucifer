@@ -86,6 +86,35 @@ fn failed_persistence_does_not_advance_the_job() {
 }
 
 #[test]
+fn job_recovery_rejects_incomplete_foreign_or_extra_start_bytes() {
+    let (binding, canonical) = pending_plan();
+    let plan = header::encode(&binding, &canonical).unwrap();
+    let marker = start_record(&plan);
+    let reject = |job, tail: &[u8]| {
+        let bytes = [plan.as_slice(), tail].concat();
+        assert!(matches!(
+            JobState::read(&mut bytes.as_slice(), job),
+            Err(error) if error.kind() == ErrorKind::InvalidData
+        ));
+    };
+    for cut in 1..marker.len() {
+        reject(binding.job, &marker[..cut]);
+    }
+    let mut extended = marker.to_vec();
+    extended.push(0);
+    reject(binding.job, &extended);
+
+    let other = Binding {
+        final_name: "other",
+        ..binding
+    };
+    let other_plan = header::encode(&other, &canonical).unwrap();
+    reject(binding.job, &start_record(&other_plan));
+    reject(binding.job + 1, &[]);
+    reject(binding.job + 1, &marker);
+}
+
+#[test]
 fn version_one_start_marker_recovers_the_original_plan() {
     let (binding, canonical) = pending_plan();
     let plan = header::encode(&binding, &canonical).unwrap();
