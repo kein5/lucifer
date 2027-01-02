@@ -93,10 +93,12 @@ ael.Invariant("explicit_fast") {
     title = "Fast mode requires explicit selection"
     scope = [ref.component("selection")]
     statement = "Never select reduced verification implicitly by route, size, configuration or fallback. Reject unsupported fast options."
-    description = "Existing tests cover setup failure, trailing arguments and default readback. They do not exercise proposed fast flags or negotiation."
+    description = "The CLI currently rejects --fast-unverified with usage exit 2. Tests cover that rejection, invalid combinations, setup failure, trailing arguments and default readback. Peer negotiation remains untested."
 }
 impl.Bind(ref.invariant("explicit_fast")) {
     verified_by = [
+        impl.symbol("unsupported_fast_mode_is_rejected_for_push_and_pull", file = "tests/cli.rs", purpose = "Rejects the proposed flag in both directions while fast mode is unavailable.")
+        impl.symbol("fast_mode_rejects_abbreviations_duplicates_and_hashes", file = "tests/cli.rs", purpose = "Checks abbreviated and repeated flags and both orderings with a valid --hash.")
         impl.symbol("recognized_directions_fail_closed_until_transfer_is_available", file = "tests/cli.rs", purpose = "Ordinary push without setup fails closed.")
         impl.symbol("trailing_arguments_are_not_silently_discarded", file = "tests/cli.rs", purpose = "Unexpected push and pull arguments produce usage errors.")
         impl.symbol("reject_damage_truncation_growth_and_wrong_expectation", file = "src/recovery/readback.rs", purpose = "Normal readback still checks the manifest without a user-supplied digest.")
