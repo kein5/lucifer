@@ -142,6 +142,21 @@
     },
     "invariant.intact_ranges": {
       "verifier_symbols": {
+        "crate::recovery::checkpoint::publication::linux::tests::failed_correction_sync_requires_fresh_validation_of_both_ranges": {
+          "file": "src/recovery/checkpoint/publication/linux.rs",
+          "signature_hash": "87d6afdc9f2adddf2791cfa86e32c3ea83e7c2693d08a44fe8a1875e8e34abc8",
+          "body_hash": "8862a055280c236f14dcccb779cf213df337a44abc559cf40e84c87795408f56"
+        },
+        "crate::recovery::checkpoint::publication::linux::tests::failed_correction_write_skips_sync_and_releases_the_lock": {
+          "file": "src/recovery/checkpoint/publication/linux.rs",
+          "signature_hash": "0babbf879e0bad177dba275ad8532dd053ddc5f0f83ab9be3ee3b5e254a9844b",
+          "body_hash": "aa02615f65888e63dfdecf78814acef29ace89ab99cf47319da6cc4089ef7562"
+        },
+        "crate::recovery::reconcile::tests::matching_checkpoint_requires_a_synced_correction": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "4d035192f445cb9e23b5a81bfe6303776038a065e11ccc2dd9222774bd2364f1",
+          "body_hash": "0671286d0faa6fbe6a43ef33a76105664487058128b9cb4cdddb8e57c7ac9cfb"
+        },
         "crate::recovery::tests::a_short_range_is_missing_and_failed_sync_blocks_the_plan": {
           "file": "src/recovery.rs",
           "signature_hash": "9c09b271720a0e1bbd4ea32ec486290632f6e0bd6ae6eb102100428d18576876",
@@ -151,6 +166,11 @@
           "file": "src/recovery.rs",
           "signature_hash": "ed6f7f99f84b3bfa174a1e7e3d014f88d204e1caa92ec9373eff70ef005595d0",
           "body_hash": "86444854d71d55a9da4dab6b931b987b167fbfd2248bf4d81bd798b97990c12a"
+        },
+        "crate::recovery::tests::partial_read_errors_abort_recovery_without_persisting": {
+          "file": "src/recovery.rs",
+          "signature_hash": "dfb4dc22da65cceca2cc738d49d188f28641b60f66d4933e06cc19431423f861",
+          "body_hash": "383ec794c32bfec432b3e5c23be1ee27e4047e891e0c015d8741f552c4891dcc"
         }
       }
     },
@@ -359,9 +379,17 @@
           "file": "src/recovery/checkpoint/publication.rs",
           "signature_hash": "4f68f9687a6b6115f493e03070e7664221fe51b9664427475cc0c8e916d69f7c"
         },
+        "crate::recovery::checkpoint::publication::linux::LinuxStore::recover_with_request_budget": {
+          "file": "src/recovery/checkpoint/publication/linux.rs",
+          "signature_hash": "ca9f95334c748b0f0efd98753d5c45f6172f3ef94978b8b6babd700150c82e25"
+        },
         "crate::recovery::readback::readback": {
           "file": "src/recovery/readback.rs",
           "signature_hash": "ac75907349231c3e9d5b6718a0de3a99c4ccda536f8c7d123a685d94dc07bb36"
+        },
+        "crate::recovery::recover": {
+          "file": "src/recovery.rs",
+          "signature_hash": "03ec4b80bad21c2b39ef06e1d826970f64f3bc33d473fdbd63dada47840845f1"
         },
         "crate::recovery::revalidate_ranges": {
           "file": "src/recovery.rs",
