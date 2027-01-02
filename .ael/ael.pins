@@ -140,12 +140,12 @@
         "crate::chunk::tests::reject_mismatched_records_before_reading_payload": {
           "file": "src/chunk.rs",
           "signature_hash": "1aa15eac63c99d91dd3f560712646ccdf9c7491d622461d5d7c6409f799f94ef",
-          "body_hash": "ffcf62cee65ae57110ec55aeef02db60dc67557c356568007d377d8cb11548c7"
+          "body_hash": "07a0e4c77eae7b35935668a9866a973626ce7fabf8ebf5403bdc481f76f604ed"
         },
         "crate::chunk::tests::reply_reader_checks_the_index_before_input_and_stops_at_the_tail": {
           "file": "src/chunk.rs",
           "signature_hash": "2c98b3afddf899865822adc4a5023688583844df139bc18fab8ba350b7f28824",
-          "body_hash": "9b150d8c2fea99dbb89e8c2b643d2695bfcf875eeea95c5aa4596c7f53b5197e"
+          "body_hash": "c9aff2a771d7b9eb2c143a126d4ae1429aa277747236829f60cf9faba5b584a3"
         }
       }
     },

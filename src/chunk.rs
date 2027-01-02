@@ -174,6 +174,16 @@ mod tests {
             let consumed = if field < 44 { 44 } else { 48 };
             assert_eq!(input, &wrong[consumed..], "byte {field}");
         }
+        for length in [0, 1] {
+            let mut short = reply;
+            short[47] = length;
+            let mut input = &short[..];
+            assert_eq!(
+                read_reply(&mut input, REQUEST, layout).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(input, b"ab");
+        }
         for cut in 0..reply.len() {
             assert_eq!(
                 read_reply(&reply[..cut], REQUEST, layout)
@@ -194,6 +204,7 @@ mod tests {
         };
         let mut wire = Vec::new();
         write_reply(&mut wire, tail, b"ab").unwrap();
+        assert_eq!(&wire[40..44], &1_u32.to_be_bytes());
         wire.extend_from_slice(b"next");
         let mut input = &wire[..];
         let invalid = Request {

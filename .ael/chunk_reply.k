@@ -21,7 +21,7 @@ ael.Invariant("exact_reply") {
 }
 impl.Bind(ref.invariant("exact_reply")) {
     verified_by = [
-        impl.symbol("reject_mismatched_records_before_reading_payload", file = "src/chunk.rs", purpose = "Mutates each echo and length byte, checks the unread suffix and tests every truncation of a two-byte reply.")
+        impl.symbol("reject_mismatched_records_before_reading_payload", file = "src/chunk.rs", purpose = "Mutates each echo and length byte, checks short declared lengths and the unread suffix and tests every truncation of a two-byte reply.")
         impl.symbol("reply_reader_checks_the_index_before_input_and_stops_at_the_tail", file = "src/chunk.rs", purpose = "Rejects an invalid index without consuming input, then reads a short final chunk and preserves trailing bytes.")
     ]
 }
