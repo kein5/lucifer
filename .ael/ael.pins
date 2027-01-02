@@ -441,12 +441,12 @@
         "crate::agent::setup::tests::competing_setup_preserves_the_account_created_during_confirmation": {
           "file": "src/agent/setup.rs",
           "signature_hash": "bbe2a2f8fe45b5c8d38a49a779d2b5684b8ff079f1234c5be737ea13cacc57f1",
-          "body_hash": "2102405bca2eb82e680aa5313ef7c4f0010794e744e36c42940fd4df8d64c23c"
+          "body_hash": "40ce497c5aa3eea3a4c1a89ec6a83093a4ca88b866e4763820eb3d294678bcb2"
         },
         "crate::agent::setup::tests::consent_and_repeat_never_replace_an_existing_pair": {
           "file": "src/agent/setup.rs",
           "signature_hash": "18834622bd059d81cad4efb9d4be6df4ec0a9bcad44ef7c20068652374706526",
-          "body_hash": "45a7445dd8805ffcdfbf8cad102c228a6539544e4d6b870586e245ea015ea2ec"
+          "body_hash": "51465a5393d75160ca25cc738c38d72516c5709b88a7d5db10f5ede22037a00f"
         }
       }
     },
