@@ -139,6 +139,35 @@
         }
       }
     },
+    "invariant.verified_receipt": {
+      "verifier_symbols": {
+        "crate::recovery::reconcile::tests::conflicting_expectation_blocks_even_a_matching_stage": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "de20dea01655d9fb4d23f246a99edcb5a9dc7f091ecb8aafc3bfebc8f8e0b5be",
+          "body_hash": "e1a86aaa454c00d43603aba0856f83a8ffde47b1f7a6fa7333a0f7d0a44a990b"
+        },
+        "crate::recovery::reconcile::tests::lost_reply_requires_fresh_readback_and_never_republishes": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "7f1bb00a61b20edad673e39d2df81485d59405623d71564ae9f607145e064b0c",
+          "body_hash": "4d8ce075559cfae225f2aa7f057356e98e72d7458fc67e17f8d92d594d108bce"
+        },
+        "crate::recovery::reconcile::tests::matching_bytes_cannot_authorize_a_different_job_or_binding": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "f7d35cda6150fcc9f345014109af56698a18d8a2b77c80d0e342887efb02b1c9",
+          "body_hash": "f3b734402686fa544418ab740fa75cbd17724d556aab263ffa390c23bf091e67"
+        },
+        "crate::recovery::reconcile::tests::matching_records_still_require_the_actual_manifest_and_no_replace": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "824a3cd4705c1d17b672e7e7f76ca6372188beb33511b4df31d46d2311a356ec",
+          "body_hash": "ff09b3b46334ea2259dd0d055a3fa8f27215471cbbd7fed021deca56ee8a0ead"
+        },
+        "crate::recovery::reconcile::tests::preserve_ambiguous_names_and_expired_evidence": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "cf873edb41803989d8c1ac7f0f3f9e3594351afaa1b3e63361a768c1b93b884a",
+          "body_hash": "df9b66ded64c9015ab892940cf7e75e9cb75c4a213ec2d470763ac801a726cb7"
+        }
+      }
+    },
     "component.batch_names": {
       "signatures": {
         "crate::multifile::check_relative_names": {
@@ -184,6 +213,18 @@
         "crate::recovery::revalidate_ranges": {
           "file": "src/recovery.rs",
           "signature_hash": "f1f3b958a1d3d6cffddf81ecef6975afa91d6172041c4c97ac95255dcab694b1"
+        }
+      }
+    },
+    "component.reconciliation": {
+      "signatures": {
+        "crate::recovery::checkpoint::publication::Completion::reconcile": {
+          "file": "src/recovery/checkpoint/publication.rs",
+          "signature_hash": "c2ab9ca7b2e6b5a6637c5fb2aa6cb04d2b6c81a00666903478c56091c05493b3"
+        },
+        "crate::recovery::reconcile::reconcile": {
+          "file": "src/recovery/reconcile.rs",
+          "signature_hash": "c188858f6db915a494159b996f14fa2a60e7854aa6fbf2e5a3920e0b834a31a4"
         }
       }
     },
