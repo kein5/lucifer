@@ -156,23 +156,57 @@ mod tests {
     #[test]
     fn reject_mismatched_records_before_reading_payload() {
         let layout = Layout::new(2).unwrap();
-        let mut reply = [0; 48];
+        let mut reply = [0; 50];
         reply[15] = 7;
         reply[31] = 9;
         reply[39] = 1;
         reply[47] = 2;
-        for field in [15, 31, 39, 43, 44, 47] {
+        reply[48..].copy_from_slice(b"ab");
+        for field in 0..48 {
             let mut wrong = reply;
             wrong[field] ^= 1;
+            let mut input = &wrong[..];
             assert_eq!(
-                read_reply(&wrong[..], REQUEST, layout).unwrap_err().kind(),
-                ErrorKind::InvalidData
+                read_reply(&mut input, REQUEST, layout).unwrap_err().kind(),
+                ErrorKind::InvalidData,
+                "byte {field}"
+            );
+            let consumed = if field < 44 { 44 } else { 48 };
+            assert_eq!(input, &wrong[consumed..], "byte {field}");
+        }
+        for cut in 0..reply.len() {
+            assert_eq!(
+                read_reply(&reply[..cut], REQUEST, layout)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::UnexpectedEof,
+                "cut {cut}"
             );
         }
+    }
+
+    #[test]
+    fn reply_reader_checks_the_index_before_input_and_stops_at_the_tail() {
+        let layout = Layout::new(u64::from(crate::layout::CHUNK_SIZE) + 2).unwrap();
+        let tail = Request {
+            index: 1,
+            ..REQUEST
+        };
+        let mut wire = Vec::new();
+        write_reply(&mut wire, tail, b"ab").unwrap();
+        wire.extend_from_slice(b"next");
+        let mut input = &wire[..];
+        let invalid = Request {
+            index: 2,
+            ..REQUEST
+        };
         assert_eq!(
-            read_reply(&reply[..], REQUEST, layout).unwrap_err().kind(),
-            ErrorKind::UnexpectedEof
+            read_reply(&mut input, invalid, layout).unwrap_err().kind(),
+            ErrorKind::InvalidInput
         );
+        assert_eq!(input, &wire[..]);
+        assert_eq!(read_reply(&mut input, tail, layout).unwrap(), b"ab");
+        assert_eq!(input, b"next");
     }
 
     fn frames(requests: &[Request], end: Option<(Attempt, u64)>) -> Vec<u8> {
