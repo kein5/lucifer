@@ -43,6 +43,25 @@
         }
       }
     },
+    "invariant.bounded_records": {
+      "verifier_symbols": {
+        "crate::control::progress::tests::data_is_transparent_even_when_split_around_work_records": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "973415890016cb9b818ff78d8d5a112cb605f74a81ed98a751b0c88c29dc5f44",
+          "body_hash": "e617dbeb90828b623896633e4ad5ab24540596e10893e36f2422fc0ee2f0567a"
+        },
+        "crate::control::progress::tests::data_records_split_at_four_mib_and_preserve_the_next_header": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "997ac39fa099afcde76c7c55a6f937a799cce6d94e8e9413ba50ae263470d069",
+          "body_hash": "f955ec08dd33c552ec6deb6dd26fe34ddf7cabea9f24ad55beb5412d54316103"
+        },
+        "crate::control::progress::tests::oversized_data_records_stop_after_the_length": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "610fd3eb9867b980fe02b89419bb76945b08c6921cc5211975553f97c40974d7",
+          "body_hash": "700e1aa1ca0833727f9670ca7b6ce76e6adc74b871058ebfe448f346b496f709"
+        }
+      }
+    },
     "invariant.clean_shutdown": {
       "verifier_symbols": {
         "crate::ssh::records::tests::eof_probe_uses_the_shutdown_deadline_and_propagates_errors": {
@@ -1118,6 +1137,18 @@
         "crate::job_format::read_id": {
           "file": "src/job_format.rs",
           "signature_hash": "1b6bd0617155c26333a80d4fc61060f5f90112d99969412f7c34ba211a91ca86"
+        }
+      }
+    },
+    "component.data_records": {
+      "signatures": {
+        "crate::control::progress::Decoder::read": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "ca7a09e77cddd43c89f4758fd8f3666465bd38eb309d3ebfa443144b7658011b"
+        },
+        "crate::control::progress::Records::write": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "d28f4b496e1274326a845c1fae106e080baba75fa7a43e4f6801eef5c6012656"
         }
       }
     },

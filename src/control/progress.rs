@@ -390,6 +390,48 @@ mod tests {
     }
 
     #[test]
+    fn data_records_split_at_four_mib_and_preserve_the_next_header() -> io::Result<()> {
+        const MAX: usize = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..=MAX).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::new();
+        assert_eq!(Records(&mut wire).write(&[])?, 0);
+        assert!(wire.is_empty());
+        Records(&mut wire).write_all(&payload)?;
+        assert_eq!(&wire[..4], &[0, 0x40, 0, 0]);
+        assert_eq!(&wire[4..4 + MAX], &payload[..MAX]);
+        assert_eq!(&wire[4 + MAX..], &[0, 0, 0, 1, payload[MAX]]);
+
+        let mut decoder = Decoder::new(ATTEMPT);
+        let mut input = wire.as_slice();
+        let mut output = vec![0; MAX + 1];
+        assert_eq!(decoder.read(&mut input, &mut [], || panic!())?, 0);
+        assert_eq!(input.len(), wire.len());
+        assert_eq!(decoder.read(&mut input, &mut output, || panic!())?, MAX);
+        assert!(decoder.at_boundary());
+        assert_eq!(input, &wire[4 + MAX..]);
+        assert_eq!(
+            decoder.read(&mut input, &mut output[MAX..], || panic!())?,
+            1
+        );
+        assert!(decoder.at_boundary() && input.is_empty());
+        assert_eq!(output, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_data_records_stop_after_the_length() {
+        for length in [4_194_305u32, u32::MAX] {
+            let wire = [length.to_be_bytes().as_slice(), b"body"].concat();
+            let mut input = wire.as_slice();
+            let error = Decoder::new(ATTEMPT)
+                .read(&mut input, &mut [0], || panic!())
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(input, b"body");
+        }
+    }
+
+    #[test]
     fn data_is_transparent_even_when_split_around_work_records() -> io::Result<()> {
         let mut wire = Vec::new();
         Records(&mut wire).write_all(b"abc")?;
