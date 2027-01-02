@@ -198,6 +198,30 @@ mod tests {
     }
 
     #[test]
+    fn batch_inspection_rechecks_sizes_under_the_open_root() -> io::Result<()> {
+        use crate::multifile::inspect_sources;
+
+        let dir =
+            std::env::temp_dir().join(format!("lucifer-inspect-{:032x}", crate::linux::nonce()?));
+        let current = dir.join("current");
+        let moved = dir.join("moved");
+        fs::create_dir(&dir)?;
+        fs::create_dir(&current)?;
+        fs::write(current.join("data"), b"abc")?;
+        let root = File::open(&current)?;
+        let size = |root: &File| inspect_sources(root, &["data"])[0].as_ref().unwrap().size();
+        assert_eq!(size(&root), 3);
+
+        fs::rename(&current, &moved)?;
+        fs::create_dir(&current)?;
+        fs::write(current.join("data"), b"replacement")?;
+        fs::write(moved.join("data"), b"updated")?;
+        assert_eq!(size(&root), 7);
+        assert_eq!(size(&File::open(&current)?), 11);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn reject_traversal_links_and_nonregular_files() {
         let dir = std::env::temp_dir().join(format!("lucifer-root-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();

@@ -256,6 +256,20 @@
         }
       }
     },
+    "invariant.ordered_inspection": {
+      "verifier_symbols": {
+        "crate::sender::linux::rooted::tests::batch_inspection_rechecks_sizes_under_the_open_root": {
+          "file": "src/sender/linux/rooted.rs",
+          "signature_hash": "34f06fa2dda96bd9a55d5edbc3bb81ddac58d5ea24dac89e815199fc7691732b",
+          "body_hash": "dd83139b5cd2816c99d58f93b908438bcc09a68f87cc4f70a3303a95657c1c84"
+        },
+        "crate::sender::linux::rooted::tests::reject_traversal_links_and_nonregular_files": {
+          "file": "src/sender/linux/rooted.rs",
+          "signature_hash": "debd8daf9d30b46b9ce8d9b724f6a35836eaf44438e680451719c1ed00c44600",
+          "body_hash": "3695da5dd4d24c18a441597391801b3db690a547bb72b7b057a079ac6c8d098b"
+        }
+      }
+    },
     "invariant.ordered_manifest": {
       "verifier_symbols": {
         "crate::manifest::wire::tests::reject_a_malformed_frame_before_reading_its_bytes": {
@@ -627,6 +641,26 @@
         "crate::run": {
           "file": "src/main.rs",
           "signature_hash": "729fe818d625e977ada980fec118f24e5d4bbfa54bfcda01209f390be973a3fe"
+        }
+      }
+    },
+    "component.source_inspection": {
+      "signatures": {
+        "crate::multifile::inspect_sources": {
+          "file": "src/multifile.rs",
+          "signature_hash": "c73faa347f3e4a99112d3774c841f2abeff12d7c2f63deedfeec756bc2dd4704"
+        },
+        "crate::sender::linux::rooted::RootedSource::inspect": {
+          "file": "src/sender/linux/rooted.rs",
+          "signature_hash": "fc7815fdaa175ca2e81491b8be0b1d8ad2c5ee53f3abf8bc43d6eed360a414fe"
+        },
+        "crate::sender::linux::rooted::RootedSource::layout": {
+          "file": "src/sender/linux/rooted.rs",
+          "signature_hash": "0db850900098de9370666d99c709edec2774cfd7aa27995f0342cd8cd3655ba8"
+        },
+        "crate::sender::linux::rooted::RootedSource::open": {
+          "file": "src/sender/linux/rooted.rs",
+          "signature_hash": "f55443350b95d731877ff4674a69d4dddc518b1f029e674e8683a35c6062a6da"
         }
       }
     }
