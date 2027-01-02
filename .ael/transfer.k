@@ -70,11 +70,23 @@ ael.Component("selection") {
     title = "CLI mode selection"
     statement = "Ordinary push and pull take the verified path. Inspection does not transfer data."
     satisfies = [ref.requirement("verified_transfer")]
-    preserves = [ref.invariant("explicit_fast")]
+    preserves = [ref.invariant("explicit_fast"), ref.invariant("dry_run_arguments")]
 }
 impl.Bind(ref.component("selection")) {
     owns = [impl.glob("src/main.rs"), impl.glob("tests/cli.rs")]
     code = [impl.symbol("run", file = "src/main.rs")]
+}
+
+ael.Invariant("dry_run_arguments") {
+    title = "Validate dry-run arguments before setup"
+    scope = [ref.component("selection")]
+    statement = "For push and pull, reject repeated --dry-run or combining it with --hash in either order with exit code 2. Accept a valid remote name at the direction-specific inspection byte limit for setup checks. Reject a longer name with exit code 2 before setup."
+}
+impl.Bind(ref.invariant("dry_run_arguments")) {
+    verified_by = [
+        impl.symbol("dry_run_rejects_combined_flags_and_oversized_requests_before_setup", file = "tests/cli.rs", purpose = "Checks flag combinations and both name limits with missing setup on Linux.")
+        impl.symbol("windows_dry_run_rejects_hash_and_invalid_forms_before_setup", file = "tests/cli.rs", purpose = "Checks flag combinations and multibyte names at and one byte above each limit on Windows.")
+    ]
 }
 
 ael.Invariant("explicit_fast") {
