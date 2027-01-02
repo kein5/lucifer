@@ -335,6 +335,73 @@ mod tests {
     }
 
     #[test]
+    fn work_interval_starts_after_flush_and_never_sends_idle_updates() -> io::Result<()> {
+        use std::cell::Cell;
+
+        struct Sink<'a> {
+            clock: &'a Cell<Instant>,
+            pending: Vec<u8>,
+            wire: Vec<u8>,
+            flushes: usize,
+        }
+
+        impl Write for Sink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.wire.append(&mut self.pending);
+                self.flushes += 1;
+                self.clock.set(self.clock.get() + Duration::from_secs(2));
+                Ok(())
+            }
+        }
+
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let now = || clock.get();
+        let mut sink = Sink {
+            clock: &clock,
+            pending: Vec::new(),
+            wire: Vec::new(),
+            flushes: 0,
+        };
+        let mut meter = Meter {
+            attempt: ATTEMPT,
+            total: 0,
+            last: None,
+        };
+        let check = |sink: &Sink<'_>, expected: &[u8], flushes| {
+            assert!(sink.pending.is_empty());
+            assert_eq!(sink.wire, expected);
+            assert_eq!(sink.flushes, flushes);
+        };
+        meter.worked(0, &mut sink, now)?;
+        check(&sink, &[], 0);
+        meter.worked(3, &mut sink, now)?;
+        let mut expected = notification(ATTEMPT, 3);
+        check(&sink, &expected, 1);
+
+        for (seconds, flushes, total) in [(12, 1, 12), (24, 2, 21)] {
+            clock.set(start + Duration::from_millis(seconds * 1000 - 1));
+            meter.worked(4, &mut sink, now)?;
+            check(&sink, &expected, flushes);
+            clock.set(start + Duration::from_secs(seconds));
+            meter.worked(0, &mut sink, now)?;
+            check(&sink, &expected, flushes);
+            meter.worked(5, &mut sink, now)?;
+            expected.extend(notification(ATTEMPT, total));
+            check(&sink, &expected, flushes + 1);
+        }
+        clock.set(start + Duration::from_secs(60));
+        meter.worked(0, &mut sink, now)?;
+        check(&sink, &expected, 3);
+        Ok(())
+    }
+
+    #[test]
     fn work_records_share_the_data_pipe_and_count_suppressed_bytes() -> io::Result<()> {
         let mut wire = Vec::new();
         let mut meter = Meter {
