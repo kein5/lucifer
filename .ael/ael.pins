@@ -568,6 +568,15 @@
         }
       }
     },
+    "invariant.oversized_retry": {
+      "verifier_symbols": {
+        "crate::control::progress::tests::retry_after_oversized_header_never_exposes_the_rejected_payload": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "affbce680cb71d22fd1be1db5daff7fd5c7b87173d13fb4b32fe6aa343138c5a",
+          "body_hash": "57201afc3f6f618430589454992bbd08994ccebab451555383fb637c82b1c84f"
+        }
+      }
+    },
     "invariant.persist_once": {
       "verifier_symbols": {
         "tests::job_format::failed_persistence_does_not_advance_the_job": {
@@ -1498,6 +1507,18 @@
         "crate::ssh::records::Input::check_eof": {
           "file": "src/ssh/records.rs",
           "signature_hash": "91be940eee4063b736ffb2f4ba41f05934ba883a8f08584ca4928a9b9f2643c1"
+        }
+      }
+    },
+    "component.rejected_record": {
+      "signatures": {
+        "crate::control::progress::Decoder::at_boundary": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "dc4fa68c735991b3359a15738d13f34822ca76d4ffa23f9931340c0dbdff0650"
+        },
+        "crate::control::progress::Decoder::read": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "ca7a09e77cddd43c89f4758fd8f3666465bd38eb309d3ebfa443144b7658011b"
         }
       }
     },
