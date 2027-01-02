@@ -173,6 +173,25 @@
         }
       }
     },
+    "invariant.ordered_manifest": {
+      "verifier_symbols": {
+        "crate::manifest::wire::tests::reject_a_malformed_frame_before_reading_its_bytes": {
+          "file": "src/manifest/wire.rs",
+          "signature_hash": "158d76091aaddd13926d540d7c23b16f627397fefe89e32d1176daec5df3f23d",
+          "body_hash": "d2f5b3e30a83f356731f778573c8fc01053cc7183b99c2eed3cbf2d2e4b63ba9"
+        },
+        "crate::manifest::wire::tests::reject_a_wrong_final_frame_length_before_reading_payload": {
+          "file": "src/manifest/wire.rs",
+          "signature_hash": "b5e602a4a514b997161bbf69c6c3aa110ddd653f56ea386ddd64877568469c97",
+          "body_hash": "dd12cb96c758839b7cb6f641624c7954d93be4fbde47fd8d71eade9f0c587074"
+        },
+        "crate::manifest::wire::tests::transfer_a_manifest_over_64_kib_in_full_ordered_frames": {
+          "file": "src/manifest/wire.rs",
+          "signature_hash": "39375bf133e0fd4b8805adbf4e00b46f9351e08fc95e0e34d836f386c576c1c1",
+          "body_hash": "3340e4e58347d61408a3823623e0aa0c0b7747f5de4e6fe5af9bce6ef5e9d127"
+        }
+      }
+    },
     "invariant.publication_outcomes": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::publication::tests::a_lost_done_reply_is_reported_as_published": {
@@ -330,6 +349,18 @@
         "crate::recovery::checkpoint::publication::linux::receiver::confirm_receipt": {
           "file": "src/recovery/checkpoint/publication/linux/receiver.rs",
           "signature_hash": "2d73820b9fb2c2bc3c42a0ff278097c2f5b5c19d34090ebb958f12cb858d9d0c"
+        }
+      }
+    },
+    "component.manifest_wire": {
+      "signatures": {
+        "crate::manifest::wire::read": {
+          "file": "src/manifest/wire.rs",
+          "signature_hash": "bcc29cc73a09829a6945c0eb35c1798dd9f5fe59a5e36dbb247b8158c1db79d6"
+        },
+        "crate::manifest::wire::write": {
+          "file": "src/manifest/wire.rs",
+          "signature_hash": "acd5df9a5166dbc915edd407d1aadd8bada9ac6682e0f778b7eb5a89d9f5edc4"
         }
       }
     },

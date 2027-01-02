@@ -159,6 +159,26 @@ mod tests {
     }
 
     #[test]
+    fn reject_a_wrong_final_frame_length_before_reading_payload() {
+        let bytes = canonical();
+        let mut prefix = frame(0, &bytes[..65_488]);
+        prefix.extend(frame(65_488, &bytes[65_488..130_976]));
+        let final_payload = &bytes[130_976..];
+        let length = 48 + final_payload.len() as u32;
+        for claimed in [length - 1, length + 1] {
+            let mut input = prefix.clone();
+            input.extend(head(claimed, ATTEMPT, 3, 130_976, TOTAL));
+            input.extend(final_payload);
+            let mut rest = input.as_slice();
+            assert!(matches!(
+                read(&mut rest, ATTEMPT, 3, None),
+                Err(ReadError::InvalidFrame)
+            ));
+            assert_eq!(rest, final_payload);
+        }
+    }
+
+    #[test]
     fn reject_a_malformed_frame_before_reading_its_bytes() {
         let first = frame(0, &canonical()[..65_488]);
         let other_job = Attempt { job: 8, nonce: 9 };
@@ -166,7 +186,7 @@ mod tests {
         let next = |length, attempt, number, offset, total| {
             [first.clone(), head(length, attempt, number, offset, total)].concat()
         };
-        for (case, input) in [
+        for (case, mut input) in [
             ("other job", next(65_536, other_job, 3, 65_488, TOTAL)),
             ("other nonce", next(65_536, other_nonce, 3, 65_488, TOTAL)),
             ("other number", next(65_536, ATTEMPT, 4, 65_488, TOTAL)),
@@ -185,7 +205,10 @@ mod tests {
             ("short total", head(97, ATTEMPT, 3, 0, 49)),
             ("long total", head(65_536, ATTEMPT, 3, 0, (9 << 20) + 1)),
         ] {
-            let error = read(&mut input.as_slice(), ATTEMPT, 3, None).unwrap_err();
+            input.extend(b"unread");
+            let mut rest = input.as_slice();
+            let error = read(&mut rest, ATTEMPT, 3, None).unwrap_err();
+            assert_eq!(rest, b"unread", "{case}");
             assert!(
                 matches!(error, ReadError::InvalidFrame),
                 "{case}: {error:?}"
