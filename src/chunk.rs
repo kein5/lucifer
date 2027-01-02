@@ -147,6 +147,62 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
 
+    #[test]
+    fn request_and_end_frames_preserve_full_width_fields_and_boundaries() {
+        let expected = Request {
+            attempt: Attempt {
+                job: (1 << 127) | 7,
+                nonce: (1 << 96) | 9,
+            },
+            number: (1 << 63) | 3,
+            index: 0x0102_0304,
+        };
+        let mut body = Vec::new();
+        body.extend_from_slice(&expected.attempt.job.to_be_bytes());
+        body.extend_from_slice(&expected.attempt.nonce.to_be_bytes());
+        body.extend_from_slice(&expected.number.to_be_bytes());
+        let mut end = 40_u32.to_be_bytes().to_vec();
+        end.extend_from_slice(&body);
+        let mut data = 44_u32.to_be_bytes().to_vec();
+        data.extend_from_slice(&body);
+        data.extend_from_slice(&expected.index.to_be_bytes());
+
+        let wire = frames(&[expected], Some((expected.attempt, expected.number)));
+        assert_eq!(wire, [data.as_slice(), end.as_slice()].concat());
+        let mut input = &wire[..];
+        assert!(matches!(read_frame(&mut input), Ok(Frame::Request(r)) if r == expected));
+        assert_eq!(input, end);
+        assert!(matches!(
+            read_frame(&mut input),
+            Ok(Frame::End { attempt, last_number })
+                if attempt == expected.attempt && last_number == expected.number
+        ));
+        assert!(input.is_empty());
+
+        for frame in [data, end] {
+            for cut in 0..frame.len() {
+                assert!(matches!(
+                    read_frame(&frame[..cut]),
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_frame_length_consumes_only_the_prefix() {
+        for length in [0_u32, 39, 41, 42, 43, 45, u32::MAX] {
+            let mut wire = length.to_be_bytes().to_vec();
+            wire.extend_from_slice(b"untouched");
+            let mut input = &wire[..];
+            assert!(matches!(
+                read_frame(&mut input),
+                Err(e) if e.kind() == ErrorKind::InvalidData
+            ));
+            assert_eq!(input, b"untouched");
+        }
+    }
+
     const REQUEST: Request = Request {
         attempt: Attempt { job: 7, nonce: 9 },
         number: 1,
