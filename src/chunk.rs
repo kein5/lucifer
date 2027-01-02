@@ -275,6 +275,32 @@ mod tests {
     }
 
     #[test]
+    fn changed_or_short_chunk_writes_no_reply_and_leaves_the_end_unread() {
+        use crate::{manifest::Manifest, plan::plan};
+        use std::io::Cursor;
+
+        let layout = Layout::new(3).unwrap();
+        let encoded = plan(&mut &b"abc"[..], layout, None).unwrap();
+        let manifest = Manifest::parse(&encoded, None).unwrap();
+        let end = (REQUEST.attempt, REQUEST.number);
+        let input = frames(&[REQUEST], Some(end));
+        let trailer = frames(&[], Some(end));
+        for data in [b"axc".as_slice(), b"ab"] {
+            let mut source = Cursor::new(data);
+            let mut sender = Sender::new(&mut source, &manifest, REQUEST.attempt);
+            let mut rest = &input[..];
+            let mut output = Vec::new();
+            assert!(matches!(
+                serve_all(&mut rest, &mut output, &mut sender),
+                Err(Error::SourceChanged)
+            ));
+            assert!(output.is_empty());
+            assert_eq!(rest, trailer);
+            assert!(matches!(sender.serve(REQUEST), Err(Error::Inactive)));
+        }
+    }
+
+    #[test]
     fn failed_chunk_exchange_closes_the_sender() {
         use crate::{manifest::Manifest, plan::plan};
         use std::io::Cursor;
