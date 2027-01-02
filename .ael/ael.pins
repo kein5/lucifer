@@ -140,6 +140,20 @@
         }
       }
     },
+    "invariant.destination_answer": {
+      "verifier_symbols": {
+        "crate::recovery::checkpoint::confirmation::tests::answer_accepts_only_a_held_or_refused_manifest_of_this_attempt": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "7e08a8d05db0de78b822bcdb9dc7b695ea4f7d25efb15198674c48ad817e63c5",
+          "body_hash": "e61dde8b46f1e5bde23487f3ba97567d40fed9ac5f8abe3f6e1c34ba0ce91d72"
+        },
+        "crate::recovery::checkpoint::confirmation::tests::manifest_answers_propagate_flush_errors_and_skip_unrelated_failures": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "4eb818d929f9c5b70747d5a5f32a6b445bee02dc8cb76a258dab1d6b3fd750f2",
+          "body_hash": "62162e9a2b195ab4398dadedfa531434677cb343f25d0f4b6a061658ad9e015d"
+        }
+      }
+    },
     "invariant.destination_availability": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::publication::linux::destination::tests::batch_destination_checks_do_not_reserve_repeated_names": {
@@ -1104,6 +1118,22 @@
         "crate::sender::transfer_planned": {
           "file": "src/sender.rs",
           "signature_hash": "9d9b44bbe16ccaf732b77c6df7b05ee9de53be7ed1d911909ff409d43d9b6468"
+        }
+      }
+    },
+    "component.manifest_answer": {
+      "signatures": {
+        "crate::recovery::checkpoint::confirmation::read_answer": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "93706b1a0d3a7b2c26f519b26071e4f326b2a9916ce669749aea6b1060f4bc01"
+        },
+        "crate::recovery::checkpoint::confirmation::write_held": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "0df2b45b46caa08fe19cc4d85ee6d3444aacf65accb529f271f47f5fdb965e12"
+        },
+        "crate::recovery::checkpoint::confirmation::write_refusal": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "f704e8d677853ff8b19d49b5a1ea0c29840c7a11b5e209a75b0153c04c40fe9d"
         }
       }
     },

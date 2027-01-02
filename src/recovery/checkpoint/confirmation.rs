@@ -415,17 +415,44 @@ mod tests {
             assert_eq!(read(&answer[..79]).unwrap_err().kind(), UnexpectedEof);
         }
         assert_eq!(read(&frame()).unwrap_err().kind(), InvalidData);
+    }
 
-        let mut none = Vec::new();
-        write_refusal(
-            &mut none,
-            attempt(),
-            NUMBER,
-            manifest_id(),
-            PermissionDenied,
-        )
-        .unwrap();
-        assert!(none.is_empty());
+    #[test]
+    fn manifest_answers_propagate_flush_errors_and_skip_unrelated_failures() {
+        use io::ErrorKind::*;
+
+        #[derive(Default)]
+        struct Output(Vec<u8>);
+
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(BrokenPipe.into())
+            }
+        }
+
+        let mut held = Output::default();
+        let error = write_held(&mut held, attempt(), NUMBER, manifest_id()).unwrap_err();
+        assert_eq!(error.kind(), BrokenPipe);
+        assert_eq!(held.0.len(), 80);
+
+        for kind in [AlreadyExists, WouldBlock, StorageFull, QuotaExceeded] {
+            let mut output = Output::default();
+            let error =
+                write_refusal(&mut output, attempt(), NUMBER, manifest_id(), kind).unwrap_err();
+            assert_eq!(error.kind(), BrokenPipe);
+            assert_eq!(output.0.len(), 80);
+        }
+
+        for kind in [PermissionDenied, NotFound, InvalidData, Other] {
+            let mut output = Output::default();
+            write_refusal(&mut output, attempt(), NUMBER, manifest_id(), kind).unwrap();
+            assert!(output.0.is_empty());
+        }
     }
 
     #[test]
