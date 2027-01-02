@@ -243,6 +243,34 @@ mod tests {
     }
 
     #[test]
+    fn truncation_after_serving_blocks_confirmation_before_lookup() -> io::Result<()> {
+        use crate::recovery::checkpoint::batch::Request;
+
+        let path =
+            std::env::temp_dir().join(format!("lucifer-served-{:032x}", crate::linux::nonce()?));
+        let mut file = File::create_new(&path)?;
+        file.write_all(b"abc")?;
+        let planned = Source::plan(file.try_clone()?, None).unwrap();
+        let result = planned.transfer(
+            ATTEMPT,
+            |sender| {
+                let request = Request {
+                    attempt: ATTEMPT,
+                    number: 1,
+                    index: 0,
+                };
+                assert_eq!(sender.serve(request)?, b"abc");
+                file.set_len(2).unwrap();
+                Ok(())
+            },
+            || panic!("a changed handle must stop confirmation before lookup"),
+        );
+        fs::remove_file(path)?;
+        assert!(matches!(result, Err(Error::Changed)));
+        Ok(())
+    }
+
+    #[test]
     fn final_lookup_distinguishes_missing_source_from_io_failures() -> io::Result<()> {
         let path =
             std::env::temp_dir().join(format!("lucifer-final-lookup-{}", std::process::id()));
