@@ -243,6 +243,58 @@ mod tests {
     }
 
     #[test]
+    fn rejected_progress_preserves_the_response_deadline() -> io::Result<()> {
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let check = |record: &[u8], expected| -> io::Result<()> {
+            let mut wire = b"\0\0\0\x06XFER\x02\x15".to_vec();
+            wire.extend_from_slice(record);
+            let clock = Clock::new(Stage::Greeting, Stage::Greeting.deadline());
+            let (mut input, mut output) =
+                clock.open(wire.as_slice(), Vec::new(), Some((Transfer::Push, attempt)))?;
+            let response = clock.get();
+            assert_eq!(response.0, Stage::Response);
+            assert_eq!(input.read(&mut [0]).unwrap_err().kind(), expected);
+            assert_eq!(clock.get(), response);
+            output.write_all(b"x")?;
+            assert_eq!(clock.get(), response);
+            Ok(())
+        };
+
+        let mut record = vec![0; 4];
+        record.extend(attempt.job.to_be_bytes());
+        record.extend(attempt.nonce.to_be_bytes());
+        record.extend(1u64.to_be_bytes());
+        record.extend(9u64.to_be_bytes());
+        for end in 0..record.len() {
+            check(&record[..end], UnexpectedEof)?;
+        }
+        let count_start = record.len() - 8;
+        for at in 4..count_start {
+            let mut changed = record.clone();
+            changed[at] ^= 1;
+            check(&changed, InvalidData)?;
+        }
+        for count in [0, 2 * crate::layout::MAX_SIZE + 1] {
+            record[count_start..].copy_from_slice(&count.to_be_bytes());
+            check(&record, InvalidData)?;
+        }
+        record[count_start..].copy_from_slice(&(2 * crate::layout::MAX_SIZE).to_be_bytes());
+        record.extend(1u32.to_be_bytes());
+        record.push(7);
+        let clock = Clock::new(Stage::Greeting, Stage::Greeting.deadline());
+        let wire = [b"\0\0\0\x06XFER\x02\x15".as_slice(), &record].concat();
+        let (mut input, _) =
+            clock.open(wire.as_slice(), Vec::new(), Some((Transfer::Push, attempt)))?;
+        let mut byte = [0];
+        input.read_exact(&mut byte)?;
+        assert_eq!(byte, [7]);
+        assert_eq!(clock.get().0, Stage::Transfer);
+        Ok(())
+    }
+
+    #[test]
     fn verified_progress_extends_both_pipes_before_status() -> io::Result<()> {
         let attempt = Attempt { job: 1, nonce: 2 };
         let mut wire = b"\0\0\0\x06XFER\x02\x15".to_vec();

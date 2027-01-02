@@ -838,6 +838,25 @@
         }
       }
     },
+    "invariant.verified_progress": {
+      "verifier_symbols": {
+        "crate::control::progress::tests::progress_requires_matching_attempt_and_increasing_bounded_work": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "cf7009b1dfa9647bb6dc812c0f94331b053cf5ec0aa2ad1c7429e5425e9dfe2a",
+          "body_hash": "768df0b28ba0aaa6b26b74e2872daea9d57e327a61f62f92a1498997ee184907"
+        },
+        "crate::ssh::records::tests::rejected_progress_preserves_the_response_deadline": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "a5f22585deafa072d844a88bc2dc44f45a6d121800086c117be361546c14da43",
+          "body_hash": "3aa4b2c0757eebe71f7622b631631d6d2a61a738e5e60764b057000a27a44218"
+        },
+        "crate::ssh::records::tests::verified_progress_extends_both_pipes_before_status": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "ba2375d7083ef8ca71906c2dbd50f585ab57bab61d2126a1bb2922ec5f80f086",
+          "body_hash": "7ca731daa668080e3ac9eabeb1eedbce629a07629acffc4d875ef159e4892a98"
+        }
+      }
+    },
     "invariant.verified_receipt": {
       "verifier_symbols": {
         "crate::recovery::reconcile::tests::conflicting_expectation_blocks_even_a_matching_stage": {
@@ -1212,6 +1231,22 @@
         "crate::multifile::read_bounded": {
           "file": "src/multifile.rs",
           "signature_hash": "34c65fdcc8e679b098a662491cea5d3402c194048b9af9341bb7441b568324e5"
+        }
+      }
+    },
+    "component.progress_clock": {
+      "signatures": {
+        "crate::control::progress::Decoder::read": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "ca7a09e77cddd43c89f4758fd8f3666465bd38eb309d3ebfa443144b7658011b"
+        },
+        "crate::ssh::records::Clock::open": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "470443562dc23080e7cd5c7aab6b3c2c797be9795fd9cb58b3cd9250b024a9d7"
+        },
+        "crate::ssh::records::Clock::resume": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "d184b12d873c9f090b6df34ce08a43a360ad84acd4adcea16ad8385b9b91f01e"
         }
       }
     },
