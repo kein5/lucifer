@@ -1,5 +1,29 @@
 {
   "entities": {
+    "invariant.complete_deltas": {
+      "verifier_symbols": {
+        "crate::recovery::journal::tests::every_cut_keeps_only_complete_generations": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "deed9eb4602acde2f81183d7370199a1fb33ff472f387ca087cf9bb7f7bdd773",
+          "body_hash": "99c5a4de7cd4d0e7b47cf4c375c138100cc2f9c04cc46703595737dd54e11464"
+        },
+        "crate::recovery::journal::tests::no_corrupted_record_can_be_mistaken_for_a_torn_tail": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "5b1c39dd648258e98c8db96cf773300fe0dbca420d99c839efefd0ed7cedf678",
+          "body_hash": "6498f2ac6b4b3d3b8d22eae0c798fad53162eb08db330c0bc162dd6112fe2155"
+        },
+        "crate::recovery::journal::tests::replay_rejects_a_torn_header_after_all_chunks_are_recorded": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "5b0c0f703886ce0479b1b922bf3044b066594d123150c3889b52d65d33a9b81e",
+          "body_hash": "87735f871a452bc388120bd0e7cd0ac99b2ca99a484b3666e807b6d45f272234"
+        },
+        "crate::recovery::journal::tests::torn_tail_must_match_the_available_checksum_bytes": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "bf88a2fea4d658e84cdf6bd98c80868796f717a933883b498c59af9b3ec2ea06",
+          "body_hash": "3c366fc7a9e780953985fc2afd645b9bc7e4442ed677de6dd3b02594a9bba427"
+        }
+      }
+    },
     "invariant.confirmed_stage": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::tests::incomplete_or_unconfirmed_attempts_cannot_open_the_stage_for_readback": {
@@ -102,6 +126,14 @@
         "crate::multifile::unpublished_indices": {
           "file": "src/multifile.rs",
           "signature_hash": "3ef8e5fdbc2efd5de7619f348ee3abacaf393ce12c5baaaf9ecf7bc2a7cdab68"
+        }
+      }
+    },
+    "component.journal": {
+      "signatures": {
+        "crate::recovery::journal::replay": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "d8400318bbb953e6b9b40c50837edf280e1d9abf586c0badeaafe35caa3034f5"
         }
       }
     },
