@@ -235,6 +235,20 @@
         }
       }
     },
+    "invariant.indexed_parent": {
+      "verifier_symbols": {
+        "tests::job_format::saved_push_rejects_incompatible_plans_before_exchange": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "1b87c2ce42f66f9cb2bf5e02aca0a318fcd3520fd2757508faeb511cf4bc9c07",
+          "body_hash": "e6c14c2e4e31fb0a504a2e617271a8198fd99be15770a0f28484b66e164b229c"
+        },
+        "tests::job_format::saved_push_sends_manifest_only_for_the_indexed_parent": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "8ac349e9e70d4bfe099346fa5386720ad634c8bdcc12d068feb0edf4d2fb2330",
+          "body_hash": "1f5c9748399983c1fea1746819656009cc14699dce863ba75b4267da9b35eccd"
+        }
+      }
+    },
     "invariant.intact_ranges": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::publication::linux::tests::failed_correction_sync_requires_fresh_validation_of_both_ranges": {
@@ -1009,6 +1023,18 @@
         "crate::multifile::retention_elapsed": {
           "file": "src/multifile.rs",
           "signature_hash": "38ab5866ee4038c4ba085f9c769c1c5d2e9ed2cbe982c9456d4da259cb297585"
+        }
+      }
+    },
+    "component.saved_push": {
+      "signatures": {
+        "crate::push_binding::exchange": {
+          "file": "src/push_binding.rs",
+          "signature_hash": "dd8f860bb79bee7ec846c29711a91657b9c4c8011042d80af3f2374ddf8a3a38"
+        },
+        "crate::push_binding::query_saved_push": {
+          "file": "src/push_binding.rs",
+          "signature_hash": "8e8c819574fe63dd0f7ad7939ad28432685827d792df7172c47002b321f7f399"
         }
       }
     },
