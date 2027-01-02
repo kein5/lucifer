@@ -1,5 +1,24 @@
 {
   "entities": {
+    "invariant.bounded_index": {
+      "verifier_symbols": {
+        "tests::job_format::job_id_requires_the_exact_request_and_an_intact_digest": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "dd769b79981a826cf666eaacdccdcd26a8d00b7855f211eb464056210528695a",
+          "body_hash": "147b5597c474f770e989f332c6448e8ea4a5cc9cf365e9905b7c7b23db8d2fda"
+        },
+        "tests::job_format::truncated_job_records_and_forged_lengths_cannot_supply_an_id": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "cb21bd4696f9b3d5b632d757ee24b933fd9a01693fbc98b8a18da2e7fdf9b4af",
+          "body_hash": "581aafa2a0812a1bfd10f4de59752c17a2fd84f52112ec3969b7d266ea2130ad"
+        },
+        "tests::job_format::version_one_record_leaves_the_plan_unread": {
+          "file": "tests/job_format.rs",
+          "signature_hash": "f9048be6454246e2084363842a857c49dc36b60e08581d1567515d16b395f3a0",
+          "body_hash": "9f6b4e98e31ef6997773d2ed9136c25b6fe593295b01f8f697923fcacfd8c576"
+        }
+      }
+    },
     "invariant.bounded_private_reads": {
       "verifier_symbols": {
         "crate::multifile::linux::tests::bounded_read_rejects_short_data_and_rechecks_private_metadata": {
@@ -1146,6 +1165,18 @@
         "crate::chunk::read_reply": {
           "file": "src/chunk.rs",
           "signature_hash": "6dd7adaea7976dc361ec9d04d506fef6368ac4ea663d217145298a9cce43c9fd"
+        }
+      }
+    },
+    "component.request_index": {
+      "signatures": {
+        "crate::job_format::read_id": {
+          "file": "src/job_format.rs",
+          "signature_hash": "1b6bd0617155c26333a80d4fc61060f5f90112d99969412f7c34ba211a91ca86"
+        },
+        "crate::job_format::record": {
+          "file": "src/job_format.rs",
+          "signature_hash": "f7089a93805a3ac8526782f17b7e4b95b7aba8c52136ca2dafcb3d2cda7335a2"
         }
       }
     },

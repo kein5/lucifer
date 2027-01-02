@@ -38,6 +38,35 @@ fn job_id_requires_the_exact_request_and_an_intact_digest() {
     );
 }
 
+#[test]
+fn truncated_job_records_and_forged_lengths_cannot_supply_an_id() {
+    let request = b"push";
+    let bytes = record([7; 16], request);
+    for cut in 0..bytes.len() {
+        assert!(read_id(&mut &bytes[..cut], request).is_err(), "cut {cut}");
+    }
+
+    let reject = |mut wrong: Vec<u8>| {
+        wrong.extend_from_slice(b"plan");
+        let mut input = wrong.as_slice();
+        assert_eq!(
+            read_id(&mut input, request).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(input, b"plan");
+    };
+    // Check each field with both the original and a recomputed record digest.
+    for (version, length) in [(2, 4_u64), (1, 0), (1, 3), (1, 5), (1, u64::MAX)] {
+        let mut wrong = bytes.clone();
+        wrong[7] = version;
+        wrong[24..32].copy_from_slice(&length.to_be_bytes());
+        reject(wrong.clone());
+        let (body, digest) = wrong.split_at_mut(bytes.len() - blake3::OUT_LEN);
+        digest.copy_from_slice(blake3::hash(body).as_bytes());
+        reject(wrong);
+    }
+}
+
 fn pending_plan() -> (Binding<'static>, Vec<u8>) {
     let canonical = manifest::encode(Layout::new(3).unwrap(), &[7; 32], &[[7; 32]]).unwrap();
     let binding = Binding {
