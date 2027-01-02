@@ -159,6 +159,30 @@ mod tests {
     }
 
     #[test]
+    fn a_valid_frame_cannot_override_the_manifest_chunk_count() {
+        let size = u64::from(CHUNK_SIZE);
+        let layout = Layout::new(size).unwrap();
+        let mut bytes = encode(layout, &[7; 32], &[[8; 32]]).unwrap();
+        let total = bytes.len() as u32;
+        for claimed_size in [0, size + 1] {
+            bytes[2..10].copy_from_slice(&claimed_size.to_be_bytes());
+            assert_eq!(
+                Manifest::parse(&bytes, None).unwrap_err(),
+                Error::InvalidLayout
+            );
+            let mut input = head(48 + total, ATTEMPT, 3, 0, total);
+            input.extend(&bytes);
+            input.extend(b"next");
+            let mut rest = input.as_slice();
+            assert!(matches!(
+                read(&mut rest, ATTEMPT, 3, None),
+                Err(ReadError::Manifest(Error::InvalidLayout))
+            ));
+            assert_eq!(rest, b"next");
+        }
+    }
+
+    #[test]
     fn reject_a_wrong_final_frame_length_before_reading_payload() {
         let bytes = canonical();
         let mut prefix = frame(0, &bytes[..65_488]);
