@@ -554,6 +554,30 @@
         }
       }
     },
+    "invariant.verified_chunk_reply": {
+      "verifier_symbols": {
+        "crate::chunk::tests::changed_or_short_chunk_writes_no_reply_and_leaves_the_end_unread": {
+          "file": "src/chunk.rs",
+          "signature_hash": "7372deefdf5d25b3554081e1bc552939c77cebf725d43cc9dea6c20e73919370",
+          "body_hash": "289446137900094a579d917f17cfb90b7c46a38cd9f3865e570184a17d7cdbd3"
+        },
+        "crate::sender::tests::partial_chunk_read_errors_preserve_the_cause_and_close_the_attempt": {
+          "file": "src/sender.rs",
+          "signature_hash": "44c8eb41431618a4b1c1b51609b3277bdef506c7cfa0bc247cb83992936eb642",
+          "body_hash": "b6f98ef31d83f22bf3534a67d6a0d7ac65d6ea1c21595084cafb316d973ab8dc"
+        },
+        "crate::sender::tests::reject_a_mismatch_in_any_chunk_digest_byte": {
+          "file": "src/sender.rs",
+          "signature_hash": "99860435d5e63edd46897324e868905c134cdc29b091e3beb38a7ce166091d0b",
+          "body_hash": "e57a0c974af555d8e75cd2eb4f0b75b686a8664935a5f65099d7fa6d8ddce7a3"
+        },
+        "crate::sender::tests::serving_a_full_chunk_stops_before_the_changed_tail": {
+          "file": "src/sender.rs",
+          "signature_hash": "51662dd94e264896d1387ff81e0391d05c1c10631714ff9a56c41b3ab4933244",
+          "body_hash": "d3cf7948020fda421181585fa9b0b96c5e4f3a5bed1298df9644f709251be135"
+        }
+      }
+    },
     "invariant.verified_receipt": {
       "verifier_symbols": {
         "crate::recovery::reconcile::tests::conflicting_expectation_blocks_even_a_matching_stage": {
@@ -624,6 +648,26 @@
         "crate::recovery::checkpoint::batch::Batch::flush": {
           "file": "src/recovery/checkpoint/batch.rs",
           "signature_hash": "8db647f186896417e37149e16667d3739397831f1698dc81c3f7affdfbf2ee55"
+        }
+      }
+    },
+    "component.chunk_payload": {
+      "signatures": {
+        "crate::chunk::answer": {
+          "file": "src/chunk.rs",
+          "signature_hash": "faed5b9d96a24933620bbf555cbb70a031d4ae8d4d379df5e83a4a2f7e9df1e5"
+        },
+        "crate::chunk::serve_all": {
+          "file": "src/chunk.rs",
+          "signature_hash": "e7f2be3d062d89d23d40b3f7b2bca943b9dfcd65511a49ac59b41523f6152e60"
+        },
+        "crate::chunk::write_reply": {
+          "file": "src/chunk.rs",
+          "signature_hash": "8dd58ea90c72fc2a7b8248aa68d1718dacea6c1226f2ee39dff59fe8c83e79bb"
+        },
+        "crate::sender::Sender::serve": {
+          "file": "src/sender.rs",
+          "signature_hash": "255d42c9633be2b2af21b18ee3ad5222fe6934aaff9df2bbeef876cde066cee1"
         }
       }
     },
