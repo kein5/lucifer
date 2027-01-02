@@ -1680,6 +1680,11 @@ fn pull_recovery_distinguishes_receipt_mismatches_from_unconfirmed_results() {
             4,
         ),
         (FinishError::Io(std::io::ErrorKind::StorageFull.into()), 7),
+        (FinishError::Io(std::io::ErrorKind::QuotaExceeded.into()), 7),
+        (
+            FinishError::Io(std::io::ErrorKind::PermissionDenied.into()),
+            4,
+        ),
     ] {
         assert_eq!(pull_recovery_failure(error), ExitCode::from(code));
     }
@@ -2887,6 +2892,18 @@ fn recovered_pull_reports_completion_or_the_recovery_failure() {
                 ErrorKind::QuotaExceeded.into(),
             ))),
             capacity,
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::Classify(
+                readback::Error::Digest,
+            ))),
+            unconfirmed.clone(),
+        ),
+        (
+            Err(RecoverPullError::Resume(ResumePullError::Classify(
+                readback::Error::Size,
+            ))),
+            unconfirmed.clone(),
         ),
         (
             Err(RecoverPullError::Finish(Error::Verification(

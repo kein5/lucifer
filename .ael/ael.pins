@@ -82,6 +82,25 @@
         }
       }
     },
+    "invariant.exit_codes_for_pull_recovery": {
+      "verifier_symbols": {
+        "crate::pull_recovery_distinguishes_receipt_mismatches_from_unconfirmed_results": {
+          "file": "src/main.rs",
+          "signature_hash": "b0ed1b170773bfd91fff6e89a5576ff328bde81e105666aa8d03cfb0adc68606",
+          "body_hash": "798c0b10037a3eb6179f4d8bdda81208f79a6bf300a22de5b2f1591b62a3edcd"
+        },
+        "crate::recovered_pull_reports_completion_or_the_recovery_failure": {
+          "file": "src/main.rs",
+          "signature_hash": "bc7f3262294d5369b5430137d276b180f065268242fd8de2aae11db9c006b203",
+          "body_hash": "e24baa346e2ba66910b0e73f7c7a3294a7a4718257f34d4713ef9b36cf6e75ae"
+        },
+        "crate::resume_pull_distinguishes_recovery_failures_from_transfer_errors": {
+          "file": "src/main.rs",
+          "signature_hash": "aa5f489a88e93ba75814c2cbcb57ca4a5da7e64a1ddf5233c587ae7188002618",
+          "body_hash": "48693ed671fc0f12ce61cbf98da810206d61e4a221af633a6ceae19e12786001"
+        }
+      }
+    },
     "invariant.explicit_fast": {
       "verifier_symbols": {
         "crate::recovery::readback::tests::reject_damage_truncation_growth_and_wrong_expectation": {
@@ -218,6 +237,22 @@
         "crate::multifile::unpublished_indices": {
           "file": "src/multifile.rs",
           "signature_hash": "3ef8e5fdbc2efd5de7619f348ee3abacaf393ce12c5baaaf9ecf7bc2a7cdab68"
+        }
+      }
+    },
+    "component.cli_recovery": {
+      "signatures": {
+        "crate::pull_recovery_failure": {
+          "file": "src/main.rs",
+          "signature_hash": "2bc26a3ed4fb70d78635d833387549480fa04a9e2a6d31e74ce4b3281654c1f7"
+        },
+        "crate::resume_pull_diagnostic": {
+          "file": "src/main.rs",
+          "signature_hash": "f6dd91a42f70718a9244d8428241cd1395ab983788f5496efccccc922512c4f8"
+        },
+        "crate::write_recovered_pull": {
+          "file": "src/main.rs",
+          "signature_hash": "8f5f74e69a983238e5def4b1c71d918cbbc785aca9f734fbc595ec68f35091ad"
         }
       }
     },
