@@ -68,6 +68,20 @@
         }
       }
     },
+    "invariant.dry_run_arguments": {
+      "verifier_symbols": {
+        "tests::cli::dry_run_rejects_combined_flags_and_oversized_requests_before_setup": {
+          "file": "tests/cli.rs",
+          "signature_hash": "c8ce0ee7d4ac0b4be2235f58b4b5053298abe5ec8b6b6b0d74da45d75d253581",
+          "body_hash": "dce6c06a1b951643b999211873fc1e6c3b725318f439b6ecc00a3d758c3859bd"
+        },
+        "tests::cli::windows_dry_run_rejects_hash_and_invalid_forms_before_setup": {
+          "file": "tests/cli.rs",
+          "signature_hash": "ca434a1994b38265d4d9cb4a50ee07643d19c9bbc2e41d1e99f23e0f51b0aa5a",
+          "body_hash": "4c5e50b71f184a8f9a365b4eb02d65519b30ba6b24319ab162afda21de2f1bb1"
+        }
+      }
+    },
     "invariant.explicit_fast": {
       "verifier_symbols": {
         "crate::recovery::readback::tests::reject_damage_truncation_growth_and_wrong_expectation": {

@@ -81,6 +81,6 @@ Run this optional local check from the repository root on Linux x86_64. CI does 
 )
 ```
 
-AEL does not run tests or prove behavior. A broken function body or a new `#[ignore]` can pass strict checks. Confirm that each bound test ran and passed. Also run the [shared-input comparison](https://github.com/kein5/lucifer-blood/blob/c2c76bc18e21fee1cb9e8040be9796f8381ef744/compare.py) for batch names and retry selection with `python3 compare.py` in lucifer-blood. Check its pinned Lucifer revision first. Results for another revision do not cover local edits.
+AEL does not run tests or prove behavior. A broken function body or a new `#[ignore]` can pass strict checks. Confirm that each bound test ran and passed on its target OS. For the Windows dry-run argument test, check the Windows CI run or run `cargo test --locked --test cli windows_dry_run_rejects_hash_and_invalid_forms_before_setup` on Windows. Also run the [shared-input comparison](https://github.com/kein5/lucifer-blood/blob/c2c76bc18e21fee1cb9e8040be9796f8381ef744/compare.py) for batch names and retry selection with `python3 compare.py` in lucifer-blood. Check its pinned Lucifer revision first. Results for another revision do not cover local edits.
 
 Review contract and test changes before running `target/ael/ael --no-daemon pin`. Inspect the pin diff and rerun the checks before committing.
