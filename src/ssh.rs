@@ -158,3 +158,26 @@ fn agent_command_disables_interactive_login_and_forwarding() {
         ]
     );
 }
+
+#[test]
+fn stage_deadlines_match_timeout_diagnostics() {
+    for (stage, seconds, message) in [
+        (Stage::Greeting, 30, "SSH greeting timeout after 30s"),
+        (
+            Stage::Response,
+            30,
+            "response or progress timeout after 30s",
+        ),
+        (Stage::Transfer, 120, "transfer progress timeout after 120s"),
+        (Stage::Shutdown, 5, "SSH shutdown timeout after 5s"),
+    ] {
+        let limit = Duration::from_secs(seconds);
+        assert_eq!(stage.limit(), limit);
+        let earliest = Instant::now() + limit;
+        let deadline = stage.deadline();
+        assert!((earliest..=Instant::now() + limit).contains(&deadline));
+        let error = stage.timeout();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), message);
+    }
+}

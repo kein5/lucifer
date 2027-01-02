@@ -827,6 +827,20 @@
         }
       }
     },
+    "invariant.stage_limits": {
+      "verifier_symbols": {
+        "crate::ssh::records::tests::fragmented_legacy_replies_switch_deadlines_only_at_message_boundaries": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "4b23d4e38f3eb4e281cee0bf7676e24d6dd04b36377a58a2cd61fbcc22047782",
+          "body_hash": "9323fad88ec6c5a8a283322c91f31f1f5356f56e0a2ba750d4e6dde3ba4783a8"
+        },
+        "crate::ssh::stage_deadlines_match_timeout_diagnostics": {
+          "file": "src/ssh.rs",
+          "signature_hash": "f46ac5ff35413296f74ff69ac894af662c181609585095a504d4e50433f87541",
+          "body_hash": "882bf8c0c05bea756a9e9cf1fc93eca71c1fdfd82db37d301e4ae3a45da758b1"
+        }
+      }
+    },
     "invariant.strict_account": {
       "verifier_symbols": {
         "tests::account_format::account_readers_propagate_errors_after_complete_values": {
@@ -1645,6 +1659,26 @@
         "crate::sender::linux::rooted::RootedSource::open": {
           "file": "src/sender/linux/rooted.rs",
           "signature_hash": "f55443350b95d731877ff4674a69d4dddc518b1f029e674e8683a35c6062a6da"
+        }
+      }
+    },
+    "component.ssh_timeouts": {
+      "signatures": {
+        "crate::ssh::Stage::deadline": {
+          "file": "src/ssh.rs",
+          "signature_hash": "0d50f435b4c3a2e50bb8f33d7113e5f2d9fd00406cb5ca264e7b561c140fce25"
+        },
+        "crate::ssh::Stage::limit": {
+          "file": "src/ssh.rs",
+          "signature_hash": "a57fb4e20e6b61a2b47c282f46e742f140e2452cb22a0bd37958598b1687cdb3"
+        },
+        "crate::ssh::Stage::timeout": {
+          "file": "src/ssh.rs",
+          "signature_hash": "f4e99188c3e44dcb50cdda1e64f7b0f9c77f7cd976678518ba69c7db2a337ada"
+        },
+        "crate::ssh::records::Input::read": {
+          "file": "src/ssh/records.rs",
+          "signature_hash": "f0dca8eb39b7e779401e4e7dd52d91f39e3b04cc232cd3399b505ef4045f777a"
         }
       }
     },
