@@ -118,7 +118,7 @@ impl.Bind(ref.invariant("valid_names")) {
 
 ael.Component("support") {
     title = "Transfer infrastructure and platform support"
-    statement = "Provide transport, protocol, storage and platform services. The five invariants only pin selected entry points and tests."
+    statement = "Provide transport, protocol, storage and platform services. The invariants only pin selected entry points and tests."
 }
 impl.Bind(ref.component("support")) {
     owns = [
