@@ -160,6 +160,28 @@ mod tests {
     }
 
     #[test]
+    fn batch_destination_checks_do_not_reserve_repeated_names() -> io::Result<()> {
+        use crate::multifile::{check_new_destinations, check_relative_names};
+
+        let local = super::super::tests::LocalDir::create("batch-repeated")?;
+        let root = File::open(&local.0)?;
+        let names = ["new", "new"];
+        assert!(check_relative_names(&names).is_err());
+        let results = check_new_destinations(&root, &names);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(fs::read_dir(&local.0)?.count(), 0);
+
+        File::create_new(local.0.join("new"))?;
+        let results = check_new_destinations(&root, &names);
+        assert_eq!(results.len(), 2);
+        for result in results {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn batch_destinations_refuse_unsafe_parents_and_reserved_names() -> io::Result<()> {
         use crate::multifile::check_new_destinations;
         use io::ErrorKind::{InvalidInput, PermissionDenied};
