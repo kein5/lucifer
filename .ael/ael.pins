@@ -243,10 +243,30 @@
     },
     "invariant.same_request": {
       "verifier_symbols": {
+        "crate::multifile::tests::batch_report_entries_preserve_roles_names_and_outcomes": {
+          "file": "src/multifile.rs",
+          "signature_hash": "2fe7380a9b4e3c4c1593f01af64f49e7681881c48514114bff79a9b4fdcafdfa",
+          "body_hash": "8237d810759ffd47c348edfaf59984a3bda53b1dd1c6f4dc9d33fa2a5bab8dd8"
+        },
+        "crate::multifile::tests::failed_only_can_be_empty_even_when_the_batch_failed": {
+          "file": "src/multifile.rs",
+          "signature_hash": "e816187f98c5ac13319059062a55deb19c23edae90fa598b0199530e39fc8b0d",
+          "body_hash": "ba7056488374c5d7a7418fd018d3d765bccf96b6af3601134a619310ca183195"
+        },
         "crate::multifile::tests::failed_only_checks_the_entire_saved_batch_before_selection": {
           "file": "src/multifile.rs",
           "signature_hash": "069794d74c9f2bcb6d1a268faddefa8f706b1a7fc8c6b36a9414e738b2f4b8d0",
           "body_hash": "f4218a44687471654317d2fc1641addc2fcedff04475c49e52309669376167fc"
+        },
+        "crate::multifile::tests::failed_only_from_entries_checks_even_completed_rows_before_returning": {
+          "file": "src/multifile.rs",
+          "signature_hash": "3f1a2c48095a83152f6cbdf05ebb39d3aa4b2bf49bc67fccf38917228ca79168",
+          "body_hash": "7d653ab2d59a87c6bb05ab15668edb262e75f703c004a9a4823370b331770335"
+        },
+        "crate::multifile::tests::failed_only_from_entries_preserves_indices_and_outcome_kinds": {
+          "file": "src/multifile.rs",
+          "signature_hash": "ef6f47e388dd51b4da42b04ca1bda9273ab6c96dc7c402e5c39c6d3bce578d27",
+          "body_hash": "74edb452d1b55dc02dcd88667b339d0f0f3577844aa946f9e40d5200ac8a4510"
         },
         "crate::multifile::tests::failed_only_selects_unpublished_files_in_input_order": {
           "file": "src/multifile.rs",
@@ -352,9 +372,21 @@
     },
     "component.batch_retry": {
       "signatures": {
+        "crate::multifile::BatchReport::entries": {
+          "file": "src/multifile.rs",
+          "signature_hash": "13bd4321599afa32c7c8de9d447d12caec6023157fb0bbf36f35bb6971ac0b36"
+        },
+        "crate::multifile::Report::failed_only_indices": {
+          "file": "src/multifile.rs",
+          "signature_hash": "a9cb043dce4c865c3ba48669a42777b482f8d36baf40aa3f4362036035238f24"
+        },
         "crate::multifile::ResumeIdentity::failed_only": {
           "file": "src/multifile.rs",
           "signature_hash": "264c225e879e5d8394f7855d5a681fb50d8b728cc30862a15ef98147b9117440"
+        },
+        "crate::multifile::ResumeIdentity::failed_only_from_entries": {
+          "file": "src/multifile.rs",
+          "signature_hash": "c702963f2b6d3e045d16424d9eb0f8d2afc31153c96787c5dae9346a475ccf60"
         },
         "crate::multifile::unpublished_indices": {
           "file": "src/multifile.rs",

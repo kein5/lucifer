@@ -64,16 +64,26 @@ ael.Component("batch_retry") {
 }
 impl.Bind(ref.component("batch_retry")) {
     owns = [impl.glob("src/multifile.rs")]
-    code = [impl.symbol("ResumeIdentity::failed_only"), impl.symbol("unpublished_indices")]
+    code = [
+        impl.symbol("ResumeIdentity::failed_only")
+        impl.symbol("ResumeIdentity::failed_only_from_entries")
+        impl.symbol("BatchReport::entries")
+        impl.symbol("Report::failed_only_indices")
+        impl.symbol("unpublished_indices")
+    ]
 }
 
 ael.Invariant("same_request") {
     title = "Retry unpublished entries only"
     scope = [ref.component("batch_retry")]
-    statement = "Check both principals, ordered names and result count. Return only Unpublished entries in their original order."
+    statement = "Check both principals, ordered names and result count before selecting retries, including rows that already completed. Saved entries and in-memory outcomes must select the same Unpublished files with their original indices and names. A failed batch can have no retry candidates."
 }
 impl.Bind(ref.invariant("same_request")) {
     verified_by = [
+        impl.symbol("batch_report_entries_preserve_roles_names_and_outcomes", file = "src/multifile.rs", purpose = "Compares both retry paths using one report with binary principals and all four outcomes.")
+        impl.symbol("failed_only_from_entries_checks_even_completed_rows_before_returning", file = "src/multifile.rs", purpose = "Rejects mismatched principals, row counts and a changed completed row after a retry candidate.")
+        impl.symbol("failed_only_from_entries_preserves_indices_and_outcome_kinds", file = "src/multifile.rs", purpose = "Keeps the original positions of two unpublished entries.")
+        impl.symbol("failed_only_can_be_empty_even_when_the_batch_failed", file = "src/multifile.rs", purpose = "Excludes uncertain and unknown results even when the batch exit code indicates failure.")
         impl.symbol("failed_only_checks_the_entire_saved_batch_before_selection", file = "src/multifile.rs", purpose = "Checks identity, ordering and result count before selection.")
         impl.symbol("failed_only_selects_unpublished_files_in_input_order", file = "src/multifile.rs", purpose = "Excludes completed, uncertain and unknown outcomes.")
     ]
