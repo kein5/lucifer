@@ -62,3 +62,25 @@ The [poteto-mode guide](https://github.com/backnotprop/pstack/blob/94ebba6275c36
 
 - Cursor Team Kit 1.2.0 provides `deslop`, `control-ui` and `control-cli`. Open the [cursor/plugins snapshot](https://github.com/cursor/plugins/tree/ddb8f8d2a0ba1b73f23431b5f03c80a3dfc6a108/cursor-team-kit) and load the `cursor-team-kit` plugin from that checkout.
 - For [skill authoring](https://github.com/backnotprop/pstack/blob/94ebba6275c36a116d99b2057deb94ae8123bcd4/skills/poteto-mode/playbooks/authoring-a-skill.md), copy the linked [Anthropic skill-creator directory at `c82f95b`](https://github.com/anthropics/skills/tree/c82f95bc9d46711013adb11f692bcd915f559ce0/skills/skill-creator) into your agent's skills directory. Cursor also has a built-in `create-skill` command.
+
+### AEL 0.3.0 for transfer contracts
+
+Run this optional local check from the repository root on Linux x86_64. CI does not require it. The [transfer contract](../.ael/transfer.k) binds five invariants to Rust implementation signatures and existing tests. AEL compares them with [reviewed pins](../.ael/ael.pins) and reports changes such as renamed tests, edited expectations and changed signatures.
+
+```sh
+(
+  set -eu
+  mkdir -p target/ael
+  archive=ael-x86_64-unknown-linux-gnu.tar.gz
+  curl -fsSL "https://github.com/0xff-ai/ael/releases/download/v0.3.0/$archive" -o "target/ael/$archive"
+  echo "77fb50379f891f3ae3923cd16dbd9d64b5da8dfcbc3b19fc58583ac9240c4b4c  target/ael/$archive" | sha256sum -c -
+  tar -xzf "target/ael/$archive" -C target/ael
+  export PATH="$PWD/target/ael:$PATH" AEL_NO_DAEMON=1
+  ael check --strict
+  cargo test --locked --lib --test cli
+)
+```
+
+AEL does not run tests or prove behavior. A broken function body or a new `#[ignore]` can pass strict checks. Confirm that each bound test ran and passed. Also run the [shared-input comparison](https://github.com/kein5/lucifer-blood/blob/c2c76bc18e21fee1cb9e8040be9796f8381ef744/compare.py) for batch names and retry selection with `python3 compare.py` in lucifer-blood. Check its pinned Lucifer revision first. Results for another revision do not cover local edits.
+
+Review contract and test changes before running `target/ael/ael --no-daemon pin`. Inspect the pin diff and rerun the checks before committing.
