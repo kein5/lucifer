@@ -421,6 +421,25 @@
         }
       }
     },
+    "invariant.optional_start": {
+      "verifier_symbols": {
+        "crate::recovery::checkpoint::confirmation::tests::optional_start_distinguishes_clean_eof_from_every_partial_frame": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "55dc1884c6f5b4665e596b872b0056e8dbce9321d2850245c6a6e11fc406f926",
+          "body_hash": "a277fcdd89f4aa3be5f1dcd06d3e332182c39c3046d87ceb0c0261b95d2a2b4d"
+        },
+        "crate::recovery::checkpoint::confirmation::tests::optional_start_retries_interruption_and_preserves_read_errors": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "3acb353dccfdda54de44b7ae8d736cc280ce95dcb65149b6af4063424ea7f606",
+          "body_hash": "f388fc508e32873be569cf019650aeea5c523c92b1dd5a708a2002e97c7bf3a3"
+        },
+        "crate::recovery::checkpoint::confirmation::tests::start_permission_is_a_flushed_strt_frame_that_confirmation_rejects": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "4885ad36ea80f4b06fd80f4ebacbf11e44b86faf3e7a822014c75acdf99ba230",
+          "body_hash": "43fd812b993d670a0766f4ac602f7bbf01caa711a116e163399e1fb6cfa87119"
+        }
+      }
+    },
     "invariant.ordered_inspection": {
       "verifier_symbols": {
         "crate::sender::linux::rooted::tests::batch_inspection_rechecks_sizes_under_the_open_root": {
@@ -1189,6 +1208,22 @@
         "crate::push_binding::receive": {
           "file": "src/push_binding.rs",
           "signature_hash": "43636cf6f56b06343d438e8f5b466eaccf3aa6106e0d8b82619982ead53dfa4f"
+        }
+      }
+    },
+    "component.push_start": {
+      "signatures": {
+        "crate::recovery::checkpoint::confirmation::read_start": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "ce2922338a32918a5d21cfbe3b0b28c5837f8d1ccb5a8ef74ac4dfd42684c878"
+        },
+        "crate::recovery::checkpoint::confirmation::read_start_or_eof": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "39417bd147f129a8e406adb77cd51d12bbfc39ebfe8fd1d28d5d7675f6450078"
+        },
+        "crate::recovery::checkpoint::confirmation::write_start": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "08b82f85506bf2bc26e3c8896b11953229e83ba70104b3d5e78e3f4ef980aae2"
         }
       }
     },
