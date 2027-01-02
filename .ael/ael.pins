@@ -1,5 +1,59 @@
 {
   "entities": {
+    "invariant.complete_deltas": {
+      "verifier_symbols": {
+        "crate::recovery::journal::tests::every_cut_keeps_only_complete_generations": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "deed9eb4602acde2f81183d7370199a1fb33ff472f387ca087cf9bb7f7bdd773",
+          "body_hash": "99c5a4de7cd4d0e7b47cf4c375c138100cc2f9c04cc46703595737dd54e11464"
+        },
+        "crate::recovery::journal::tests::no_corrupted_record_can_be_mistaken_for_a_torn_tail": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "5b1c39dd648258e98c8db96cf773300fe0dbca420d99c839efefd0ed7cedf678",
+          "body_hash": "6498f2ac6b4b3d3b8d22eae0c798fad53162eb08db330c0bc162dd6112fe2155"
+        },
+        "crate::recovery::journal::tests::reject_inconsistent_evidence_even_with_valid_checksums": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "11bf9276ef64be65d76d66da3c9b3498a9e7d56e39284189716e05caae4449c9",
+          "body_hash": "393bc9f2eb2be84085107771f5c24e40b7f1c5a08784d9506dbb0ddb683faa4a"
+        },
+        "crate::recovery::journal::tests::replay_rejects_a_torn_header_after_all_chunks_are_recorded": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "5b0c0f703886ce0479b1b922bf3044b066594d123150c3889b52d65d33a9b81e",
+          "body_hash": "87735f871a452bc388120bd0e7cd0ac99b2ca99a484b3666e807b6d45f272234"
+        },
+        "crate::recovery::journal::tests::torn_generation_must_match_the_next_generation": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "636db435bd6b1e8db916ba1006c1ac4d55eba3abb9e5ea723bcee7bdb2dfa160",
+          "body_hash": "69d129897f8b28990b77ecb00bd5701fd9ed7a8254f7b7d99cc80ba337f1117a"
+        },
+        "crate::recovery::journal::tests::torn_header_count_must_fit_the_remaining_chunks": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "d9466876cc078c489809bae34ef5f88d85b3b616aaa838f534d2e4dadca337be",
+          "body_hash": "5958d4f16f31f8bc4c0b1b08f988c0c82514d6c2d0d8de4cdbe7d8ca8a114373"
+        },
+        "crate::recovery::journal::tests::torn_index_cannot_reuse_a_chunk_in_the_same_batch": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "a45fec74382d8637a89c0c5d52a8d4a87d586a82e043ee3aaa9608184051c663",
+          "body_hash": "e0af577f152cbc52449dd79d58e00e9848aebd56ecd35b13c92d63f58080bca5"
+        },
+        "crate::recovery::journal::tests::torn_index_must_allow_an_unused_chunk": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "95a565b61483c57a3ff4d369322d30854cda590300c313ce2a4c82121833dcdc",
+          "body_hash": "ecf6881050893f2b4bd8e2d437140e088a887a6b58e818135e4958123b1d94da"
+        },
+        "crate::recovery::journal::tests::torn_tail_must_match_the_available_checksum_bytes": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "bf88a2fea4d658e84cdf6bd98c80868796f717a933883b498c59af9b3ec2ea06",
+          "body_hash": "3c366fc7a9e780953985fc2afd645b9bc7e4442ed677de6dd3b02594a9bba427"
+        },
+        "crate::recovery::journal::tests::torn_tail_rejects_nonzero_padding_before_the_checksum": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "36676a327810e632f096065ec95c2991b891d01e52687d8db29d5f9d24b4d83a",
+          "body_hash": "676c8a567ed9bd63188b25e742b1cb38a26688bafedd36583439a134a7eeca08"
+        }
+      }
+    },
     "invariant.confirmed_stage": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::tests::incomplete_or_unconfirmed_attempts_cannot_open_the_stage_for_readback": {
@@ -102,6 +156,18 @@
         "crate::multifile::unpublished_indices": {
           "file": "src/multifile.rs",
           "signature_hash": "3ef8e5fdbc2efd5de7619f348ee3abacaf393ce12c5baaaf9ecf7bc2a7cdab68"
+        }
+      }
+    },
+    "component.journal": {
+      "signatures": {
+        "crate::recovery::journal::ReplayState::delta": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "5a1e11558ca86a57763709109ebeb5c74ddc52edcab62b4ccf49902e42bd7e03"
+        },
+        "crate::recovery::journal::replay": {
+          "file": "src/recovery/journal.rs",
+          "signature_hash": "d8400318bbb953e6b9b40c50837edf280e1d9abf586c0badeaafe35caa3034f5"
         }
       }
     },

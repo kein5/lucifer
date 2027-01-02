@@ -65,7 +65,7 @@ The [poteto-mode guide](https://github.com/backnotprop/pstack/blob/94ebba6275c36
 
 ### AEL 0.3.0 for transfer contracts
 
-Run this optional local check from the repository root on Linux x86_64. CI does not require it. The [transfer contract](../.ael/transfer.k) binds five invariants to Rust implementation signatures and existing tests. AEL compares them with [reviewed pins](../.ael/ael.pins) and reports changes such as renamed tests, edited expectations and changed signatures.
+Run this optional local check from the repository root on Linux x86_64. CI does not require it. The [AEL contracts](../.ael/) bind invariants to Rust implementation signatures and existing tests. AEL compares them with [reviewed pins](../.ael/ael.pins) and reports changes such as renamed tests, edited expectations and changed signatures.
 
 ```sh
 (
