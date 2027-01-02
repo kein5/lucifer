@@ -213,6 +213,66 @@ fn receive<const N: usize>(
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn only_a_complete_source_frame_receives_the_parent() -> io::Result<()> {
+        let attempt = Attempt { job: 1, nonce: 2 };
+        let principals = Principals {
+            initiator: b"client",
+            agent: b"server",
+        };
+        let parent = [7; 16];
+        let mut reply = Vec::new();
+        send(&mut reply, attempt, b"PRNT", &parent)?;
+        let mut frame = Vec::new();
+        let push = initiate(
+            attempt,
+            principals,
+            b"/client/source",
+            &mut reply.as_slice(),
+            &mut frame,
+        )?;
+        assert_eq!(push.parent, parent);
+        for cut in 0..frame.len() {
+            let mut output = Vec::new();
+            let error = accept(
+                attempt,
+                principals,
+                &parent,
+                &mut &frame[..cut],
+                &mut output,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut {cut}");
+            assert!(output.is_empty(), "cut {cut}");
+        }
+
+        let reversed = Principals {
+            initiator: principals.agent,
+            agent: principals.initiator,
+        };
+        let mut rejected = Vec::new();
+        let error = accept(
+            attempt,
+            reversed,
+            &parent,
+            &mut frame.as_slice(),
+            &mut rejected,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(rejected.is_empty());
+
+        frame.extend_from_slice(b"next");
+        let mut input = frame.as_slice();
+        let mut output = Vec::new();
+        let source = accept(attempt, principals, &parent, &mut input, &mut output)?;
+        assert_eq!(source, push.source);
+        assert_eq!(output, reply);
+        assert_eq!(input, b"next");
+        Ok(())
+    }
+
     #[test]
     fn push_rejects_parent_from_another_attempt_before_manifest() {
         let attempt = Attempt { job: 1, nonce: 2 };
