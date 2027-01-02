@@ -1,0 +1,135 @@
+import ael
+import ael.impl
+import ael.ref
+
+ael.Requirement("verified_transfer") {
+    title = "Verified transfers by default"
+    statement = "Transfers retain full verification unless a user explicitly selects a supported alternative. Resume only verified progress for the same request."
+    description = "Fast mode is a roadmap constraint. Lucifer currently supports verified transfers only."
+}
+
+ael.Component("receiver") {
+    title = "Stage verification and recovery"
+    statement = "The receiver validates recorded progress, source confirmation and staged bytes."
+    satisfies = [ref.requirement("verified_transfer")]
+    preserves = [ref.invariant("confirmed_stage"), ref.invariant("intact_ranges")]
+}
+impl.Bind(ref.component("receiver")) {
+    owns = [impl.glob("src/recovery/**/*.rs"), impl.glob("src/recovery.rs")]
+    code = [impl.symbol("Coordinator::verify", file = "src/recovery/checkpoint.rs"), impl.symbol("readback"), impl.symbol("revalidate_ranges")]
+}
+
+ael.Invariant("confirmed_stage") {
+    title = "Confirmation before readback"
+    scope = [ref.component("receiver")]
+    statement = "Reject incomplete, unconfirmed or mismatched attempts before opening the stage. Reject wrong length, digest or caller expectation during readback."
+}
+impl.Bind(ref.invariant("confirmed_stage")) {
+    verified_by = [
+        impl.symbol("incomplete_or_unconfirmed_attempts_cannot_open_the_stage_for_readback", file = "src/recovery/checkpoint.rs", purpose = "Fails if premature stage access occurs.")
+        impl.symbol("reject_damage_truncation_growth_and_wrong_expectation", file = "src/recovery/readback.rs", purpose = "Checks size, manifest digest and optional expected digest errors.")
+    ]
+}
+
+ael.Invariant("intact_ranges") {
+    title = "Revalidate recorded chunks"
+    scope = [ref.component("receiver")]
+    statement = "Keep only complete recorded ranges matching their chunk digests. A correction that cannot be persisted blocks resume."
+}
+impl.Bind(ref.invariant("intact_ranges")) {
+    verified_by = [
+        impl.symbol("damage_and_unrecorded_writes_do_not_hide_later_good_ranges", file = "src/recovery.rs", purpose = "Keeps the later intact chunk and discards damaged and unrecorded ranges.")
+        impl.symbol("a_short_range_is_missing_and_failed_sync_blocks_the_plan", file = "src/recovery.rs", purpose = "Rejects incomplete progress and propagates sync failure.")
+    ]
+}
+
+ael.Component("batch_retry") {
+    title = "Batch retry selection"
+    statement = "Compare a saved request against the current authenticated request before retrying."
+    satisfies = [ref.requirement("verified_transfer")]
+    preserves = [ref.invariant("same_request")]
+}
+impl.Bind(ref.component("batch_retry")) {
+    owns = [impl.glob("src/multifile.rs")]
+    code = [impl.symbol("ResumeIdentity::failed_only"), impl.symbol("unpublished_indices")]
+}
+
+ael.Invariant("same_request") {
+    title = "Retry unpublished entries only"
+    scope = [ref.component("batch_retry")]
+    statement = "Check both principals, ordered names and result count. Return only Unpublished entries in their original order."
+}
+impl.Bind(ref.invariant("same_request")) {
+    verified_by = [
+        impl.symbol("failed_only_checks_the_entire_saved_batch_before_selection", file = "src/multifile.rs", purpose = "Checks identity, ordering and result count before selection.")
+        impl.symbol("failed_only_selects_unpublished_files_in_input_order", file = "src/multifile.rs", purpose = "Excludes completed, uncertain and unknown outcomes.")
+    ]
+}
+
+ael.Component("selection") {
+    title = "CLI mode selection"
+    statement = "Ordinary push and pull take the verified path. Inspection does not transfer data."
+    satisfies = [ref.requirement("verified_transfer")]
+    preserves = [ref.invariant("explicit_fast")]
+}
+impl.Bind(ref.component("selection")) {
+    owns = [impl.glob("src/main.rs"), impl.glob("tests/cli.rs")]
+    code = [impl.symbol("run", file = "src/main.rs")]
+}
+
+ael.Invariant("explicit_fast") {
+    title = "Fast mode requires explicit selection"
+    scope = [ref.component("selection")]
+    statement = "Never select reduced verification implicitly by route, size, configuration or fallback. Reject unsupported fast options."
+    description = "Existing tests cover setup failure, trailing arguments and default readback. They do not exercise proposed fast flags or negotiation."
+}
+impl.Bind(ref.invariant("explicit_fast")) {
+    verified_by = [
+        impl.symbol("recognized_directions_fail_closed_until_transfer_is_available", file = "tests/cli.rs", purpose = "Ordinary push without setup fails closed.")
+        impl.symbol("trailing_arguments_are_not_silently_discarded", file = "tests/cli.rs", purpose = "Unexpected push and pull arguments produce usage errors.")
+        impl.symbol("reject_damage_truncation_growth_and_wrong_expectation", file = "src/recovery/readback.rs", purpose = "Normal readback still checks the manifest without a user-supplied digest.")
+    ]
+}
+
+ael.Component("batch_names") {
+    title = "Batch name validation"
+    statement = "Validate the entire list of relative names before starting a batch."
+    satisfies = [ref.requirement("verified_transfer")]
+    preserves = [ref.invariant("valid_names")]
+}
+impl.Bind(ref.component("batch_names")) {
+    owns = [impl.glob("src/multifile.rs")]
+    code = [impl.symbol("check_relative_names")]
+}
+
+ael.Invariant("valid_names") {
+    title = "Validate batch names before transfer"
+    scope = [ref.component("batch_names")]
+    statement = "Reject empty batches, invalid relative names and exact duplicates before transfer. Preserve the first failure position."
+}
+impl.Bind(ref.invariant("valid_names")) {
+    verified_by = [
+        impl.symbol("resume_rejects_empty_and_duplicate_lists_before_comparison", file = "src/multifile.rs", purpose = "Rejects empty and duplicate lists before matching a saved batch.")
+        impl.symbol("batch_names_report_the_first_invalid_position", file = "src/multifile.rs", purpose = "Reports the first invalid name by index.")
+        impl.symbol("first_repeated_name_stops_validation_at_its_second_occurrence", file = "src/multifile.rs", purpose = "Reports the first repeated name at its second occurrence.")
+        impl.symbol("late_duplicate_rejects_the_whole_batch_before_any_transfer", file = "src/multifile.rs", purpose = "Starts no transfers if the last name repeats.")
+    ]
+}
+
+ael.Component("support") {
+    title = "Transfer infrastructure and platform support"
+    statement = "Provide transport, protocol, storage and platform services. The five invariants only pin selected entry points and tests."
+}
+impl.Bind(ref.component("support")) {
+    owns = [
+        impl.glob("src/account_format.rs"), impl.glob("src/agent.rs"), impl.glob("src/agent/**/*.rs")
+        impl.glob("src/batch.rs"), impl.glob("src/chunk.rs"), impl.glob("src/control.rs"), impl.glob("src/control/**/*.rs")
+        impl.glob("src/initiator.rs"), impl.glob("src/job_format.rs"), impl.glob("src/layout.rs"), impl.glob("src/lib.rs")
+        impl.glob("src/linux.rs"), impl.glob("src/linux/**/*.rs"), impl.glob("src/manifest.rs"), impl.glob("src/manifest/**/*.rs")
+        impl.glob("src/multifile/**/*.rs"), impl.glob("src/plan.rs"), impl.glob("src/push_binding.rs")
+        impl.glob("src/sender.rs"), impl.glob("src/sender/**/*.rs"), impl.glob("src/session.rs")
+        impl.glob("src/ssh.rs"), impl.glob("src/ssh/**/*.rs"), impl.glob("src/windows_*.rs"), impl.glob("src/windows_*/**/*.rs")
+        impl.glob("tests/account_format.rs"), impl.glob("tests/control.rs"), impl.glob("tests/initiator.rs")
+        impl.glob("tests/job_format.rs"), impl.glob("tests/stdio.rs"), impl.glob("tests/windows_*.rs")
+    ]
+}
