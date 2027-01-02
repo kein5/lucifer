@@ -274,4 +274,105 @@ mod tests {
         assert!(clock.get().1 >= before);
         Ok(())
     }
+
+    #[test]
+    fn unfinished_record_blocks_shutdown_before_probing_the_pipe() -> io::Result<()> {
+        let attempt = Attempt { job: 1, nonce: 2 };
+        for tail in [b"".as_slice(), b"b"] {
+            let mut wire = b"\0\0\0\x06XFER\x02\x15\0\0\0\x02a".to_vec();
+            wire.extend_from_slice(tail);
+            let clock = Clock::new(Stage::Greeting, Stage::Greeting.deadline());
+            let (mut input, _) =
+                clock.open(wire.as_slice(), Vec::new(), Some((Transfer::Push, attempt)))?;
+            let mut byte = [0];
+            input.read_exact(&mut byte)?;
+            assert_eq!(byte, [b'a']);
+            let before = clock.get();
+            assert_eq!(
+                input.check_eof().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(clock.get(), before);
+            assert_eq!(input.pipe, tail);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_requires_eof_after_the_final_payload() -> io::Result<()> {
+        let attempt = Attempt { job: 1, nonce: 2 };
+        for tail in [b"".as_slice(), b"\0x"] {
+            for request in [None, Some((Transfer::Push, attempt))] {
+                let mut wire = if request.is_some() {
+                    b"\0\0\0\x06XFER\x02\x15\0\0\0\x01".to_vec()
+                } else {
+                    Vec::new()
+                };
+                wire.push(b'a');
+                wire.extend_from_slice(tail);
+                let clock = Clock::new(Stage::Greeting, Stage::Greeting.deadline());
+                let (mut input, _) = clock.open(wire.as_slice(), Vec::new(), request)?;
+                let mut byte = [0];
+                input.read_exact(&mut byte)?;
+                assert_eq!(byte, [b'a']);
+                let result = input.check_eof();
+                assert_eq!(clock.get().0, Stage::Shutdown);
+                if tail.is_empty() {
+                    assert_eq!(result?, clock.get().1);
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(input.pipe, b"x");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn eof_probe_uses_the_shutdown_deadline_and_propagates_errors() -> io::Result<()> {
+        use io::ErrorKind::{BrokenPipe, InvalidData, TimedOut};
+        use std::time::Duration;
+
+        struct Probe {
+            clock: Clock,
+            observed: Option<(Stage, Instant)>,
+            reply: io::Result<usize>,
+        }
+
+        impl Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(buf.len(), 1);
+                assert!(self.observed.replace(self.clock.get()).is_none());
+                self.reply.as_ref().copied().map_err(|e| e.kind().into())
+            }
+        }
+
+        for (reply, expected) in [
+            (Ok(0), None),
+            (Ok(1), Some(InvalidData)),
+            (Err(TimedOut.into()), Some(TimedOut)),
+            (Err(BrokenPipe.into()), Some(BrokenPipe)),
+        ] {
+            let clock = Clock::new(Stage::Transfer, Stage::Transfer.deadline());
+            let probe = Probe {
+                clock: clock.clone(),
+                observed: None,
+                reply,
+            };
+            let (mut input, _) = clock.open(probe, Vec::new(), None)?;
+            let limit = Duration::from_secs(5);
+            let earliest = Instant::now() + limit;
+            let result = input.check_eof();
+            let latest = Instant::now() + limit;
+            let (stage, deadline) = input.pipe.observed.unwrap();
+            assert_eq!(stage, Stage::Shutdown);
+            assert!((earliest..=latest).contains(&deadline));
+            assert_eq!(clock.get(), (stage, deadline));
+            match expected {
+                Some(kind) => assert_eq!(result.unwrap_err().kind(), kind),
+                None => assert_eq!(result?, deadline),
+            }
+        }
+        Ok(())
+    }
 }
