@@ -280,6 +280,53 @@ mod tests {
     }
 
     #[test]
+    fn completion_requires_one_exact_done_frame_for_the_file() {
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+
+        let digest = std::array::from_fn(|i| 0x80 + i as u8);
+        let read_done = |input: &mut &[u8]| read_completion(input, attempt(), NUMBER, digest);
+        let mut done = frame();
+        done[44..48].copy_from_slice(b"DONE");
+        done[48..].copy_from_slice(&digest);
+
+        for end in 0..done.len() {
+            assert_eq!(
+                read_done(&mut &done[..end]).unwrap_err().kind(),
+                UnexpectedEof
+            );
+        }
+        for length in [0u32, 75, 77, u32::MAX] {
+            let mut altered = done.clone();
+            altered[..4].copy_from_slice(&length.to_be_bytes());
+            let mut input = altered.as_slice();
+            assert_eq!(read_done(&mut input).unwrap_err().kind(), InvalidData);
+            assert_eq!(input, &altered[4..]);
+        }
+        for at in 4..done.len() {
+            let mut altered = done.clone();
+            altered[at] ^= 1;
+            let mut input = altered.as_slice();
+            assert_eq!(read_done(&mut input).unwrap_err().kind(), InvalidData);
+            assert!(input.is_empty());
+        }
+
+        let mut wrong_tag = done.clone();
+        wrong_tag[44..48].copy_from_slice(b"CONF");
+        assert_eq!(
+            read_done(&mut wrong_tag.as_slice()).unwrap_err().kind(),
+            InvalidData
+        );
+        assert!(
+            matches!(read(&mut done.as_slice(), attempt(), NUMBER, digest), Err(e) if e.kind() == InvalidData)
+        );
+
+        let stream = [done, frame()].concat();
+        let mut input = stream.as_slice();
+        read_done(&mut input).unwrap();
+        assert_eq!(input, frame());
+    }
+
+    #[test]
     fn writes_and_flushes_one_exact_frame() {
         let mut output = io::BufWriter::new(Vec::new());
         write(&mut output, NUMBER, confirmed()).unwrap();
