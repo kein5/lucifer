@@ -871,6 +871,20 @@ mod tests {
     }
 
     #[test]
+    fn a_single_failure_preserves_its_code_among_completed_files() {
+        for (failure, code) in [
+            (Unpublished(NonZeroU8::new(6).unwrap()), 6),
+            (PublishedUncertain(NonZeroU8::new(9).unwrap()), 9),
+            (Unknown(NonZeroU8::new(4).unwrap()), 4),
+        ] {
+            let files = [Completed, failure, Completed];
+            let report = run(&["a", "b", "c"], |i, _| files[i]).unwrap();
+            assert_eq!(report.outcomes(), files);
+            assert_eq!(report.exit_code(), ExitCode::from(code));
+        }
+    }
+
+    #[test]
     fn each_file_runs_once_even_after_multiple_failures() {
         let calls = [const { AtomicUsize::new(0) }; 5];
         let files = [
