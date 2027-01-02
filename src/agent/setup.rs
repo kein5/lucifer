@@ -176,8 +176,31 @@ mod tests {
     };
 
     #[test]
+    fn competing_setup_preserves_the_account_created_during_confirmation() -> io::Result<()> {
+        let path =
+            fs::canonicalize(std::env::temp_dir())?.join(format!("xfer-competing-{:x}", nonce()?));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let home = checked_home(&path)?;
+        let account = path.join(".xfer-agent");
+        let mut original = Vec::new();
+        let result = configure(&home, Some(Access::ReadCreate), || {
+            configure(&home, Some(Access::Create), || Ok(()))?;
+            original = fs::read(account.join("principals"))?;
+            assert_eq!(original.len(), 32);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(account.join("access"))?, b"create\n");
+        assert_eq!(fs::read(account.join("principals"))?, original);
+        assert!(path.join(".xfer-agent.setup").is_dir());
+        assert!(configure(&home, None, || panic!("unexpected confirmation")).is_err());
+        fs::remove_dir_all(path)
+    }
+
+    #[test]
     fn consent_and_repeat_never_replace_an_existing_pair() -> io::Result<()> {
-        let path = std::env::temp_dir().join(format!("xfer-setup-{:x}", nonce()?));
+        let path =
+            fs::canonicalize(std::env::temp_dir())?.join(format!("xfer-setup-{:x}", nonce()?));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let home = checked_home(&path)?;
         let access = Some(Access::Create);
