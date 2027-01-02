@@ -216,6 +216,40 @@
         }
       }
     },
+    "invariant.synced_batch": {
+      "verifier_symbols": {
+        "crate::recovery::checkpoint::batch::tests::one_ack_preserves_reverse_completion_order_and_journal_indices": {
+          "file": "src/recovery/checkpoint/batch.rs",
+          "signature_hash": "2e7a49a7d90cffd738f6eac5a4368f9de69c68030225e96afe521e2166dc3acf",
+          "body_hash": "b7ade4b90a24bedf99ea114c93f3ec93d4a1db9245d7a9dcadc7dca57c3c56a5"
+        },
+        "crate::recovery::checkpoint::tests::every_storage_failure_withholds_ack_and_progress": {
+          "file": "src/recovery/checkpoint.rs",
+          "signature_hash": "1c9daed6bc69e48706733f6b1739182d963e9c5f4c5ef93a90d88d73a8fff633",
+          "body_hash": "908405026667a9afedd932daf2fc19d891eedfee7a863ea1f1c794b8adf5f477"
+        },
+        "crate::recovery::checkpoint::tests::failed_second_checkpoint_preserves_only_the_synced_progress": {
+          "file": "src/recovery/checkpoint.rs",
+          "signature_hash": "c2526cbafdcf38e574ede26350f5763b3d3fc01572076cf6df0fc992d64222d2",
+          "body_hash": "a8e1ced2c42c97b91b142966f14e444a9d2f9f501aa3805dae9a9e945fba7f27"
+        },
+        "crate::recovery::checkpoint::tests::identical_progress_from_other_jobs_or_attempts_has_a_distinct_ack": {
+          "file": "src/recovery/checkpoint.rs",
+          "signature_hash": "5a9eaf3f68842ca4ecc94a0c2146707b4aa568464af5d6e9dae04bbb740d61a3",
+          "body_hash": "51ea6cb969ab2a3bdc0866f839cc1d0dad3b2ba8a8fbb0b9376f916db907c305"
+        },
+        "crate::recovery::checkpoint::tests::invalid_batches_do_no_io": {
+          "file": "src/recovery/checkpoint.rs",
+          "signature_hash": "d32e9b0ae143c4862d04271f001c76ec6eb873da80080d1b9d35bb574842c44b",
+          "body_hash": "7e9fd8b8b017fe3b4ae07edfac94f5ffd4f3fe9ddbde02a04b456ffdda873dcd"
+        },
+        "crate::recovery::checkpoint::tests::only_the_synced_batch_is_acknowledged": {
+          "file": "src/recovery/checkpoint.rs",
+          "signature_hash": "cc5a38b3683ef1d32e49df547b6e31d3e45640057fa0ff759c4b6e9731a17480",
+          "body_hash": "710e386e05400445993c998ecf1d37f3360483deb5e4227cd47d72aacf6be56f"
+        }
+      }
+    },
     "invariant.valid_names": {
       "verifier_symbols": {
         "crate::multifile::tests::batch_names_report_the_first_invalid_position": {
@@ -286,6 +320,18 @@
         "crate::multifile::unpublished_indices": {
           "file": "src/multifile.rs",
           "signature_hash": "3ef8e5fdbc2efd5de7619f348ee3abacaf393ce12c5baaaf9ecf7bc2a7cdab68"
+        }
+      }
+    },
+    "component.checkpoint": {
+      "signatures": {
+        "crate::recovery::checkpoint::Coordinator::checkpoint": {
+          "file": "src/recovery/checkpoint.rs",
+          "signature_hash": "44f7526e54c45682d11a02497e6cde13091661cc5190831ca9d3ad3136bd09d7"
+        },
+        "crate::recovery::checkpoint::batch::Batch::flush": {
+          "file": "src/recovery/checkpoint/batch.rs",
+          "signature_hash": "8db647f186896417e37149e16667d3739397831f1698dc81c3f7affdfbf2ee55"
         }
       }
     },
