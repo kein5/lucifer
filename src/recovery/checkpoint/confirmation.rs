@@ -332,6 +332,57 @@ mod tests {
         assert_eq!(conf.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn optional_start_distinguishes_clean_eof_from_every_partial_frame() {
+        let mut start = frame();
+        start[44..48].copy_from_slice(b"STRT");
+        let read = |input: &mut &[u8]| read_start_or_eof(input, attempt(), NUMBER, manifest_id());
+        assert!(!read(&mut &start[..0]).unwrap());
+        for cut in 1..start.len() {
+            assert_eq!(
+                read(&mut &start[..cut]).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+                "cut {cut}"
+            );
+        }
+        for at in 0..start.len() {
+            let mut wrong = start.clone();
+            wrong[at] ^= 1;
+            assert_eq!(
+                read(&mut wrong.as_slice()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "byte {at}"
+            );
+        }
+        start.extend_from_slice(b"next");
+        let mut input = start.as_slice();
+        assert!(read(&mut input).unwrap());
+        assert_eq!(input, b"next");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn optional_start_retries_interruption_and_preserves_read_errors() {
+        struct FailOnce(Option<io::ErrorKind>);
+        impl Read for FailOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                match self.0.take() {
+                    Some(kind) => Err(kind.into()),
+                    None => Ok(0),
+                }
+            }
+        }
+        let mut start = Vec::new();
+        write_start(&mut start, attempt(), NUMBER, manifest_id()).unwrap();
+        let mut input = FailOnce(Some(io::ErrorKind::Interrupted)).chain(start.as_slice());
+        assert!(read_start_or_eof(&mut input, attempt(), NUMBER, manifest_id()).unwrap());
+
+        let mut failed = FailOnce(Some(io::ErrorKind::ConnectionReset));
+        let error = read_start_or_eof(&mut failed, attempt(), NUMBER, manifest_id()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
     #[test]
     fn answer_accepts_only_a_held_or_refused_manifest_of_this_attempt() {
         use io::ErrorKind::*;
