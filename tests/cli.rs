@@ -253,6 +253,25 @@ fn recognized_directions_fail_closed_until_transfer_is_available() {
 }
 
 #[test]
+fn unsupported_fast_mode_is_rejected_for_push_and_pull() {
+    check(&["push", "--fast-unverified", "file", "lab:file"], 2);
+    check(&["pull", "--fast-unverified", "lab:file", "file"], 2);
+}
+
+#[test]
+fn fast_mode_rejects_abbreviations_duplicates_and_hashes() {
+    let fast = "--fast-unverified";
+    let hash = format!("blake3:{}", "a".repeat(64));
+    for (command, from, to) in [("push", "file", "lab:file"), ("pull", "lab:file", "file")] {
+        check(&[command, "--fast", from, to], 2);
+        check(&[command, "--fast-unverifie", from, to], 2);
+        check(&[command, fast, fast, from, to], 2);
+        check(&[command, fast, "--hash", &hash, from, to], 2);
+        check(&[command, "--hash", &hash, fast, from, to], 2);
+    }
+}
+
+#[test]
 fn local_names_starting_with_a_dash_require_an_explicit_path() {
     check(&["push", "-secret", "lab:file"], 2);
     check(&["pull", "lab:file", "-secret"], 2);

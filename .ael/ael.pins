@@ -108,6 +108,11 @@
           "signature_hash": "229213db7617c89127733d59ff9f8a164ea28166a189419d0cd37dc1dfdd789f",
           "body_hash": "7119b98af5e72e58a9288eee64e41a7833fa84677a0a55dc0db9ecff3b3312fb"
         },
+        "tests::cli::fast_mode_rejects_abbreviations_duplicates_and_hashes": {
+          "file": "tests/cli.rs",
+          "signature_hash": "211c9f2de6e78346fe1fe7c6e80ee4eb369278725ec22c5873e65151df2873d9",
+          "body_hash": "40e61a09ce666a4c7fa77b1f1430c6dc342ccd4b1a0eee489449aae824a7afd2"
+        },
         "tests::cli::recognized_directions_fail_closed_until_transfer_is_available": {
           "file": "tests/cli.rs",
           "signature_hash": "5f8d3372ce03e91e7edf804850ec275639254d2f8026a21f1408399ce2bebd06",
@@ -117,6 +122,11 @@
           "file": "tests/cli.rs",
           "signature_hash": "ea5294bff2303ad738b260575a43055b6f47e5d12c6c7d181b7c174096e316a3",
           "body_hash": "6e6dc745d1a83f0e361c433579ab96f4c8b8dcba164d19cd15db951ed0066d2d"
+        },
+        "tests::cli::unsupported_fast_mode_is_rejected_for_push_and_pull": {
+          "file": "tests/cli.rs",
+          "signature_hash": "0aa95e51610f37b885974ce84681ea47e419c4410a142890d5e4dc49c957bd51",
+          "body_hash": "0631ee904ec2bb55d0a4b2794f370a4fb6d7755dee0d79da7f3c3750eaaae803"
         }
       }
     },

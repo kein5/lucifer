@@ -93,6 +93,24 @@ receipt. Still return 11. Changed bytes mean integrity failure with a
 published-file warning. Missing or ambiguous evidence stays unknown.
 Never replace a published file to repair it.
 
+## CLI checks before and after implementation
+
+Run `cargo test --locked --test cli fast_mode` on Linux and Windows.
+Today both directions must reject even the exact proposed flag with
+usage exit 2. These tests exercise argument parsing only.
+
+When support lands, replace the exact-flag rejection test and its
+[explicit_fast binding](../.ael/transfer.k) together. Keep the tests for
+abbreviations, duplicates and both orderings with `--hash`. For each
+direction, use the same source bytes and fresh destinations to check
+the following proposed outcomes.
+
+| Request | Peer | Expected result |
+| --- | --- | --- |
+| No flag | Fast-capable | Verified completion, exit 0 and the verified digest |
+| Exact flag | Fast-capable | Warning before start, exit 11 on success and no verified digest |
+| Exact flag | Verified only | Exit 8 before transfer, no published file and no automatic retry in another mode |
+
 ## Second acceptance track
 
 Run the Windows runbook and Linux fixtures in each mode, including batch
