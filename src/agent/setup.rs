@@ -231,4 +231,42 @@ mod tests {
         assert!(configure(&home, access, unexpected).is_err());
         fs::remove_dir_all(path)
     }
+
+    #[test]
+    fn competing_import_keeps_the_first_pair_and_isolates_other_aliases() -> io::Result<()> {
+        use crate::initiator::imported_principals;
+
+        let path =
+            fs::canonicalize(std::env::temp_dir())?.join(format!("xfer-import-{:x}", nonce()?));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let config = |initiator, agent| Configuration {
+            access: Access::ReadCreate,
+            ids: PushPrincipals {
+                initiator: [initiator; 16],
+                agent: [agent; 16],
+            },
+        };
+        let result = import(&path, "lab", config(3, 4), || {
+            import(&path, "lab", config(1, 2), || Ok(()))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let staging = path
+            .join(".xfer")
+            .join(format!("principals-{}.setup", blake3::hash(b"lab")));
+        assert!(staging.is_file());
+        let unexpected = || panic!("unexpected confirmation");
+        assert!(import(&path, "lab", config(1, 2), unexpected).is_err());
+        assert!(imported_principals(&path, "other")?.is_none());
+        import(&path, "other", config(3, 4), || Ok(()))?;
+        import(&path, "other", config(3, 4), unexpected)?;
+        for ids in [config(1, 4), config(3, 2)] {
+            assert!(import(&path, "other", ids, unexpected).is_err());
+        }
+        for (alias, initiator, agent) in [("lab", 1, 2), ("other", 3, 4)] {
+            let pair = imported_principals(&path, alias)?.unwrap();
+            assert_eq!(pair.initiator, [initiator; 16]);
+            assert_eq!(pair.agent, [agent; 16]);
+        }
+        fs::remove_dir_all(path)
+    }
 }
