@@ -545,6 +545,20 @@
         }
       }
     },
+    "invariant.query_frames": {
+      "verifier_symbols": {
+        "crate::recovery::checkpoint::confirmation::tests::query_result_accepts_only_this_attempts_receipt_or_staging": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "29707a761935562e505808fb06d772d15aef7a755a2f79bf11374165e4490d02",
+          "body_hash": "6de20f1a50b844e01ba12ca9f23745992e552676368640b2eee4da8dab0da025"
+        },
+        "crate::recovery::checkpoint::confirmation::tests::query_result_consumes_only_one_complete_frame": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "ec2cdf39ee7d796800249b4ad0e5e3f257d706a3a5f397e4a2dee5c56ddbef84",
+          "body_hash": "768098328564e50c5765e0638338f44211f2dbbba6dd9778e9b95edb9166783a"
+        }
+      }
+    },
     "invariant.record_no_replace": {
       "verifier_symbols": {
         "crate::multifile::create::tests::create_record_preserves_private_bytes_on_collision": {
@@ -1345,6 +1359,22 @@
         "crate::sender::linux::rooted::RootedSource::open": {
           "file": "src/sender/linux/rooted.rs",
           "signature_hash": "f55443350b95d731877ff4674a69d4dddc518b1f029e674e8683a35c6062a6da"
+        }
+      }
+    },
+    "component.staging_query": {
+      "signatures": {
+        "crate::recovery::checkpoint::confirmation::read_frame": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "60c9d500c4e58b21e9ed6e87d3a6602fd56e02bf60a8a8c6d7c0816d3822f143"
+        },
+        "crate::recovery::checkpoint::confirmation::read_result": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "2f35731b6d180127dcdf03eef294c711cbbe3bfddee3aa2f5d7f51747742c303"
+        },
+        "crate::recovery::checkpoint::confirmation::write_staging": {
+          "file": "src/recovery/checkpoint/confirmation.rs",
+          "signature_hash": "8f72511a98137a2efb17f4576d6fd35add24b89f867f11b31006d63edabf5cff"
         }
       }
     }

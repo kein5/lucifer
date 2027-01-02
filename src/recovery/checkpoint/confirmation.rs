@@ -417,6 +417,43 @@ mod tests {
     }
 
     #[test]
+    fn query_result_consumes_only_one_complete_frame() {
+        use crate::{layout::Layout, plan::plan};
+
+        let canonical = plan(&mut &b"abc"[..], Layout::new(3).unwrap(), None).unwrap();
+        let manifest = Manifest::parse(&canonical, None).unwrap();
+        for (tag, digest, expected) in [
+            (b"DONE", *manifest.file_digest(), QueryResult::Receipt),
+            (b"STAG", manifest.id(), QueryResult::Staging),
+        ] {
+            let mut wire = frame();
+            wire[44..48].copy_from_slice(tag);
+            wire[48..].copy_from_slice(&digest);
+            for cut in 0..wire.len() {
+                let error =
+                    read_result(&mut &wire[..cut], attempt(), NUMBER, &manifest).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut {cut}");
+            }
+
+            wire.extend_from_slice(b"next");
+            let mut input = wire.as_slice();
+            assert_eq!(
+                read_result(&mut input, attempt(), NUMBER, &manifest).unwrap(),
+                expected
+            );
+            assert_eq!(input, b"next");
+
+            for length in [0_u32, 75, 77, u32::MAX] {
+                wire[..4].copy_from_slice(&length.to_be_bytes());
+                let mut input = wire.as_slice();
+                let error = read_result(&mut input, attempt(), NUMBER, &manifest).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(input, &wire[4..]);
+            }
+        }
+    }
+
+    #[test]
     fn truncation_and_stream_errors_propagate() {
         let frame = frame();
         for end in 0..frame.len() {
