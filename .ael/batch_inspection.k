@@ -17,7 +17,7 @@ ael.Invariant("ordered_inspection") {
     title = "Keep one inspection result per input in order"
     scope = [ref.component("source_inspection")]
     statement = "Return a layout or an error for every name, continuing after failures. Reject reserved device names, symlinks and nonregular sources. Each inspection resolves names under the open root and checks current sizes even if the root directory was renamed."
-    description = "Inspection uses metadata only. Callers must recheck sources when starting a transfer."
+    description = "Inspection opens regular files read-only to check access and size without reading their contents or retaining file handles. Callers must recheck sources when starting a transfer."
 }
 impl.Bind(ref.invariant("ordered_inspection")) {
     verified_by = [
