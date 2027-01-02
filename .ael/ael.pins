@@ -360,6 +360,35 @@
         }
       }
     },
+    "invariant.planning_progress": {
+      "verifier_symbols": {
+        "crate::plan::tests::final_progress_failure_stops_before_the_growth_probe": {
+          "file": "src/plan.rs",
+          "signature_hash": "e83c2a0fcee90a74946d502be4dfaeaefec5f332771716c6bcf41b6219906ecc",
+          "body_hash": "64cd016890653e2a657011b8c46dd68c4d5ab6af9e72b9a7c8091c5381646e54"
+        },
+        "crate::plan::tests::raw_file_and_independent_chunks_match_at_boundaries": {
+          "file": "src/plan.rs",
+          "signature_hash": "68d0dadb2fcfd8ac4468f28cea9664c86326fc28f6f2efb4e9bb5814f2eb6367",
+          "body_hash": "ea50ee10a2ec01e4c39f9e303364227ec101a359ca8213f256182bec6fa59e11"
+        },
+        "crate::plan::tests::reject_eof_within_the_second_chunk": {
+          "file": "src/plan.rs",
+          "signature_hash": "6f4d3578daa6d2eb8d7aeb945f40faf4989dd1dcc7ad72f08cd8edd8d456ffc0",
+          "body_hash": "fd1186ff965cbc9655936cfabc8debfe22c1c0f0bea42f9ffdca9352eccca356"
+        },
+        "crate::plan::tests::report_each_hashed_chunk_and_the_tail": {
+          "file": "src/plan.rs",
+          "signature_hash": "4e7c19407a9882d7051fffa92850ae84a82aeb7a101c28c8e5ce4c3013125408",
+          "body_hash": "c8b0e17d00c7031ba26e0cb033ac90823840ef7e9d4a24055db1bac8a68f3b20"
+        },
+        "crate::plan::tests::stop_before_the_next_read_when_progress_fails": {
+          "file": "src/plan.rs",
+          "signature_hash": "2ec1bec87d9e2a0cb7d4d9e01a355ad66a0164f80298c0531f3ae98728acd9f7",
+          "body_hash": "c3188cd83f85e1f1f42523dfa994ac001a98cc9364e8a9c224980272beb753f8"
+        }
+      }
+    },
     "invariant.publication_outcomes": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::publication::tests::a_lost_done_reply_is_reported_as_published": {
@@ -988,6 +1017,18 @@
         "crate::run": {
           "file": "src/main.rs",
           "signature_hash": "729fe818d625e977ada980fec118f24e5d4bbfa54bfcda01209f390be973a3fe"
+        }
+      }
+    },
+    "component.sender_planning": {
+      "signatures": {
+        "crate::plan::plan": {
+          "file": "src/plan.rs",
+          "signature_hash": "1706ada38822370349dab7bbda61b4b42fc37a7e64e345abdaa36ce52a64270b"
+        },
+        "crate::plan::plan_with_progress": {
+          "file": "src/plan.rs",
+          "signature_hash": "ac4a085789d6647f069a9d3a904081e20a2ede0dd8e98173ef4ed91f6332f7a2"
         }
       }
     },
