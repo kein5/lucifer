@@ -535,4 +535,65 @@ mod tests {
             assert_eq!(read_frame(&mut sent.as_slice()).unwrap(), PUSH_RECORDS);
         }
     }
+
+    #[test]
+    fn record_negotiation_requires_an_exact_reply_for_each_transfer() {
+        let offers = [
+            b"\0\0\0\x06XFER\x01\x13",
+            b"\0\0\0\x06XFER\x02\x15",
+            b"\0\0\0\x06XFER\x02\x35",
+        ];
+        for (index, offer) in offers.iter().enumerate() {
+            let negotiate = |input: &mut &[u8]| {
+                let transfer = match index {
+                    0 => Transfer::Pull,
+                    1 => Transfer::push(None),
+                    _ => Transfer::push(Some([0; 32])),
+                };
+                let mut sent = io::BufWriter::new(Vec::new());
+                let result = start(input, &mut sent, transfer);
+                assert_eq!(sent.get_ref(), *offer);
+                assert!(sent.buffer().is_empty());
+                result
+            };
+            let mut wrong_version = **offer;
+            wrong_version[8] ^= 3;
+            for reply in offers.into_iter().chain([
+                &wrong_version,
+                b"\0\0\0\x06XFER\x01\x03",
+                b"\0\0\0\x06XFER\x02\x05",
+                b"\0\0\0\x06XFER\x02\x25",
+            ]) {
+                let wire = [reply.as_slice(), b"next"].concat();
+                let mut input = wire.as_slice();
+                let result = negotiate(&mut input);
+                if reply == *offer {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::Unsupported);
+                    assert!(is_unsupported_hello(&error));
+                }
+                assert_eq!(input, b"next");
+            }
+            for end in 0..offer.len() {
+                let error = negotiate(&mut &offer[..end]).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+                assert!(!is_unsupported_hello(&error));
+            }
+            let mut malformed = offer.to_vec();
+            malformed[4] = b'?';
+            let mut extended = offer.to_vec();
+            extended[3] = 7;
+            extended.push(0);
+            for reply in [malformed, extended, u32::MAX.to_be_bytes().to_vec()] {
+                let wire = [reply.as_slice(), b"next"].concat();
+                let mut input = wire.as_slice();
+                let error = negotiate(&mut input).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidData);
+                assert!(!is_unsupported_hello(&error));
+                assert_eq!(input, b"next");
+            }
+        }
+    }
 }
