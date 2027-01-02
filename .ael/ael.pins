@@ -87,12 +87,17 @@
         "crate::pull_recovery_distinguishes_receipt_mismatches_from_unconfirmed_results": {
           "file": "src/main.rs",
           "signature_hash": "b0ed1b170773bfd91fff6e89a5576ff328bde81e105666aa8d03cfb0adc68606",
-          "body_hash": "33f32f3d655a94029694617b2c5561611dbbb72ca68dfd0e04d1296ea8d214a9"
+          "body_hash": "798c0b10037a3eb6179f4d8bdda81208f79a6bf300a22de5b2f1591b62a3edcd"
         },
         "crate::recovered_pull_reports_completion_or_the_recovery_failure": {
           "file": "src/main.rs",
           "signature_hash": "bc7f3262294d5369b5430137d276b180f065268242fd8de2aae11db9c006b203",
-          "body_hash": "564f3a21c9c9bdd11721793c857faa8ab964c591d11ca8a5f9a44e198f0c81d5"
+          "body_hash": "e24baa346e2ba66910b0e73f7c7a3294a7a4718257f34d4713ef9b36cf6e75ae"
+        },
+        "crate::resume_pull_distinguishes_recovery_failures_from_transfer_errors": {
+          "file": "src/main.rs",
+          "signature_hash": "aa5f489a88e93ba75814c2cbcb57ca4a5da7e64a1ddf5233c587ae7188002618",
+          "body_hash": "48693ed671fc0f12ce61cbf98da810206d61e4a221af633a6ceae19e12786001"
         }
       }
     },
