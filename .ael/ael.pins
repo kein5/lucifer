@@ -939,6 +939,20 @@
         }
       }
     },
+    "invariant.work_interval": {
+      "verifier_symbols": {
+        "crate::control::progress::tests::work_interval_starts_after_flush_and_never_sends_idle_updates": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "00e73f4743ece4e0ca1fa0a06ef8e25d543fa03636ab1415b14a0923c8309003",
+          "body_hash": "a6b926d69eace6d9623af3a17e2bcc50354bb2f1005967f8bc8c3d701eb3899a"
+        },
+        "crate::control::progress::tests::work_records_share_the_data_pipe_and_count_suppressed_bytes": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "f13aaf012161fe26f5f1709823c4fabcf28ba7e539143ed7cc6a4d32116d1a83",
+          "body_hash": "8723e126cf32279d3804bb315474e9fc62e9bb097a1367bccc12f7bd2ea08b9f"
+        }
+      }
+    },
     "component.account_files": {
       "signatures": {
         "crate::account_format::Access::label": {
@@ -1560,6 +1574,14 @@
         "crate::recovery::checkpoint::confirmation::write_staging": {
           "file": "src/recovery/checkpoint/confirmation.rs",
           "signature_hash": "8f72511a98137a2efb17f4576d6fd35add24b89f867f11b31006d63edabf5cff"
+        }
+      }
+    },
+    "component.work_meter": {
+      "signatures": {
+        "crate::control::progress::Meter::worked": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "a1734444a91947423ada2d11b85002c0d6ddb60f0c7f99081d610bcca48f219c"
         }
       }
     }
