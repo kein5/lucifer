@@ -410,6 +410,54 @@ mod tests {
     }
 
     #[test]
+    fn agent_requires_the_inner_push_greeting_selected_by_the_offer() -> io::Result<()> {
+        for (outer, expected) in [
+            (b"XFER\x02\x15", b"XFER\x02\x05"),
+            (b"XFER\x02\x35", b"XFER\x02\x25"),
+        ] {
+            let accept_reply = |input: &mut &[u8]| {
+                let transfer = Transfer::offered(outer).unwrap();
+                let mut sent = io::BufWriter::new(Vec::new());
+                let result = accept(input, &mut sent, transfer).map(|(_, inner)| inner);
+                assert!(sent.buffer().is_empty());
+                let mut output = sent.get_ref().as_slice();
+                assert_eq!(read_frame(&mut output).unwrap(), outer);
+                (result, output.to_vec())
+            };
+            for inner in [b"XFER\x01\x03", b"XFER\x02\x05", b"XFER\x02\x25", outer] {
+                let wire = [b"\0\0\0\x06".as_slice(), inner, b"request"].concat();
+                let mut input = wire.as_slice();
+                let (result, output) = accept_reply(&mut input);
+                assert_eq!(input, b"request");
+                if inner == expected {
+                    assert_eq!(result?, expected);
+                    let mut records = output.as_slice();
+                    let mut decoder = Decoder::new(ATTEMPT);
+                    let mut reply = [0; 10];
+                    for byte in &mut reply {
+                        assert_eq!(
+                            decoder.read(&mut records, std::slice::from_mut(byte), || panic!())?,
+                            1
+                        );
+                    }
+                    assert_eq!(reply, wire[..10]);
+                    assert!(decoder.at_boundary() && records.is_empty());
+                } else {
+                    assert!(is_unsupported_hello(&result.unwrap_err()));
+                    assert!(output.is_empty());
+                }
+            }
+            let wire = [b"\0\0\0\x06".as_slice(), expected].concat();
+            for end in 0..wire.len() {
+                let (result, output) = accept_reply(&mut &wire[..end]);
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+                assert!(output.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn record_pull_answers_only_its_inner_hello_and_leaves_the_request() -> io::Result<()> {
         let request = b"\0\0\0\x07request";
         for inner in [PULL_HELLO, PUSH_HELLO] {

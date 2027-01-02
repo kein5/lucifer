@@ -344,6 +344,20 @@
         }
       }
     },
+    "invariant.inner_greeting": {
+      "verifier_symbols": {
+        "crate::control::progress::tests::agent_requires_the_inner_push_greeting_selected_by_the_offer": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "4d15817708450841c9af3cdc0a7cf800498a090401a5e98cd1df5ab1207df299",
+          "body_hash": "e5b0ba7ad5085b5060b38135b9111bd228b5551eb1f8627b4087b6f0ad2092ce"
+        },
+        "crate::control::progress::tests::record_pull_answers_only_its_inner_hello_and_leaves_the_request": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "d8bc538797071e685ba1e1819bea49bfc9827e6fb0fda393bdf58b69d9a7a86e",
+          "body_hash": "77c3a8fb6e3f37e9258d046989de0f1c95822bf41d4266e8119afaf510cff216"
+        }
+      }
+    },
     "invariant.intact_ranges": {
       "verifier_symbols": {
         "crate::recovery::checkpoint::publication::linux::tests::failed_correction_sync_requires_fresh_validation_of_both_ranges": {
@@ -937,6 +951,18 @@
         "crate::account_format::PushPrincipals::read": {
           "file": "src/account_format.rs",
           "signature_hash": "1fb94a7e7d854882e805b14a940c91ac4025db8afae96ce6a9f7a21a3d59e511"
+        }
+      }
+    },
+    "component.agent_records": {
+      "signatures": {
+        "crate::control::progress::Transfer::offered": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "b292d9e39a1969de22f04aabae84e50fb068ec062af4c297c7690753ad256b9b"
+        },
+        "crate::control::progress::accept": {
+          "file": "src/control/progress.rs",
+          "signature_hash": "551ec8e00a4e73ce134698f02f5c66b334ae1a7c1272a0389b980a4c313dc09f"
         }
       }
     },
