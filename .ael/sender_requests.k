@@ -10,7 +10,7 @@ ael.Component("request_sender") {
 }
 impl.Bind(ref.component("request_sender")) {
     owns = [impl.glob("src/sender.rs"), impl.glob("src/chunk.rs")]
-    code = [impl.symbol("Sender::serve"), impl.symbol("Sender::finish"), impl.symbol("Sender::close_and_take_last_number")]
+    code = [impl.symbol("Sender::serve"), impl.symbol("Sender::finish"), impl.symbol("Sender::close_and_take_last_number"), impl.symbol("Sender::transport_error"), impl.symbol("serve_all", file = "src/chunk.rs"), impl.symbol("serve", file = "src/chunk.rs")]
 }
 
 ael.Invariant("request_order") {
@@ -23,7 +23,9 @@ impl.Bind(ref.invariant("request_order")) {
         impl.symbol("bad_requests_do_not_seek_or_read", file = "src/sender.rs", purpose = "Rejects foreign attempts, zero and invalid indices without source access.")
         impl.symbol("nonsequential_indices_are_served_once_and_only_with_fresh_numbers", file = "src/sender.rs", purpose = "Allows reverse chunk order and number gaps while rejecting stale numbers and repeats.")
         impl.symbol("served_indices_remain_distinct_across_bitmap_bytes", file = "src/sender.rs", purpose = "Rejects duplicates across bitmap boundaries and closes the sender.")
-        impl.symbol("finish_checks_the_full_request_number_and_cannot_be_retried", file = "src/sender.rs", purpose = "Distinguishes end numbers differing only in the high bit and rejects a second end after either result.")
+        impl.symbol("finish_checks_the_full_request_number_and_cannot_be_retried", file = "src/sender.rs", purpose = "Distinguishes end numbers differing only in the high bit and rejects both requests and ends after either result.")
+        impl.symbol("lower_request_number_is_stale_after_crossing_u32_max", file = "src/sender.rs", purpose = "Rejects a stale number past the 32-bit boundary and refuses an end after that error.")
+        impl.symbol("serve_all_reads_through_the_end_and_leaves_later_bytes", file = "src/chunk.rs", purpose = "Stops reading at the end frame and rejects a later request.")
         impl.symbol("only_a_matching_end_lets_transfer_confirm", file = "src/chunk.rs", purpose = "Checks empty and nonempty request streams, wrong attempts, wrong end numbers and truncated frames on Linux.")
     ]
 }

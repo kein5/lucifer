@@ -387,6 +387,11 @@
           "signature_hash": "2e146df9eab6315f71394d963c6830769ba4c20632dc8cffa403655153e6710e",
           "body_hash": "b6f9246bd31b5b634a56508132c0b7282ac8a63c18a37349e032b03b3e9954f8"
         },
+        "crate::chunk::tests::serve_all_reads_through_the_end_and_leaves_later_bytes": {
+          "file": "src/chunk.rs",
+          "signature_hash": "5a32a81e168c3e2523fcd0088265299e60243feb8e92317379fd747c9a693ecb",
+          "body_hash": "5375140628fd5820692cc2f3e76a38275e40c6dade0f71e638721f2f9bdcfee8"
+        },
         "crate::sender::tests::bad_requests_do_not_seek_or_read": {
           "file": "src/sender.rs",
           "signature_hash": "364da109ba39d439b3daa56557d602d2f3667cd0bb9334a938d5f740b754ccd0",
@@ -395,7 +400,12 @@
         "crate::sender::tests::finish_checks_the_full_request_number_and_cannot_be_retried": {
           "file": "src/sender.rs",
           "signature_hash": "3e470cfd4779db505760955eb013a5acd9a82d78469b48860595afec747f6886",
-          "body_hash": "49123fe8fe00c1263389aef7a9f8128abb1bc594a207f56dc9cfc2b49d2e89f3"
+          "body_hash": "6bb2c6a2914738b0fb41ccf6274d25abd48469755fbd1d3e7bc557e4f863d503"
+        },
+        "crate::sender::tests::lower_request_number_is_stale_after_crossing_u32_max": {
+          "file": "src/sender.rs",
+          "signature_hash": "01e956a1ce442b3b59af03adcb6fd4a25eb66ecbaaf5b9f7efb02be0e5f358de",
+          "body_hash": "523ab6ec56b3ac40f35213083308837734bc6e78c3fb2d6dfd241299f3c797ec"
         },
         "crate::sender::tests::nonsequential_indices_are_served_once_and_only_with_fresh_numbers": {
           "file": "src/sender.rs",
@@ -777,6 +787,14 @@
     },
     "component.request_sender": {
       "signatures": {
+        "crate::chunk::serve": {
+          "file": "src/chunk.rs",
+          "signature_hash": "f1b232ed04432a8d7592f15b8c3c6ee79a69e11b707983c25f4705a003f1fa1a"
+        },
+        "crate::chunk::serve_all": {
+          "file": "src/chunk.rs",
+          "signature_hash": "e7f2be3d062d89d23d40b3f7b2bca943b9dfcd65511a49ac59b41523f6152e60"
+        },
         "crate::sender::Sender::close_and_take_last_number": {
           "file": "src/sender.rs",
           "signature_hash": "3c143aee56bf7feb36fd2a95a41dcbd22c5a3454761b6b1ada64f66e28ca51ce"
@@ -788,6 +806,10 @@
         "crate::sender::Sender::serve": {
           "file": "src/sender.rs",
           "signature_hash": "255d42c9633be2b2af21b18ee3ad5222fe6934aaff9df2bbeef876cde066cee1"
+        },
+        "crate::sender::Sender::transport_error": {
+          "file": "src/sender.rs",
+          "signature_hash": "aadc605922c90249d1c9391f5c97b2635204029135f645a2ee7c0eef2cf34ef6"
         }
       }
     },
