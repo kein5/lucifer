@@ -193,6 +193,45 @@
         }
       }
     },
+    "invariant.manifest_layout": {
+      "verifier_symbols": {
+        "crate::manifest::tests::encode_rejects_missing_and_extra_digests": {
+          "file": "src/manifest.rs",
+          "signature_hash": "752c19e236e3501b9acdb9e8cc0d73cfa1f8a733e34705e3ced45d30bc0fdf42",
+          "body_hash": "7ca5b51b787614243675c19f36026918db5346e40844bfefce4a97c28b28257b"
+        },
+        "crate::manifest::tests::reject_every_truncation_and_trailing_data": {
+          "file": "src/manifest.rs",
+          "signature_hash": "9b8b12afbb9af656983c32f4ea4831ce4f41f5cc434edf94fc70f35e07916fad",
+          "body_hash": "446e908902f26e3c20f6321026d135eb85ac9ae5ee3c18bd9eb4258683a79514"
+        },
+        "crate::manifest::tests::reject_extra_digest_even_when_count_matches_body": {
+          "file": "src/manifest.rs",
+          "signature_hash": "0194a56e7e1e7b7c18e276e9881df150fa57bb751ff7d78d71e41e6c27db4411",
+          "body_hash": "3fd0daf1e8f101d114bb744514a69cb0ab35fa0db948d1fe0a2de019a371f659"
+        },
+        "crate::manifest::tests::reject_missing_digest_even_when_count_matches_body": {
+          "file": "src/manifest.rs",
+          "signature_hash": "7c7a2a3895ef637e23ce8af2340637680f246a600122e8722eddc36fc4689c71",
+          "body_hash": "d5d1c6b5f1a41a011115e46afbbddeabd21566020a9f989b61ab02eaef37f628"
+        },
+        "crate::manifest::tests::reject_two_mib_chunks_in_v1": {
+          "file": "src/manifest.rs",
+          "signature_hash": "5891d82c9b0686b79fd6c20479b1d4a61c5e6b5efbe60915294b5ed3efba7784",
+          "body_hash": "994e8ced247c1328f17b04c335abc74943b76c9fd86e56094c2c9a02dcc22101"
+        },
+        "crate::manifest::tests::round_trip_repeated_digests_at_boundaries": {
+          "file": "src/manifest.rs",
+          "signature_hash": "8b1c5fc8c5ec0c2ce72ec8bb2680f4be935e0f90abc2de57b3f01d9dd0ceded2",
+          "body_hash": "321630950389a91eb24ed8e24f371b6d507bf42361901b52eee16419af3f1d02"
+        },
+        "crate::manifest::wire::tests::a_valid_frame_cannot_override_the_manifest_chunk_count": {
+          "file": "src/manifest/wire.rs",
+          "signature_hash": "94f1cd716538f32bbe9c5692a13afc4c74d85ad56bfbdafe48d8c99e779ff600",
+          "body_hash": "f47dc7d077ca85ca7e4ec924c29bf633de6b6e7aa5d6c7c3fb3e9eb7dbf9e6d8"
+        }
+      }
+    },
     "invariant.ordered_manifest": {
       "verifier_symbols": {
         "crate::manifest::wire::tests::reject_a_malformed_frame_before_reading_its_bytes": {
@@ -420,6 +459,14 @@
     },
     "component.manifest_wire": {
       "signatures": {
+        "crate::manifest::Manifest::parse": {
+          "file": "src/manifest.rs",
+          "signature_hash": "7438d41c5f7467e533514e452e384e9ead13e1940e116f46bfb319a03d264d4e"
+        },
+        "crate::manifest::encode": {
+          "file": "src/manifest.rs",
+          "signature_hash": "9a40dfe3c8753744a2d7a26587865b2c06609b3e9f2c032a724b3b35c003b6f4"
+        },
         "crate::manifest::wire::read": {
           "file": "src/manifest/wire.rs",
           "signature_hash": "bcc29cc73a09829a6945c0eb35c1798dd9f5fe59a5e36dbb247b8158c1db79d6"
