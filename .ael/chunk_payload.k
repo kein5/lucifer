@@ -10,7 +10,7 @@ ael.Component("chunk_payload") {
 }
 impl.Bind(ref.component("chunk_payload")) {
     owns = [impl.glob("src/sender.rs"), impl.glob("src/chunk.rs")]
-    code = [impl.symbol("Sender::serve"), impl.symbol("answer", file = "src/chunk.rs"), impl.symbol("write_reply", file = "src/chunk.rs")]
+    code = [impl.symbol("Sender::serve"), impl.symbol("answer", file = "src/chunk.rs"), impl.symbol("write_reply", file = "src/chunk.rs"), impl.symbol("serve_all", file = "src/chunk.rs")]
 }
 
 ael.Invariant("verified_chunk_reply") {

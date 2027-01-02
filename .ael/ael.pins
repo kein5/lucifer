@@ -584,6 +584,10 @@
           "file": "src/chunk.rs",
           "signature_hash": "faed5b9d96a24933620bbf555cbb70a031d4ae8d4d379df5e83a4a2f7e9df1e5"
         },
+        "crate::chunk::serve_all": {
+          "file": "src/chunk.rs",
+          "signature_hash": "e7f2be3d062d89d23d40b3f7b2bca943b9dfcd65511a49ac59b41523f6152e60"
+        },
         "crate::chunk::write_reply": {
           "file": "src/chunk.rs",
           "signature_hash": "8dd58ea90c72fc2a7b8248aa68d1718dacea6c1226f2ee39dff59fe8c83e79bb"
